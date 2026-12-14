@@ -1,0 +1,18 @@
+name: ci
+on: [push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Actions/Checkout@v4
+      - uses: tj-actions/changed-files@v45.0.7
+      - uses: "actions/setup-go@v5.0.1"
+      - uses: github/codeql-action/init@v3.24.0
+      - uses: docker/login-action@0d4c9c5ea7693da7b068278f7b52bda2a190a446 # v3.2.0
+      - uses: some/action@8f4b7f84864484a7bf31766abe9204da3cbe65b3
+      - uses: ./.github/actions/local
+      - uses: docker://alpine:3.19
+      - uses: acme/private-action@v1.2.3
+      - uses: owner/branchy@main
+  reuse:
+    uses: org/shared/.github/workflows/build.yml@v2.1.0

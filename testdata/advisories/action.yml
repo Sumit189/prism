@@ -1,0 +1,7 @@
+name: composite
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v3.3.1
+    - run: echo hi
+      shell: bash

@@ -1,0 +1,9 @@
+{
+  "review_dir": "../../reviews/acme-api-mini",
+  "clean": false,
+  "expect": [
+    {"id": "f1", "path": "api/services/AssistantClient.js", "lines": [4, 12], "severity": "high", "keywords": ["updateMemory"], "must_find": true},
+    {"id": "M1", "path": "api/controllers/UserController.js", "lines": [5, 7], "severity": "medium", "keywords": ["memory", "req.body"], "must_find": true},
+    {"id": "noise-f2", "path": "api/models/Notification.js", "lines": [3, 3], "category": "reliability", "must_find": false}
+  ]
+}

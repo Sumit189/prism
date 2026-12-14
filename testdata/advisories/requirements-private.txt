@@ -1,0 +1,2 @@
+--index-url https://pypi.acme.internal/simple
+requests==2.19.0
