@@ -1,0 +1,94 @@
+# Run prism and its Postgres locally:
+#   cp .env.example .env      # then fill in the model's credentials
+#   docker compose up -d --build
+#   docker compose logs prism # prints the sign-in link: http://127.0.0.1:4517/?t=...
+#
+# Only want the database (to run the prism binary yourself)?
+#   docker compose up -d db
+#   ./prism -db "postgres://prism:${POSTGRES_PASSWORD}@127.0.0.1:${DB_PORT:-5432}/prism?sslmode=disable"
+#
+# Both ports are published on 127.0.0.1 only, so nothing is reachable from other machines.
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: prism
+      POSTGRES_DB: prism
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - prism-db:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prism -d prism"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  prism:
+    build:
+      context: .
+      # the version prism reports (Settings, the anonymous stats) and compares with the newest release; "docker"
+      # gets no update notices. PRISM_VERSION=1.2.0 docker compose up -d --build sets it.
+      args:
+        VERSION: ${PRISM_VERSION:-docker}
+    image: prism:local
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PRISM_DATABASE_URL: postgres://prism:${POSTGRES_PASSWORD}@db:5432/prism?sslmode=disable
+      # The key the secrets saved in Settings are encrypted with (docs/setup.md: "Secret key"). Empty: prism creates
+      # secret.key in the prism-data volume on first start; back that up with the database, or set this in .env.
+      PRISM_SECRET_KEY: ${PRISM_SECRET_KEY:-}
+      # The model provider: claudecode (the default), anthropic, openai, ollama or litellm. Settings > Model provider wins
+      # once an admin saves one.
+      PRISM_PROVIDER: ${PRISM_PROVIDER:-}
+      PRISM_MODEL: ${PRISM_MODEL:-}
+      PRISM_FAST_MODEL: ${PRISM_FAST_MODEL:-}
+      # Claude Code: a token from `claude setup-token` (or save one later in Settings > Model provider).
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      # Anthropic API and OpenAI keys (or save them later in Settings > Model provider). OPENAI_BASE_URL points at
+      # any OpenAI-compatible endpoint (Azure OpenAI, OpenRouter, vLLM, LM Studio).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      # Ollama on this machine, seen from the container.
+      OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
+      # A LiteLLM proxy (PRISM_PROVIDER=litellm): the litellm service below when it is on, or your own.
+      LITELLM_BASE_URL: ${LITELLM_BASE_URL:-}
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
+      # GitHub: prism's own GitHub App, created and installed in the setup (Settings > GitHub). prism never uses
+      # GH_TOKEN, GITHUB_TOKEN or a gh login.
+    # Lets OLLAMA_HOST reach an Ollama on the host (Linux; Docker Desktop has it already).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - prism-data:/home/node/.prism
+    # The sign-in link uses port 4517, so keep the host side at 4517 too.
+    ports:
+      - "127.0.0.1:4517:4517"
+
+  # Optional: a LiteLLM proxy for 100+ providers (Gemini, Bedrock, Vertex, Mistral, Groq, DeepSeek...). Uncomment it,
+  # write litellm_config.yaml next to this file (docs/models.md: "Any model through LiteLLM"), put the providers'
+  # keys and LITELLM_MASTER_KEY in .env, and set PRISM_PROVIDER=litellm, LITELLM_BASE_URL=http://litellm:4000 and
+  # LITELLM_API_KEY=<the master key>. Its port is published on 127.0.0.1 only.
+  # litellm:
+  #   image: docker.litellm.ai/berriai/litellm:latest
+  #   restart: unless-stopped
+  #   command: ["--config", "/app/config.yaml"]
+  #   volumes:
+  #     - ./litellm_config.yaml:/app/config.yaml:ro
+  #   environment:
+  #     LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+  #     GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  #     OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  #   ports:
+  #     - "127.0.0.1:4000:4000"
+
+volumes:
+  prism-db:
+  prism-data:

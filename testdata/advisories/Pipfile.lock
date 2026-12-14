@@ -1,0 +1,13 @@
+{
+    "_meta": {
+        "sources": [
+            {"name": "pypi", "url": "https://pypi.org/simple", "verify_ssl": true},
+            {"name": "acme", "url": "https://pypi.acme.internal/simple", "verify_ssl": true}
+        ]
+    },
+    "default": {
+        "pyyaml": {"hashes": [], "index": "pypi", "version": "==5.3"},
+        "acme-lib": {"hashes": [], "index": "acme", "version": "==1.0"}
+    },
+    "develop": {}
+}

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect width="1024" height="1024" fill="#f4f6f8"/>
+  <!-- code lines in -->
+  <g stroke="#8c959f" stroke-width="40" stroke-linecap="round">
+    <line x1="150" y1="470" x2="330" y2="470"/>
+    <line x1="190" y1="560" x2="300" y2="560"/>
+    <line x1="150" y1="650" x2="270" y2="650"/>
+  </g>
+  <!-- findings out: bug, security, performance -->
+  <g stroke-width="40" stroke-linecap="round">
+    <line x1="720" y1="560" x2="874" y2="560" stroke="#c4282d"/>
+    <line x1="752" y1="650" x2="874" y2="650" stroke="#9a5700"/>
+    <line x1="786" y1="740" x2="874" y2="740" stroke="#0b62d6"/>
+  </g>
+  <!-- prism's mark: the triangle and its facet -->
+  <path d="M512 200 L752 820 L272 820 Z" fill="#1c2128"/>
+  <path d="M512 200 L586 820 L272 820 Z" fill="#ffffff" opacity="0.35"/>
+</svg>

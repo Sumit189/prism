@@ -1,0 +1,24 @@
+{
+ "summary": "Trimmed, synthetic eval case for acme/api#4012 (written for the eval test, not copied from a real review).",
+ "walkthrough": [{"path": "api/services/AssistantClient.js", "change": "New updateMemory request"}],
+ "risk": "high",
+ "risk_reason": "Profile answers go to the memory endpoint.",
+ "findings": [
+  {"path": "api/services/AssistantClient.js", "line": 12, "start_line": 0, "severity": "high", "category": "security",
+   "title": "updateMemory errors can log profile answers", "body": "handleRequest logs non-200 bodies raw, and the memory endpoint echoes its input.",
+   "suggestion": "", "confidence": 0.4,
+   "evidence": [{"path": "api/services/AssistantClient.js", "line": 12, "code": "exports.handleRequest({ body: { user_id: user.id, facts: facts } }, cb);"}]},
+  {"path": "api/models/Notification.js", "line": 3, "start_line": 0, "severity": "low", "category": "reliability",
+   "title": "Error logged on every send without notificationId", "body": "Most sends have no notificationId, so this logs an error on each.",
+   "suggestion": "", "confidence": 0.75,
+   "evidence": [{"path": "api/models/Notification.js", "line": 3, "code": "logger.error('missing notificationId for ' + user.id);"}]},
+  {"path": "api/services/AssistantClient.js", "line": 12, "start_line": 0, "severity": "low", "category": "tests",
+   "title": "New memory update branch has no tests", "body": "Add a test.", "suggestion": "", "confidence": 0.7,
+   "evidence": [{"path": "api/services/AssistantClient.js", "line": 12, "code": "exports.handleRequest({ body: { user_id: user.id, facts: facts } }, cb);"}]},
+  {"path": "api/models/Notification.js", "line": 2, "start_line": 0, "severity": "medium", "category": "bug",
+   "title": "Wrong check on notificationId", "body": "Compares with undefined.", "suggestion": "", "confidence": 0.8,
+   "evidence": [{"path": "api/models/Notification.js", "line": 2, "code": "if (data.notificationId === undefined) {"}]}
+ ],
+ "checklist": [],
+ "questions": []
+}
