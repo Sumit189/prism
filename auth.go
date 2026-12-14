@@ -423,7 +423,8 @@ func authRoutes(mux *http.ServeMux) {
 		}
 		state := r.URL.Query().Get("state")
 		bound, _ := r.Cookie(oauthCookie)
-		http.SetCookie(w, &http.Cookie{Name: oauthCookie, Value: "", Path: "/auth/google/", MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: oauthCookie, Value: "", Path: "/auth/google/", HttpOnly: true, MaxAge: -1,
+			SameSite: http.SameSiteLaxMode, Secure: strings.HasPrefix(redirectURI(), "https://")}) // deleted with the flags it was set with
 		var boundState, verifier string
 		if bound != nil {
 			boundState, verifier, _ = strings.Cut(bound.Value, ".")
@@ -481,7 +482,8 @@ func authRoutes(mux *http.ServeMux) {
 				log.Printf("signing out: deleting the session: %v", err)
 			}
 		}
-		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, MaxAge: -1, SameSite: http.SameSiteLaxMode})
+		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, MaxAge: -1, SameSite: http.SameSiteLaxMode,
+			Secure: strings.HasPrefix(redirectURI(), "https://")})
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 }

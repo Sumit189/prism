@@ -4618,7 +4618,7 @@ function renderReview(r, tab) {
   };
 
   // ----- tabs (each pane is built once, then shown/hidden) -----
-  const panes = {}, build = { findings: triage, files: filesTab, explainer: (p) => explainerTab(p, r) };
+  const panes = Object.create(null), build = { findings: triage, files: filesTab, explainer: (p) => explainerTab(p, r) };
   let curTab = null;
   const show = (t) => {
     if (!tabs.some(([k]) => k === t)) t = 'findings';

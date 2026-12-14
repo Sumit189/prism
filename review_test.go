@@ -28,6 +28,22 @@ func TestParsePRRef(t *testing.T) {
 	if _, _, _, err := parsePRRef("https://github.com/x/y/issues/3"); err == nil {
 		t.Error("issue link accepted")
 	}
+	// owner and name become paths under <data> (clones, review folders) and GitHub API paths
+	for _, in := range []string{"https://github.com/../y/pull/3", "https://github.com/x/../pull/3", "../x#3", "x/.#3"} {
+		if o, n, _, err := parsePRRef(in); err == nil {
+			t.Errorf("parsePRRef(%q) = %q/%q, want an error", in, o, n)
+		}
+	}
+}
+
+func TestSafeSegment(t *testing.T) {
+	for s, want := range map[string]bool{"acme": true, "my-repo.js": true, "a..b": true, "_x": true, strings.Repeat("a", 100): true,
+		"": false, ".": false, "..": false, "a/b": false, `a\b`: false, "a b": false, "é": false, "a?b": false, "a\x00": false,
+		strings.Repeat("a", 101): false, "x\n": false} {
+		if safeSegment(s) != want {
+			t.Errorf("safeSegment(%q) = %v, want %v", s, !want, want)
+		}
+	}
 }
 
 func TestNormPath(t *testing.T) {

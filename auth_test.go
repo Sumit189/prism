@@ -114,6 +114,9 @@ func login(t *testing.T, h http.Handler) (*httptest.ResponseRecorder, string) {
 	}
 	cb := do(t, h, "GET", "/auth/google/callback?code=good&state="+url.QueryEscape(state), "", map[string]string{"Cookie": oauthCookieOf(t, w)})
 	for _, c := range cb.Result().Cookies() {
+		if c.Name == oauthCookie && (c.MaxAge >= 0 || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode) {
+			t.Fatal("the callback must delete prism_oauth with the flags it was set with (HttpOnly, SameSite=Lax)")
+		}
 		if c.Name == sessionCookie && c.Value != "" {
 			if !c.HttpOnly || c.SameSite != http.SameSiteLaxMode {
 				t.Fatal("session cookie must be HttpOnly and SameSite=Lax")
@@ -211,8 +214,12 @@ func TestGoogleSignIn(t *testing.T) {
 	if w := do(t, h, "GET", "/api/reviews", "", c); w.Code != 401 {
 		t.Fatalf("session from a removed domain still works: %d", w.Code)
 	}
-	if w := do(t, h, "POST", "/auth/logout", "", map[string]string{"Cookie": cookie, "X-Prism": "1"}); w.Code != 200 {
+	w := do(t, h, "POST", "/auth/logout", "", map[string]string{"Cookie": cookie, "X-Prism": "1"})
+	if w.Code != 200 {
 		t.Fatalf("logout: %d", w.Code)
+	}
+	if cs := w.Result().Cookies(); len(cs) != 1 || cs[0].Name != sessionCookie || cs[0].MaxAge >= 0 || !cs[0].HttpOnly || cs[0].SameSite != http.SameSiteLaxMode {
+		t.Fatalf("logout must delete the session cookie with its flags: %+v", cs)
 	}
 }
 

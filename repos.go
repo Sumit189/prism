@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -151,18 +152,11 @@ func canonRepo(s string, names []string) string {
 	return one
 }
 
-// safeSegment is one GitHub owner or repo name: letters, digits, '-', '_', '.', and never "." or "..".
-func safeSegment(s string) bool {
-	if s == "" || s == "." || s == ".." || len(s) > 100 {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-			return false
-		}
-	}
-	return true
-}
+var segmentRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}$`)
+
+// safeSegment is one GitHub owner or repo name: letters, digits, '-', '_', '.', and never "." or "..". It is a
+// regexp match so CodeQL sees the check too: owner and name become paths under <data> and parts of GitHub API paths.
+func safeSegment(s string) bool { return segmentRe.MatchString(s) && s != "." && s != ".." }
 
 // repoParams reads a /api/.../{owner}/{repo|name}/... route's repository and refuses anything that could not be a
 // GitHub owner or name (".." above all: the name becomes a path under <data>/repos).

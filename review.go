@@ -610,9 +610,14 @@ var prRe = []*regexp.Regexp{
 func parsePRRef(s string) (owner, name string, num int, err error) {
 	s = strings.TrimSpace(s)
 	for _, re := range prRe {
-		if m := re.FindStringSubmatch(s); m != nil && safeSegment(m[1]) && safeSegment(m[2]) {
+		m := re.FindStringSubmatch(s)
+		if m == nil {
+			continue
+		}
+		// checked as variables, not m[1]: CodeQL tracks a check on a variable to its later uses, not on an index
+		if owner, name = m[1], m[2]; safeSegment(owner) && safeSegment(name) {
 			fmt.Sscan(m[3], &num)
-			return m[1], m[2], num, nil
+			return owner, name, num, nil
 		}
 	}
 	return "", "", 0, fmt.Errorf("not a pull request link: %q (expected https://github.com/owner/repo/pull/123 or owner/repo#123)", s)
