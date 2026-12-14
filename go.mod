@@ -6,7 +6,7 @@ toolchain go1.26.12
 
 require (
 	github.com/anthropics/anthropic-sdk-go/v2 v2.21.0
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/openai/openai-go/v4 v4.4.0
 )
