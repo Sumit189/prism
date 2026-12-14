@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>prism</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cstyle%3E@media (prefers-color-scheme: dark){path{fill:%23e4e7eb}}%3C/style%3E%3Cpath d='M16 3 29 27H3z' fill='%231c2128'/%3E%3C/svg%3E">
+<script>try{var d=document.documentElement.dataset,t=localStorage.getItem('prism:theme'),a=localStorage.getItem('prism:accent'),z=localStorage.getItem('prism:size');if(t)d.theme=t;if(a)d.accent=a;if(z)d.size=z;if(localStorage.getItem('prism:side')==='collapsed')document.documentElement.dataset.side='collapsed'}catch(e){}</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="side" id="side" aria-label="Sidebar"></aside>
+  <div class="scrim" id="scrim"></div>
+  <div class="main">
+    <header class="top">
+      <button class="ib menu-b" id="menub" type="button" aria-label="Open navigation" aria-expanded="false" aria-controls="side"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg></button>
+      <nav class="crumbs" id="crumbs" aria-label="Breadcrumb"></nav>
+      <button class="ib bordered" id="newt" type="button" title="New review · N" aria-label="New review"><svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>
+      <div class="topbar" id="topbar" aria-hidden="true"><i></i></div>
+    </header>
+    <main id="app" tabindex="-1"></main>
+  </div>
+</div>
+<div id="menu" class="menu" popover role="menu"></div>
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<div class="sr" id="sr-live" aria-live="polite"></div>
+<dialog id="newdlg" class="dlg" aria-label="New review"></dialog>
+<dialog id="palette" class="dlg pal" aria-label="Command palette"></dialog>
+<dialog id="confirmdlg" class="dlg sm" aria-label="Confirm"></dialog>
+<dialog id="keysdlg" class="dlg wide" aria-label="Keyboard shortcuts"></dialog>
+<script src="vendor/dagre.min.js"></script>
+<script src="connect.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

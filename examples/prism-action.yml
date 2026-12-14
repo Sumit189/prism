@@ -1,0 +1,64 @@
+# Ask prism to review every pull request, and (optionally) fail the check on verified high-severity findings, counting
+# a high still open from an earlier push (and failing when the review doesn't finish).
+# Setup: in prism, Settings > Integrations > GitHub Action > Generate token, for this repository (a repository's token
+# reviews only that repository). In this repository, add the secret
+# PRISM_TRIGGER_TOKEN and the variable PRISM_URL (prism's public URL). The runner must be able to reach PRISM_URL:
+# a public URL, or a self-hosted runner on prism's network. The repository must be listed in prism.
+name: prism review
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+concurrency:
+  group: prism-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+permissions: {} # prism uses its own GitHub identity; this job needs no token
+jobs:
+  review:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PRISM_URL: ${{ vars.PRISM_URL }}
+      PRISM_TOKEN: ${{ secrets.PRISM_TRIGGER_TOKEN }}
+      PR: ${{ github.repository }}#${{ github.event.pull_request.number || inputs.pr }}
+      EVENT: ${{ github.event.action || 'workflow_dispatch' }}
+      ACTOR: ${{ github.actor }}
+      FAIL_ON_HIGH: 'true' # set to 'false' to only report
+    steps:
+      - name: Review with prism
+        run: |
+          set -euo pipefail
+          auth=(-H "Authorization: Bearer $PRISM_TOKEN" -H 'Content-Type: application/json')
+          body=$(jq -n --arg pr "$PR" --arg event "$EVENT" --arg by "$ACTOR" '{pr: $pr, event: $event, by: $by}')
+          res=$(curl -sS -X POST "$PRISM_URL/hooks/trigger" "${auth[@]}" -d "$body" -w '\n%{http_code}')
+          code=${res##*$'\n'}; res=${res%$'\n'*}
+          if [ "$code" -ge 300 ]; then echo "::error::prism didn't start a review: $(jq -r '.error // .' <<<"$res" 2>/dev/null || echo "$res")"; exit 1; fi
+          id=$(jq -r .id <<<"$res")
+          echo "prism review $id started"
+          while :; do
+            sleep 20
+            s=$(curl -fsS "$PRISM_URL/hooks/trigger/$id" "${auth[@]}")
+            case "$(jq -r .status <<<"$s")" in
+              running) ;;
+              superseded) id=$(jq -r .replaced_by <<<"$s"); echo "replaced by prism review $id" ;; # a newer trigger
+              *) break ;;
+            esac
+          done
+          jq . <<<"$s"
+          status=$(jq -r .status <<<"$s"); high=$(jq -r .verified_high <<<"$s")
+          {
+            echo "### prism review: $status"
+            echo "Risk: $(jq -r '.risk // "n/a"' <<<"$s") · verified $(jq -r .verified <<<"$s") · needs a human $(jq -r .uncertain <<<"$s")"
+            url=$(jq -r '.review_url // empty' <<<"$s"); [ -n "$url" ] && echo "[Open in prism]($url)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" != done ]; then
+            # a gate that passes when the review didn't finish would let anything through
+            if [ "$FAIL_ON_HIGH" = true ]; then echo "::error::prism did not finish: $(jq -r .error <<<"$s")"; exit 1; fi
+            echo "::warning::prism did not finish: $(jq -r .error <<<"$s")"; exit 0
+          fi
+          if [ "$FAIL_ON_HIGH" = true ] && [ "$high" -gt 0 ]; then echo "::error::prism verified $high high-severity finding(s)"; exit 1; fi

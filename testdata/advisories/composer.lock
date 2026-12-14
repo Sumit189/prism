@@ -1,0 +1,16 @@
+{
+    "packages": [
+        {
+            "name": "guzzlehttp/guzzle",
+            "version": "7.4.0",
+            "dist": {"type": "zip", "url": "https://api.github.com/repos/guzzle/guzzle/zipball/abc"},
+            "notification-url": "https://packagist.org/downloads/"
+        },
+        {
+            "name": "acme/private",
+            "version": "1.0.0",
+            "dist": {"type": "zip", "url": "https://repo.acme.internal/acme-private.zip"}
+        }
+    ],
+    "packages-dev": []
+}

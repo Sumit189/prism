@@ -1,0 +1,6 @@
+.git
+.env
+dist
+prism
+node_modules
+*.test

@@ -1,0 +1,8 @@
+{
+ "0e4b66fca69e": [{"reason": "The non-200 branch of handleRequest logs the echoed body.", "verdict": "confirmed", "confidence": 0.8,
+   "checks": {"present": {"answer": "yes", "ref": "api/services/AssistantClient.js:12"}, "introduced": {"answer": "yes", "ref": "api/services/AssistantClient.js:12"},
+              "reachable": {"answer": "yes", "ref": "api/services/AssistantClient.js:4"}, "impact": {"answer": "yes", "ref": "api/services/AssistantClient.js:4"}}}],
+ "33c3df642e7a": [{"reason": "Runs on every send without a notification.", "verdict": "confirmed", "confidence": 0.75,
+   "checks": {"present": {"answer": "yes", "ref": "api/models/Notification.js:3"}, "introduced": {"answer": "yes", "ref": "api/models/Notification.js:3"},
+              "reachable": {"answer": "yes", "ref": "api/models/Notification.js:2"}, "impact": {"answer": "yes", "ref": "api/models/Notification.js:3"}}}]
+}

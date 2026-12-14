@@ -1,0 +1,15 @@
+[[package]]
+name = "urllib3"
+version = "1.26.4"
+description = "HTTP library"
+optional = false
+
+[[package]]
+name = "acme-internal"
+version = "0.1.0"
+description = "private"
+
+[package.source]
+type = "legacy"
+url = "https://pypi.acme.internal/simple"
+reference = "acme"

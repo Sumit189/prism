@@ -1,0 +1,6 @@
+# pinned
+requests==2.19.0
+Django[argon2]==3.2.1 ; python_version >= "3.8"
+flask>=2.0
+-e git+https://github.com/acme/x.git#egg=x
+local @ file:///tmp/local

@@ -1,0 +1,16 @@
+version = 1
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "." }
+
+[[package]]
+name = "jinja2"
+version = "2.11.2"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "gitpkg"
+version = "1.0.0"
+source = { git = "https://github.com/acme/gitpkg?rev=abc" }

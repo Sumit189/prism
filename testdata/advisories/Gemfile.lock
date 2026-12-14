@@ -1,0 +1,23 @@
+GIT
+  remote: https://github.com/acme/gitgem.git
+  revision: abc
+  specs:
+    gitgem (0.1.0)
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    nokogiri (1.13.0-x86_64-linux)
+      racc (~> 1.4)
+    rack (2.2.3)
+
+GEM
+  remote: https://gems.acme.internal/
+  specs:
+    acme-gem (1.0.0)
+
+PLATFORMS
+  x86_64-linux
+
+DEPENDENCIES
+  nokogiri
