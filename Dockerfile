@@ -16,7 +16,7 @@ COPY . .
 ARG VERSION=docker
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /prism .
 
-FROM node:22-bookworm-slim
+FROM node:26-bookworm-slim
 # git for clones and worktrees, the claude CLI for the Claude Code provider. No gh and no ssh: prism talks to GitHub
 # only through its own GitHub App (Settings > GitHub), and clones over https with the app's installation token
 # passed to each git command in its environment, never in a git config or credential helper.
