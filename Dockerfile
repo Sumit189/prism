@@ -8,7 +8,7 @@
 
 # The exact Go of go.mod's toolchain line: the golang image sets GOTOOLCHAIN=local, so it builds with its own Go and
 # ignores that line. Bump both together.
-FROM golang:1.26.12-bookworm AS build
+FROM golang:1.27.5-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
