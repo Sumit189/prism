@@ -827,8 +827,9 @@ func resumeReview(rv *Review, confirm bool, t *Trigger) (*Review, error) {
 	return nr, nil
 }
 
-// resumeInterrupted resumes reviews a restart cut off (recoverReviews): each the newest of its PR, once (a resume
-// that is itself cut off waits for a person), and never past the usage limit.
+// resumeInterrupted resumes reviews a restart cut off (recoverReviews): each the newest of its PR, and never past the
+// usage limit. One cut off at work is resumed once (a resume that is itself cut off waits for a person, so a review that
+// takes prism down can't do it forever); one still waiting in the queue goes back to it after every restart.
 func resumeInterrupted(ids []string) {
 	for _, id := range ids {
 		rv := getReview(id)
@@ -837,8 +838,9 @@ func resumeInterrupted(ids []string) {
 		}
 		rv.mu.Lock()
 		owner, name, num, replay, auto, trig := rv.PR.Owner, rv.PR.Repo, rv.PR.Number, rv.Replay, rv.AutoResume, rv.Trigger
+		started := rv.StartedAt != ""
 		rv.mu.Unlock()
-		if owner == "" || num == 0 || replay || auto {
+		if owner == "" || num == 0 || replay || auto && started {
 			continue
 		}
 		if revs := reviewsOfPR(owner, name, num); len(revs) == 0 || revs[len(revs)-1].ID != id {
@@ -860,7 +862,7 @@ func resumeInterrupted(ids []string) {
 			continue
 		}
 		nr.mu.Lock()
-		nr.AutoResume = true
+		nr.AutoResume = auto || started
 		nr.mu.Unlock()
 		nr.save()
 		rv.emit(Event{Message: "Resumed after the restart in review " + nr.ID})

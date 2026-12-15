@@ -403,13 +403,15 @@ func TestResumeRunsOnlyUnfinishedShards(t *testing.T) {
 	}
 }
 
-// After a restart, an interrupted review is resumed once (a resume that is cut off again waits for a person), and only
-// when it is the newest review of its PR.
+// After a restart, a review interrupted at work is resumed once (a resume that is cut off again waits for a person), one
+// still waiting in the queue goes back to it every time, oldest first, and only the newest review of a PR.
 func TestRestartRecoveryResumes(t *testing.T) {
 	testHome(t)
 	now := time.Now()
-	putReview(t, &Review{ID: "o-r-1-int", Status: "running", CreatedAt: now.Format(time.RFC3339), PR: PRInfo{Owner: "o", Repo: "r", Number: 1, HeadSHA: "h1"}})
-	putReview(t, &Review{ID: "o-r-2-int", Status: "running", CreatedAt: now.Format(time.RFC3339), AutoResume: true, PR: PRInfo{Owner: "o", Repo: "r", Number: 2, HeadSHA: "h1"}})
+	putReview(t, &Review{ID: "o-r-1-int", Status: "running", CreatedAt: now.Format(time.RFC3339), StartedAt: now.Format(time.RFC3339), PR: PRInfo{Owner: "o", Repo: "r", Number: 1, HeadSHA: "h1"}})
+	putReview(t, &Review{ID: "o-r-2-int", Status: "running", CreatedAt: now.Format(time.RFC3339), StartedAt: now.Format(time.RFC3339), AutoResume: true, PR: PRInfo{Owner: "o", Repo: "r", Number: 2, HeadSHA: "h1"}})
+	putReview(t, &Review{ID: "o-r-4-wait", Status: "running", CreatedAt: now.Add(-time.Minute).Format(time.RFC3339), AutoResume: true, PR: PRInfo{Owner: "o", Repo: "r", Number: 4}})
+	putReview(t, &Review{ID: "o-r-5-wait", Status: "running", CreatedAt: now.Add(time.Second).Format(time.RFC3339), PR: PRInfo{Owner: "o", Repo: "r", Number: 5}})
 	putReview(t, &Review{ID: "o-r-3-old", Status: "running", CreatedAt: now.Add(-time.Hour).Format(time.RFC3339), PR: PRInfo{Owner: "o", Repo: "r", Number: 3, HeadSHA: "h1"}})
 	putReview(t, &Review{ID: "o-r-3-new", Status: "done", CreatedAt: now.Format(time.RFC3339), PR: PRInfo{Owner: "o", Repo: "r", Number: 3, HeadSHA: "h2"}})
 	store.Lock()
@@ -425,7 +427,7 @@ func TestRestartRecoveryResumes(t *testing.T) {
 		return nr, nil
 	}
 	recoverReviews()
-	if strings.Join(resumed, ",") != "o-r-1-int" {
+	if strings.Join(resumed, ",") != "o-r-4-wait,o-r-1-int,o-r-5-wait" {
 		t.Fatalf("resumed %v", resumed)
 	}
 	if r := getReview("o-r-1-int"); r.Status != "error" || !strings.Contains(r.Error, "interrupted") {
@@ -433,6 +435,12 @@ func TestRestartRecoveryResumes(t *testing.T) {
 	}
 	if r := getReview("o-r-1-int-resume"); r == nil || !r.AutoResume {
 		t.Error("the automatic resume must be marked, so it is tried once")
+	}
+	if r := getReview("o-r-4-wait-resume"); r == nil || !r.AutoResume {
+		t.Error("a resume that was waiting again forgot that it is one")
+	}
+	if r := getReview("o-r-5-wait-resume"); r == nil || r.AutoResume {
+		t.Error("a review that never ran used up its one automatic resume")
 	}
 }
 

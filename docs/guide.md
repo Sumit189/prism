@@ -332,7 +332,13 @@ once on the PR with the link.
 The review pass checkpoints `shards.json` as each shard finishes (its files and its output); verdicts are checkpointed
 to `verdicts.json` after each one, and the explainer is saved when ready. A stopped review ends right after its shards
 (it doesn't gate half a review). `recoverReviews` marks reviews a restart cut off as interrupted and resumes each in a
-new review (`resumeInterrupted`): the newest review of its PR only, once (`auto_resume`), never over the usage limit.
+new review (`resumeInterrupted`): the newest review of its PR only, never over the usage limit. One cut off at work
+(`started_at` set) is resumed once (`auto_resume`); one still waiting in the queue goes back to it after every restart.
+
+**The queue** (`reviewSlot` in `review.go`). Reviews run `reviews_at_once` at a time across all repositories (Settings,
+1 to 8, default 1), never two of one PR; the rest wait, still `running`. A review a person started goes ahead of every
+automatic one. An automatic review checks the budget and the usage window again when its turn comes (`pausedAtTurn`):
+a burst of PRs all passes the check at the door before any of them has spent anything.
 
 ## 5. After a comment is posted
 

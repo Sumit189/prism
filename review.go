@@ -191,6 +191,7 @@ type Review struct {
 	Stopped     bool            `json:"stopped,omitempty"`     // status "error" because the user stopped it
 	ReplacedBy  string          `json:"replaced_by,omitempty"` // a newer triggered review of the PR replaced this one
 	CreatedAt   string          `json:"created_at"`
+	StartedAt   string          `json:"started_at,omitempty"` // when its turn came; empty while it waits in the queue
 	Model       string          `json:"model"`
 	Engine      string          `json:"engine,omitempty"`     // fingerprint of the prompts, rules and model that produced it
 	WatchedAt   string          `json:"watched_at,omitempty"` // when its GitHub conversations were last fetched
@@ -805,60 +806,76 @@ func (r *Review) stopWith(why string) error {
 	return nil
 }
 
-// One review at a time per process: parallel reviews are how a 5-hour window gets burned. The rest wait, still "running".
-var reviewSlot = &slot{}
-var runningReview struct {
-	sync.Mutex
-	id string
-}
+// How many reviews run at once is a setting (reviewsAtOnce, 1 by default: parallel reviews are how a 5-hour window gets
+// burned). The rest wait, still "running".
+var reviewSlot = &slot{limit: reviewsAtOnce}
 
-// slot is one place, handed out in order of arrival within two classes: a review a person started in the app goes
+const maxReviewsAtOnce = 8
+
+func reviewsAtOnce() int { return min(max(getSettings().ReviewsAtOnce, 1), maxReviewsAtOnce) }
+
+// slot hands out limit() places in order of arrival within two classes: a review a person started in the app goes
 // ahead of every automatic one (webhook, Action, Slack, comment) and the nightly dream, which would otherwise keep
 // them waiting behind a whole backlog. People start reviews rarely, so the automatic ones still get their turn.
+// Two holders never share a key (a pull request): the second waits, and whoever is behind it may go first.
 type slot struct {
 	mu        sync.Mutex
-	busy      bool
-	high, low []chan struct{}
+	limit     func() int // nil: 1
+	running   []holder
+	high, low []*waiter
 }
 
-// acquire waits for the slot; queued, when it has to wait, is told how many others wait ahead of it.
-func (s *slot) acquire(ctx context.Context, high bool, queued func(ahead int)) error {
+// holder is who has a place: id names it, key is what only one may work on at a time ("" for nothing).
+type holder struct{ id, key string }
+
+type waiter struct {
+	holder
+	ch chan struct{} // closed when the place is handed over
+}
+
+// acquire waits for a place; queued, when it has to wait, is told how many others wait ahead of it and who is running.
+func (s *slot) acquire(ctx context.Context, h holder, high bool, queued func(ahead int, running []string)) error {
+	w := &waiter{h, make(chan struct{})}
 	s.mu.Lock()
-	if !s.busy {
-		s.busy = true
-		s.mu.Unlock()
-		return nil
-	}
-	ch := make(chan struct{})
 	ahead := len(s.high)
 	if high {
-		s.high = append(s.high, ch)
+		s.high = append(s.high, w)
 	} else {
 		ahead += len(s.low)
-		s.low = append(s.low, ch)
+		s.low = append(s.low, w)
+	}
+	s.dispatch()
+	var running []string
+	for _, o := range s.running {
+		running = append(running, o.id)
 	}
 	s.mu.Unlock()
+	select {
+	case <-w.ch:
+		return nil
+	default:
+	}
 	if queued != nil {
-		queued(ahead)
+		queued(ahead, running)
 	}
 	select {
-	case <-ch:
+	case <-w.ch:
 		return nil
 	case <-ctx.Done():
 		s.mu.Lock()
-		waiting := s.drop(ch)
+		waiting := s.drop(w)
 		s.mu.Unlock()
 		if !waiting { // handed over at the same moment: pass it on
-			s.release()
+			s.release(h)
 		}
 		return ctx.Err()
 	}
 }
 
-// drop takes ch off the waiting lists; false when it isn't there (the slot was handed to it).
-func (s *slot) drop(ch chan struct{}) bool {
-	for _, l := range []*[]chan struct{}{&s.high, &s.low} {
-		if i := slices.Index(*l, ch); i >= 0 {
+// drop takes w off the waiting lists; false when it isn't there (a place was handed to it).
+func (s *slot) drop(w *waiter) bool {
+	for _, l := range []*[]*waiter{&s.high, &s.low} {
+		if i := slices.Index(*l, w); i >= 0 {
 			*l = slices.Delete(*l, i, i+1)
 			return true
 		}
@@ -866,32 +883,59 @@ func (s *slot) drop(ch chan struct{}) bool {
 	return false
 }
 
-// release hands the slot to the oldest person-started waiter, else the oldest other one, else frees it.
-func (s *slot) release() {
+// release gives h's place back and hands it on.
+func (s *slot) release(h holder) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var next chan struct{}
-	switch {
-	case len(s.high) > 0:
-		next, s.high = s.high[0], s.high[1:]
-	case len(s.low) > 0:
-		next, s.low = s.low[0], s.low[1:]
-	default:
-		s.busy = false
-		return
+	if i := slices.Index(s.running, h); i >= 0 {
+		s.running = slices.Delete(s.running, i, i+1)
 	}
-	close(next) // still busy: it is next's now
+	s.dispatch()
+}
+
+// wake hands out places a raised limit just opened.
+func (s *slot) wake() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dispatch()
+}
+
+// dispatch fills the free places: the oldest person-started waiter whose key is free, else the oldest other one.
+// The caller holds s.mu.
+func (s *slot) dispatch() {
+	limit := 1
+	if s.limit != nil {
+		limit = s.limit()
+	}
+	for len(s.running) < limit {
+		w := s.next()
+		if w == nil {
+			return
+		}
+		s.drop(w)
+		s.running = append(s.running, w.holder)
+		close(w.ch)
+	}
+}
+
+func (s *slot) next() *waiter {
+	for _, l := range [][]*waiter{s.high, s.low} {
+		for _, w := range l {
+			if w.key == "" || !slices.ContainsFunc(s.running, func(h holder) bool { return h.key == w.key }) {
+				return w
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Review) acquire(ctx context.Context) (func(), error) {
 	r.mu.Lock()
 	high := r.Trigger == nil && !r.Replay // started by a person in the app
+	h := holder{r.ID, strings.ToLower(fmt.Sprintf("%s/%s#%d", r.PR.Owner, r.PR.Repo, r.PR.Number))}
 	r.mu.Unlock()
-	err := reviewSlot.acquire(ctx, high, func(ahead int) {
-		runningReview.Lock()
-		cur := runningReview.id
-		runningReview.Unlock()
-		msg := "Queued behind " + cur
+	err := reviewSlot.acquire(ctx, h, high, func(ahead int, running []string) {
+		msg := "Queued behind " + strings.Join(running, ", ")
 		if ahead > 0 {
 			msg += fmt.Sprintf(" and %d more", ahead)
 		}
@@ -900,10 +944,25 @@ func (r *Review) acquire(ctx context.Context) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	runningReview.Lock()
-	runningReview.id = r.ID
-	runningReview.Unlock()
-	return reviewSlot.release, nil
+	return func() { reviewSlot.release(h) }, nil
+}
+
+// notStartedPrefix starts the error of a queued review whose turn came with the budget or the usage window used up.
+const notStartedPrefix = "not started: "
+
+// pausedAtTurn is why a review nobody is there to confirm must not run now. Checked again when its turn comes: a
+// burst of pull requests all passes the check at the door before any of them has spent anything.
+func (r *Review) pausedAtTurn() string {
+	r.mu.Lock()
+	auto := r.Trigger != nil
+	r.mu.Unlock()
+	if !auto {
+		return ""
+	}
+	if why := overBudget(); why != "" {
+		return why
+	}
+	return needsConfirm("", lastRateLimit())
 }
 
 const ignoreGlobs = ".github/workflows/**,**/package-lock.json,**/yarn.lock,**/pnpm-lock.yaml,**/*.min.js,**/dist/**"
@@ -928,6 +987,13 @@ func (r *Review) run(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	if why := r.pausedAtTurn(); why != "" {
+		return errors.New(notStartedPrefix + why)
+	}
+	r.mu.Lock()
+	r.StartedAt = time.Now().Format(time.RFC3339)
+	r.mu.Unlock()
+	r.save() // a restart tells a review cut off at work from one still waiting (resumeInterrupted)
 	t0 := time.Now()
 	gh := newGH()
 	pr := &ghPR{}

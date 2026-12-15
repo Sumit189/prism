@@ -706,9 +706,10 @@ func nightly(night string) (int, string) {
 			log.Printf("dream: pausing until usage drops: %s", msg)
 			return dreamed, msg
 		}
-		reviewSlot.acquire(context.Background(), false, nil) // behind the reviews people started, like automatic ones
+		h := holder{id: "the nightly dream of " + repo}
+		reviewSlot.acquire(context.Background(), h, false, nil) // behind the reviews people started, like automatic ones
 		rep, err := dreamRepo(o, n, false)
-		reviewSlot.release()
+		reviewSlot.release(h)
 		if err != nil {
 			log.Printf("dream %s: %v", repo, err)
 			continue

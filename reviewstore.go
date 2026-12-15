@@ -115,7 +115,8 @@ func cachedReviews() []*Review {
 func recoverReviews() {
 	var ids []string
 	err := dbRows(`SELECT id FROM reviews WHERE status = 'running'
-		OR (status = 'done' AND NOT submitted AND NOT coalesce((doc->>'manual')::boolean, false) AND coalesce(doc->>'post_error', '') = '')`,
+		OR (status = 'done' AND NOT submitted AND NOT coalesce((doc->>'manual')::boolean, false) AND coalesce(doc->>'post_error', '') = '')
+		ORDER BY created_at, id`, // the queue keeps its order
 		nil, func(r pgx.Rows) error {
 			var id string
 			err := r.Scan(&id)
