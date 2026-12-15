@@ -188,6 +188,8 @@ func publicError(msg string, stopped bool) string {
 	switch {
 	case stopped:
 		return "Stopped before it finished."
+	case strings.HasPrefix(msg, notStartedPrefix):
+		return "Not started: prism's model usage limit or monthly budget is reached right now. An admin can start it from prism."
 	case strings.Contains(msg, "usage limit"):
 		return "The model's usage limit was reached. It will run again on the next push."
 	case strings.HasPrefix(msg, "nothing to review"):

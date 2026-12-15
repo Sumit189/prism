@@ -3801,9 +3801,12 @@ function adminPosting(v) {
     <label class="fl" for="m-budget">${BUDGET[0]}</label>
     <div class="adm-row"><input id="m-budget" type="number" min="0" step="any" inputmode="decimal" placeholder="No limit" value="${v.monthly_budget || ''}" style="max-width:160px"><span class="muted">${BUDGET[1]}</span></div>
     <p class="hint">${BUDGET[2]}</p>
+    <label class="fl" for="m-atonce">Reviews at once</label>
+    <div class="adm-row"><input id="m-atonce" type="number" min="1" max="8" step="1" inputmode="numeric" value="${v.reviews_at_once || 1}" style="max-width:160px"><span class="muted">The rest wait in a queue</span></div>
+    <p class="hint">How many pull requests prism reviews at the same time, across all repositories (1 to 8). More clears a backlog sooner, but uses your model limits, memory and disk faster. With a local model or a Claude subscription, 1 is usually right.</p>
     <p class="err" role="alert" hidden></p><div class="adm-f"><button class="btn" type="submit">Save</button></div></form>`;
   const f = $('#f-posting', box);
-  f.onsubmit = (e) => { e.preventDefault(); admSend(f, '/api/settings', { manual_post: !$('#m-auto', f).checked, monthly_budget: Number($('#m-budget', f).value) || 0 }, 'Posting and budget saved'); };
+  f.onsubmit = (e) => { e.preventDefault(); admSend(f, '/api/settings', { manual_post: !$('#m-auto', f).checked, monthly_budget: Number($('#m-budget', f).value) || 0, reviews_at_once: Number($('#m-atonce', f).value) || 1 }, 'Posting and budget saved'); };
 }
 
 function adminSettings(v) {
@@ -3872,7 +3875,7 @@ async function viewSettings(m, q) {
       ['github', 'GitHub', 'prism’s own GitHub App: how prism reads pull requests, posts reviews and hears about new ones. Admins only.', `<p class="muted">${!me.github_source ? 'GitHub isn’t connected: create prism’s GitHub App and install it on your repositories.' : `prism reads pull requests and posts reviews with its own GitHub App${me.login ? `, as @${esc(me.login)}` : ''}. People call it with <b>${esc(callHow(me))}</b> in a pull request comment.`}</p>${admBox('github', 'form', 1)}`, 'ws'],
       ['repos', 'Repositories', 'Repositories prism reviews automatically or on demand, what each one checks, and how they relate to each other. Admins only.', admBox('repos', [['form', 1], ['rows', 4, { compact: true }]]), 'ws'],
       ['provider', 'Model provider', 'The model prism reviews with: Claude Code, the Anthropic API, OpenAI or a compatible endpoint, Ollama, or a LiteLLM proxy, and which model each pass uses. Admins only.', admBox('provider', 'form', 4), 'ws'],
-      ['posting', 'Posting and budget', 'Whether prism posts reviews by itself, and a monthly limit on model spend. Admins only.', `<p class="st">Model usage this month: <span data-usage class="muted">${sb('14em', 'il')}</span></p>${admBox('posting', 'form', 2)}`, 'ws'],
+      ['posting', 'Posting and budget', 'Whether prism posts reviews by itself, how many run at once, and a monthly limit on model spend. Admins only.', `<p class="st">Model usage this month: <span data-usage class="muted">${sb('14em', 'il')}</span></p>${admBox('posting', 'form', 2)}`, 'ws'],
       ['integrations', 'Integrations', 'Slack, and the GitHub Action for repositories GitHub can’t deliver webhooks for. Background jobs, such as nightly dreaming, are on the Schedules page. Admins only.', admBox('integrations', 'form', 3), 'ws'],
       ['people', 'Sign-in and accounts', 'Who can sign in to prism, and how. Admins only.', `<h3>Google sign-in</h3>${admBox('signin', 'form', 3)}<h3>Accounts</h3><p class="muted">Add teammates here, then send them the sign-in link.</p>${admBox('accounts', [['form', 1], ['rows', 3, { compact: true }]])}`, 'ws'],
       ['license', 'License', 'Free use or who this build is licensed to, and the active PR authors free use is measured by. prism never blocks anything for licensing. Admins only.', admBox('license', 'dl', 4), 'ws'],
