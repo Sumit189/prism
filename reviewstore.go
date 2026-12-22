@@ -25,8 +25,19 @@ var store = struct {
 
 const storeIdle = 15 * time.Minute
 
-// getReview returns the review, loading it when it isn't in memory; nil when there is no such review.
+// getReview returns the review, loading it when it isn't in memory; nil when there is no such review (or it couldn't
+// be read: getReviewErr tells the two apart).
 func getReview(id string) *Review {
+	r, err := getReviewErr(id)
+	if err != nil {
+		log.Printf("loading review %s: %v", id, err)
+	}
+	return r
+}
+
+// getReviewErr is getReview for work that must not take "couldn't read" for "gone" (recovery.go's workers): nil and
+// no error only when there is no such review; a failed read (a timeout, a dropped connection) is the error.
+func getReviewErr(id string) (*Review, error) {
 	store.Lock()
 	r := store.m[id]
 	if r != nil {
@@ -34,22 +45,22 @@ func getReview(id string) *Review {
 	}
 	store.Unlock()
 	if r != nil {
-		return r
+		return r, nil
 	}
 	r, err := loadReview(id)
 	if err != nil {
-		if !noRows(err) {
-			log.Printf("loading review %s: %v", id, err)
+		if noRows(err) {
+			return nil, nil
 		}
-		return nil
+		return nil, err
 	}
 	store.Lock()
 	defer store.Unlock()
 	if x := store.m[id]; x != nil { // loaded twice at once: keep the first
-		return x
+		return x, nil
 	}
 	store.m[id] = r
-	return r
+	return r, nil
 }
 
 func loadReview(id string) (*Review, error) {
@@ -62,11 +73,16 @@ func loadReview(id string) (*Review, error) {
 	if err := json.Unmarshal(doc, r); err != nil {
 		return nil, err
 	}
-	r.created, r.used = created, time.Now()
 	evs, err := dbJSONs[Event](`SELECT body FROM (SELECT id, body FROM review_events WHERE review_id = $1 ORDER BY id DESC LIMIT $2) e ORDER BY id`, id, maxEvents)
 	if err != nil {
 		return nil, err
 	}
+	return loadedReview(r, created, evs), nil
+}
+
+// loadedReview finishes a review read from the database: when it was created, its feed, and its generated text.
+func loadedReview(r *Review, created time.Time, evs []Event) *Review {
+	r.created, r.used = created, time.Now()
 	r.events, r.evSaved = evs, len(evs)
 	if r.Status == "done" { // keep generated text in the current format; people's edits live in the browser
 		for _, f := range r.Findings {
@@ -74,11 +90,76 @@ func loadReview(id string) (*Review, error) {
 		}
 		r.SummaryBody = renderBody(r)
 	}
-	return r, nil
+	return r
+}
+
+// loadReviews reads several reviews in two statements however many there are (their docs, then the newest maxEvents
+// events of each) and keeps them in memory, so reading every review of a busy pull request isn't two queries per
+// review. A review that can't be read is left out and logged, as getReview does.
+func loadReviews(ids []string) {
+	docs, created := map[string]*Review{}, map[string]time.Time{}
+	err := dbRows(`SELECT id, doc, created_at FROM reviews WHERE id = ANY($1)`, []any{ids}, func(row pgx.Rows) error {
+		var id string
+		var doc []byte
+		var at time.Time
+		if err := row.Scan(&id, &doc, &at); err != nil {
+			return err
+		}
+		r := &Review{}
+		if err := json.Unmarshal(doc, r); err != nil {
+			log.Printf("loading review %s: %v", id, err)
+			return nil
+		}
+		docs[id], created[id] = r, at
+		return nil
+	})
+	if err != nil {
+		log.Printf("loading reviews: %v", err)
+		return
+	}
+	evs := map[string][]Event{}
+	err = dbRows(`SELECT review_id, body FROM (SELECT review_id, id, body, row_number() OVER (PARTITION BY review_id ORDER BY id DESC) AS k
+		FROM review_events WHERE review_id = ANY($1)) e WHERE k <= $2 ORDER BY review_id, id`, []any{ids, maxEvents}, func(row pgx.Rows) error {
+		var id string
+		var b []byte
+		if err := row.Scan(&id, &b); err != nil {
+			return err
+		}
+		var e Event
+		if err := json.Unmarshal(b, &e); err != nil {
+			return err
+		}
+		evs[id] = append(evs[id], e)
+		return nil
+	})
+	if err != nil {
+		log.Printf("loading reviews: %v", err)
+		return
+	}
+	store.Lock()
+	defer store.Unlock()
+	for id, r := range docs {
+		if store.m[id] == nil { // loaded at the same time by someone else: keep theirs
+			e := evs[id]
+			if e == nil {
+				e = []Event{} // as loadReview reads none
+			}
+			store.m[id] = loadedReview(r, created[id], e)
+		}
+	}
 }
 
 // reviewsOfPR is every review of the PR, oldest first.
 func reviewsOfPR(owner, name string, num int) []*Review {
+	out, err := reviewsOfPRErr(owner, name, num)
+	if err != nil {
+		log.Printf("reviews of %s/%s#%d: %v", owner, name, num, err)
+	}
+	return out
+}
+
+// reviewsOfPRErr is reviewsOfPR with its database error, for a caller that must not take "couldn't read" for "none".
+func reviewsOfPRErr(owner, name string, num int) ([]*Review, error) {
 	var ids []string
 	err := dbRows(`SELECT id FROM reviews WHERE repo = $1 AND number = $2 ORDER BY created_at, id`, []any{repoKey(owner, name), num}, func(r pgx.Rows) error {
 		var id string
@@ -86,8 +167,16 @@ func reviewsOfPR(owner, name string, num int) []*Review {
 		ids = append(ids, id)
 		return err
 	})
-	if err != nil {
-		log.Printf("reviews of %s/%s#%d: %v", owner, name, num, err)
+	var missing []string
+	store.Lock()
+	for _, id := range ids {
+		if store.m[id] == nil {
+			missing = append(missing, id)
+		}
+	}
+	store.Unlock()
+	if len(missing) > 1 {
+		loadReviews(missing)
 	}
 	var out []*Review
 	for _, id := range ids {
@@ -95,7 +184,7 @@ func reviewsOfPR(owner, name string, num int) []*Review {
 			out = append(out, r)
 		}
 	}
-	return out
+	return out, err
 }
 
 // cachedReviews is what is in memory now (every running review is).
@@ -109,45 +198,6 @@ func cachedReviews() []*Review {
 	return out
 }
 
-// recoverReviews runs at start: a review that was running when prism stopped ended there, and is resumed in a new
-// review that runs only what it didn't finish; one that finished but was never posted waits for a person (prism
-// doesn't post an old review by itself on start-up).
-func recoverReviews() {
-	var ids []string
-	err := dbRows(`SELECT id FROM reviews WHERE status = 'running'
-		OR (status = 'done' AND NOT submitted AND NOT coalesce((doc->>'manual')::boolean, false) AND coalesce(doc->>'post_error', '') = '')
-		ORDER BY created_at, id`, // the queue keeps its order
-		nil, func(r pgx.Rows) error {
-			var id string
-			err := r.Scan(&id)
-			ids = append(ids, id)
-			return err
-		})
-	if err != nil {
-		log.Printf("recovering reviews: %v", err)
-	}
-	var cut []string
-	for _, id := range ids {
-		r := getReview(id)
-		if r == nil {
-			continue
-		}
-		r.mu.Lock()
-		switch {
-		case r.Status == "running":
-			r.Status, r.Error = "error", "interrupted: the app stopped during this review"
-			cut = append(cut, id)
-		case r.Replay:
-			r.Submitted = &Submitted{At: r.CreatedAt, Auto: true, None: replayNote}
-		default:
-			r.Manual, r.Deferred = true, false
-		}
-		r.mu.Unlock()
-		r.save()
-	}
-	resumeInterrupted(cut) // what they finished is kept: each continues in a new review (rereview.go)
-}
-
 // sweepStore drops reviews unused for a while from memory, and removes scratch folders (worktrees included) of
 // reviews nobody opened for two weeks: everything in them is in the database or rebuilt from GitHub. It also prunes the
 // per-commit checkouts under defaults/ and heads/ (sweepCommitTrees).
@@ -156,8 +206,11 @@ func sweepStore() {
 	store.Lock()
 	for id, r := range store.m {
 		r.mu.Lock()
-		busy := r.Status == "running" || r.posting || len(r.subs) > 0 || r.deleted
+		busy := r.Status == "running" || r.posting || len(r.subs) > 0 || r.deleted || r.holds.Load() > 0
 		r.mu.Unlock()
+		r.artMu.Lock()
+		busy = busy || r.users > 0 // borrowed (an explainer, a chat answer): in use
+		r.artMu.Unlock()
 		if !busy && now.Sub(r.used) > storeIdle {
 			delete(store.m, id)
 		}

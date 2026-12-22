@@ -42,6 +42,9 @@ type RepoCfg struct {
 	// Cross-repo map: what lives here. Which repositories this one must stay in step with is the repository graph
 	// (graph_edges.go): links an admin adds there, links learned from reviews, and edges the code graph finds.
 	Role string `json:"role,omitempty"` // written by indexing (index.go), e.g. "Sign-up, login and sessions; issues the JWTs"
+	// RoleLocked: a person wrote Role (here, or by editing it outside prism): indexing and dreaming update the rest of
+	// the description but keep it (dream_summaries_role.go).
+	RoleLocked bool `json:"role_locked,omitempty"`
 	// KeepIndex: when something merges into the main branch, update the code graph (always: it is cheap) and
 	// refresh the model-written description when the change is significant (graph_merge.go). On unless turned off.
 	KeepIndex bool `json:"keep_index"`
@@ -53,17 +56,28 @@ type RepoCfg struct {
 	// branch (off by default).
 	AdvisoriesOff  bool `json:"advisories_off,omitempty"`
 	AdvisoryIssues bool `json:"advisory_issues,omitempty"`
-	// AskLessons: when a pull request merges into the main branch, its people confirm what prism learned from it on
-	// GitHub before it becomes a rule (asks.go). On unless turned off. AskDays is how long prism waits for them
-	// (0: defaultAskDays); AskAutoApply applies what nobody answered instead of handing it to an admin.
-	AskLessons   bool   `json:"ask_lessons"`
-	AskDays      int    `json:"ask_days,omitempty"`
-	AskAutoApply bool   `json:"ask_auto_apply"`
+	// AskLessons: a pull request's people confirm what prism learned from it on GitHub, in prism's reply or at the
+	// merge, before it becomes a rule (asks.go). On unless turned off. AskDays is how long after the merge prism waits
+	// (0: defaultAskDays). What nobody answered is applied when AutoLearn is on, else an admin decides.
+	AskLessons bool `json:"ask_lessons"`
+	AskDays    int  `json:"ask_days,omitempty"`
+	// AutoLearn: "Apply learnings automatically" (learnauto.go). Every proposed learning change for this repository
+	// is applied when it is made instead of waiting in the learnings chat, except changes about security or data and
+	// changes to people's own rules, which still wait unless AutoLearnAll is on too. Both off by default.
+	AutoLearn    bool `json:"auto_learn"`
+	AutoLearnAll bool `json:"auto_learn_all"`
+	// AskAutoApply: the old "Apply unanswered lessons automatically", folded into AutoLearn when settings are read
+	// (RepoCfg.UnmarshalJSON); never stored true again.
+	AskAutoApply bool   `json:"ask_auto_apply,omitempty"`
 	AddedBy      string `json:"added_by,omitempty"`
 	AddedAt      string `json:"added_at,omitempty"`
 	// Visibility: "public" or "private" as GitHub says, "" not known yet (counts as private). Active PR authors are
 	// counted on private repositories only (license.go).
 	Visibility string `json:"visibility,omitempty"`
+	// GitHubState: what GitHub said happened to the repository (hook_repo.go): "archived" or "deleted" (prism does
+	// nothing for it by itself, its data is kept), "moved" (renamed to a name that was listed already: an admin
+	// decides), "" as usual.
+	GitHubState string `json:"github_state,omitempty"`
 }
 
 // repoConfig finds an enabled repository, case-insensitively (GitHub names are).
@@ -234,6 +248,7 @@ func repoRoutes(api registrar) {
 		var form struct {
 			Links        *[]RepoLink `json:"links"`         // absent: the links stay as they are
 			AdvisoriesOn *bool       `json:"advisories_on"` // the form's switch; absent: as it is
+			Role         *string     `json:"role"`          // absent: as it is; typed: kept from then on; "": prism's again
 		}
 		if err := json.Unmarshal(body, &in); err != nil {
 			return nil, codeErr{400, "bad JSON: " + err.Error()}
@@ -262,6 +277,7 @@ func repoRoutes(api registrar) {
 				return nil, err
 			}
 		}
+		role := handRole(r.PathValue("owner"), r.PathValue("name"), form.Role)
 		found := false
 		err := updateSettings(func(s *Settings) {
 			for i := range s.Repos {
@@ -270,11 +286,14 @@ func repoRoutes(api registrar) {
 					c.AutoReview, c.OnDemand, c.Sticky, c.Watch, c.SkipDrafts, c.LearnLinks, c.Depth, c.Hold, c.Gate = in.AutoReview, in.OnDemand, in.Sticky, in.Watch, in.SkipDrafts, in.LearnLinks, in.Depth, in.Hold, in.Gate
 					c.Slack = in.Slack
 					c.LearnMerged, c.Push, c.MainBranch, c.KeepIndex, c.AutoEdges = in.LearnMerged, in.Push, main, in.KeepIndex, in.AutoEdges
-					c.AskLessons, c.AskDays, c.AskAutoApply = in.AskLessons, in.AskDays, in.AskAutoApply
+					c.AskLessons, c.AskDays, c.AutoLearn, c.AutoLearnAll = in.AskLessons, in.AskDays, in.AutoLearn, in.AutoLearnAll
 					if form.AdvisoriesOn != nil {
 						c.AdvisoriesOff = !*form.AdvisoriesOn
 					}
-					full = c.Repo // the role comes from indexing, not from this form
+					if role != nil {
+						c.Role, c.RoleLocked = role.text, role.locked
+					}
+					full = c.Repo
 					found = true
 				}
 			}
@@ -337,6 +356,12 @@ func repoRoutes(api registrar) {
 	}))
 }
 
+// repoTables hold what prism keeps about one repository in a repo column ("owner/name", lower case): purgeRepo
+// deletes their rows, a rename on GitHub moves them (hook_repo.go).
+var repoTables = []string{"decisions", "repo_docs", "rule_versions", "pull_requests", "held_learning", "lesson_asks",
+	"webhook_seen", "mention_poll", "mention_answers", "change_poll", "poll_comments", "code_refs", "code_ifaces",
+	"code_symbols", "code_files", "graph_state", "repo_advisories", "advisory_scans"}
+
 // purgeRepo deletes everything prism stored about a repository, in one transaction: its reviews (their events,
 // files and chats with them), PRs, decisions, learnings and their versions, lesson questions, code graph, links to
 // and from it, advisories and webhook/mention bookkeeping. Then its local clone. Spend is kept: it is the month's
@@ -355,15 +380,15 @@ func purgeRepo(o, n string) error {
 	defer cancel()
 	err := pgx.BeginFunc(ctx, pool(), func(tx pgx.Tx) error {
 		stmts := []string{
-			`DELETE FROM messages WHERE thread = 'repo:' || $1 OR thread IN (SELECT 'review:' || id FROM reviews WHERE lower(repo) = $1)`,
+			`DELETE FROM messages WHERE thread IN ('repo:' || $1, 'repochat:' || $1) OR thread IN (SELECT 'review:' || id FROM reviews WHERE lower(repo) = $1)`,
+			`DELETE FROM chat_reads WHERE thread IN ('repo:' || $1, 'repochat:' || $1) OR thread IN (SELECT 'review:' || id FROM reviews WHERE lower(repo) = $1)`,
 			`DELETE FROM reviews WHERE lower(repo) = $1`, // review_events and review_files cascade
 		}
-		for _, t := range []string{"decisions", "repo_docs", "rule_versions", "pull_requests", "held_learning", "lesson_asks",
-			"webhook_seen", "mention_poll", "code_refs", "code_ifaces", "code_symbols", "code_files", "graph_state",
-			"repo_advisories", "advisory_scans"} {
+		for _, t := range repoTables {
 			stmts = append(stmts, `DELETE FROM `+t+` WHERE lower(repo) = $1`)
 		}
-		stmts = append(stmts, `DELETE FROM repo_edges WHERE lower(from_repo) = $1 OR lower(to_repo) = $1`)
+		stmts = append(stmts, `DELETE FROM repo_edges WHERE lower(from_repo) = $1 OR lower(to_repo) = $1`,
+			`DELETE FROM edge_rules WHERE lower(from_repo) = $1 OR lower(to_repo) = $1`)
 		for _, q := range stmts {
 			if _, err := tx.Exec(ctx, q, key); err != nil {
 				return fmt.Errorf("%s: %w", strings.Fields(q)[2], err)
@@ -374,6 +399,7 @@ func purgeRepo(o, n string) error {
 	if err != nil {
 		return err
 	}
+	forgetStats() // its decisions are gone
 	dir := clonePath(o, n)
 	unlock := lockRepo(dir)
 	defer unlock()

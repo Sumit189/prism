@@ -36,6 +36,28 @@ func TestAuditActionsAreRoutes(t *testing.T) {
 			t.Errorf("audited route %q is not registered", p)
 		}
 	}
+	// every route that can change something is audited with a named action, or exempt with a reason
+	for p := range got {
+		_, named := auditActions[p]
+		_, exempt := auditExempt[p]
+		if !strings.HasPrefix(p, "GET ") && !named && !exempt {
+			t.Errorf("route %q is neither in auditActions nor in auditExempt", p)
+		}
+		if named && exempt {
+			t.Errorf("route %q is both audited and exempt", p)
+		}
+	}
+	for p := range auditExempt {
+		if !got[p] {
+			t.Errorf("exempt route %q is not registered", p)
+		}
+	}
+	if a, ok := auditActionOf("DELETE /api/things/{id}/part"); !ok || a != "things.part.delete" {
+		t.Errorf("a route nobody named: %q %v", a, ok)
+	}
+	if _, ok := auditActionOf("GET /api/things"); ok {
+		t.Error("a GET audited")
+	}
 }
 
 // A settings change, a repository added, members added and changed: one row each, with who, what and which fields,
@@ -322,7 +344,7 @@ func TestSignInWithoutLicense(t *testing.T) {
 }
 
 // Failed sign-ins: an address Google didn't verify is never the actor or the target; the client's address is
-// recorded; failures from one address within a minute are one row with a count.
+// recorded; the same failure (address, reason, account) within a minute is one row with a count.
 func TestSignInFailuresCoalesced(t *testing.T) {
 	h := authServer(t)
 	if err := updateSettings(func(s *Settings) { s.Google.ClientID, s.Google.ClientSecret = "cid", "sec" }); err != nil {
@@ -342,16 +364,25 @@ func TestSignInFailuresCoalesced(t *testing.T) {
 	for range 3 {
 		login(t, h)
 	}
+	n := dbQueries.Load()
+	login(t, h) // a repeat within the minute raises the count in memory: no write to its row
+	if d := dbQueries.Load() - n; d > 3 {
+		t.Errorf("a repeated failure wrote to the database %d times", d)
+	}
+	flushSignInFailures() // what the window's end (or the cleanup job) writes
 	r = auditFor(t, "signin.failure")
-	if len(r) != 1 || auditDetail(t, r[0])["count"] != float64(4) {
-		t.Fatalf("four failures from one address in a minute are one row: %d rows %s", len(r), r[0].Detail)
+	// the same failure from one address in a minute is one row; another person's (or another reason) from the same
+	// address (a proxy's) is its own row, never hidden in the first one's count
+	if len(r) != 2 || r[0].Actor != "eve@example.com" || auditDetail(t, r[0])["count"] != float64(4) || auditDetail(t, r[1])["count"] != float64(1) {
+		t.Fatalf("four of eve's failures in a minute are one row, the unverified claim another: %d rows %s", len(r), r[0].Detail)
 	}
 	signInFailures.Lock()
-	signInFailures.by["192.0.2.1"].since = signInFailures.by["192.0.2.1"].since.Add(-signInFailureWindow) // a minute later
+	k := signInFailureKey("192.0.2.1", "not allowed", "eve@example.com")
+	signInFailures.by[k].since = signInFailures.by[k].since.Add(-signInFailureWindow) // a minute later
 	signInFailures.Unlock()
 	login(t, h)
 	r = auditFor(t, "signin.failure")
-	if len(r) != 2 || r[0].Actor != "eve@example.com" || auditDetail(t, r[0])["count"] != float64(1) {
+	if len(r) != 3 || r[0].Actor != "eve@example.com" || auditDetail(t, r[0])["count"] != float64(1) {
 		t.Fatalf("a minute later, a new row: %+v", r)
 	}
 	if err := updateSettings(func(s *Settings) {

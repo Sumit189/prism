@@ -8,7 +8,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -191,7 +190,12 @@ var (
 func buildCatalog(tree, baseRef, mergeBase, repo string) []Fact {
 	seed, _ := git(tree, "show", baseRef+":"+seedPath)
 	cat := parseSeed(seed, repo)
-	cat = append(cat, parseSeed(readFile(filepath.Join(dataDir(), "system", "system.md")), "")...)
+	cat = append(cat, parseSeed(string(readAdminFile("system/system.md")), "")...) // kept in the database too (storage.go)
+	for _, f := range confirmedCatalog(repo) {                                     // what an admin kept from dreaming (dream_security.go), never what is only proposed
+		if !slices.ContainsFunc(cat, func(x Fact) bool { return x.ID == f.ID }) {
+			cat = append(cat, f)
+		}
+	}
 	if mergeBase == "" {
 		return cat
 	}

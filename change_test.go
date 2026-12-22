@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -837,6 +838,88 @@ func TestChangeRecheckBeforePush(t *testing.T) {
 	}
 	if f.branch(t, "feature") != f.head {
 		t.Error("pushed")
+	}
+	f.cleanedUp(t)
+}
+
+// A change is carried out only while it is asked for: the comment deleted, or edited so it no longer asks prism, before
+// or during the change run means no push and no answer; one GitHub can't show means no push, and the change proposed.
+func TestChangeTakenBack(t *testing.T) {
+	read := readQuestion
+	t.Cleanup(func() { readQuestion = read })
+	for _, c := range []struct {
+		name string
+		now  func(mentionJob) (string, bool, error)
+	}{
+		{"deleted", func(mentionJob) (string, bool, error) { return "", true, nil }},
+		{"edited", func(mentionJob) (string, bool, error) { return "never mind", false, nil }},
+	} {
+		for _, during := range []string{"the first run", "the change run"} {
+			t.Run(c.name+" in "+during, func(t *testing.T) {
+				readQuestion = read
+				f := changeEnv(t, true)
+				first := runModel
+				runModel = func(ctx context.Context, r ModelRun, out any) error {
+					if (len(r.Tools) == 0) == (during == "the first run") {
+						readQuestion = c.now
+					}
+					return first(ctx, r, out)
+				}
+				f.edit = editLine(11, "LINE 11")
+				if err := runMention(threadMention()); err != nil {
+					t.Fatal(err)
+				}
+				if f.branch(t, "feature") != f.head {
+					t.Error("pushed a change nobody asks for")
+				}
+				if len(f.st.thread) != 0 {
+					t.Errorf("answered: %q", f.st.thread)
+				}
+				if during == "the first run" && len(f.runs) != 0 {
+					t.Error("the change run started")
+				}
+				f.cleanedUp(t)
+			})
+		}
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		readQuestion = read
+		f := changeEnv(t, true)
+		f.edit = func(t *testing.T, d string) {
+			editLine(11, "LINE 11")(t, d)
+			readQuestion = func(mentionJob) (string, bool, error) { return "", false, fmt.Errorf("GitHub 502") }
+		}
+		var un *questionUnread
+		if err := runMention(threadMention()); !errors.As(err, &un) || !un.posted { // looked at again later, not made again
+			t.Fatalf("err: %v", err)
+		}
+		if got := f.lastReply(t); !strings.Contains(got, "couldn't read the request again") || f.branch(t, "feature") != f.head || len(f.runs) != 1 {
+			t.Errorf("unreadable: %q", got)
+		}
+	})
+}
+
+// Taken back before the push, and GitHub unreadable right after: still no push and no answer.
+func TestChangeTakenBackThenUnread(t *testing.T) {
+	read := readQuestion
+	t.Cleanup(func() { readQuestion = read })
+	f := changeEnv(t, true)
+	f.edit = func(t *testing.T, d string) {
+		editLine(11, "LINE 11")(t, d)
+		n := 0
+		readQuestion = func(mentionJob) (string, bool, error) {
+			if n++; n == 1 {
+				return "", true, nil
+			}
+			return "", false, fmt.Errorf("GitHub 502")
+		}
+	}
+	var un *questionUnread
+	if err := runMention(threadMention()); !errors.As(err, &un) || un.posted {
+		t.Errorf("err: %v", err)
+	}
+	if len(f.st.thread) != 0 || f.branch(t, "feature") != f.head {
+		t.Errorf("answered or pushed: %q", f.st.thread)
 	}
 	f.cleanedUp(t)
 }

@@ -25,8 +25,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // RuleImport is an import proposal: the whole new document, what it was computed from, and what happened to each
@@ -169,17 +167,15 @@ func renderImport(cur string, items []importItem, label, from string, mayRemove 
 		lines = strings.Split(strings.TrimRight(cur, "\n"), "\n")
 	}
 	rules := rulesList(cur)
-	lineOf := func(ref string) (int, string) {
+	lineOf := func(ref string) (int, int, string) { // the rule's lines, lines[j:end] (a wrapped bullet is one rule)
 		var i int
 		if _, err := fmt.Sscanf(strings.TrimSpace(ref), "R%d", &i); err != nil || i < 1 || i > len(rules) {
-			return -1, ""
+			return -1, -1, ""
 		}
-		for j, l := range lines {
-			if ruleText(l) == rules[i-1] {
-				return j, rules[i-1]
-			}
+		if j, end := ruleSpan(lines, rules[i-1]); j >= 0 {
+			return j, end, rules[i-1]
 		}
-		return -1, ""
+		return -1, -1, ""
 	}
 	oneLine := func(s string) string { return noComment(strings.Join(strings.Fields(s), " ")) }
 	edits, removed := map[int]string{}, map[int]bool{}
@@ -220,7 +216,7 @@ func renderImport(cur string, items []importItem, label, from string, mayRemove 
 			}
 			note(it, "added", text, "", "")
 		case "merge":
-			j, old := lineOf(it.Rule)
+			j, end, old := lineOf(it.Rule)
 			switch {
 			case j < 0 || text == "":
 				note(it, "refused", text, "", "it named no current rule")
@@ -230,14 +226,17 @@ func renderImport(cur string, items []importItem, label, from string, mayRemove 
 				note(it, "conflict", text, old, "the merged wording would drop a specific the rule names; kept the rule as it is")
 			default:
 				prov := "from " + from
-				if m := provRe.FindStringSubmatch(strings.TrimSpace(lines[j])); m != nil {
-					prov = strings.TrimSpace(m[1])
+				if m := provRe.FindStringSubmatch(spanText(lines[j:end])); m != nil {
+					prov = personsProv(m[1]) // merged with the team's own files, applied by an admin: a person's rule now
 				}
 				edits[j] = fmt.Sprintf("- %s <!-- %s edited=%s -->", text, prov, now)
+				for k := j + 1; k < end; k++ { // its continuation lines go with it
+					removed[k] = true
+				}
 				note(it, "merged", text, old, "")
 			}
 		case "remove":
-			j, old := lineOf(it.Rule)
+			j, end, old := lineOf(it.Rule)
 			switch {
 			case j < 0:
 				note(it, "refused", "", "", "it named no current rule")
@@ -246,11 +245,13 @@ func renderImport(cur string, items []importItem, label, from string, mayRemove 
 			case edits[j] != "":
 				note(it, "refused", "", old, "another item already changes this rule")
 			default:
-				removed[j] = true
+				for k := j; k < end; k++ {
+					removed[k] = true
+				}
 				note(it, "removed", "", old, "")
 			}
 		case "duplicate", "conflict":
-			_, old := lineOf(it.Rule)
+			_, _, old := lineOf(it.Rule)
 			note(it, it.Kind, clipRunes(oneLine(it.Text), 600), old, "")
 		case "not_rule":
 			note(it, "not_rule", clipRunes(oneLine(it.Text), 300), "", "")
@@ -421,22 +422,24 @@ func runLearnImport(o, n string, lr *chatRun, files []importFile, imp *RuleImpor
 }
 
 // applyImport writes an import's document (or the admin's edit of it): only if the rules are still the ones it was
-// computed from, and after keeping them in rule_versions so the import can be undone.
-func applyImport(o, n string, imp *RuleImport, edited string) error {
+// computed from, as a version (learnversions.go) so the import can be undone.
+func applyImport(o, n string, imp *RuleImport, edited, by string) error {
 	doc := imp.Doc
 	if strings.TrimSpace(edited) != "" && edited != imp.Doc {
 		doc, imp.Edited = edited, true
 	}
 	learningsMu.Lock()
 	defer learningsMu.Unlock()
-	cur := rulesOf(o, n)
-	if sha(cur) != imp.Base {
-		return codeErr{409, "The rules changed since this import was proposed. Import the files again, or use Edit before applying."}
-	}
-	if err := saveRuleVersion(repoKey(o, n), cur, imp.Label); err != nil {
-		return err
-	}
-	return putRules(o, n, doc)
+	_, err := changeRules(repoKey(o, n), ruleMeta{By: by, Source: srcImport, Note: imp.Label}, func(cur string) (string, error) {
+		if sha(cur) != imp.Base {
+			return cur, codeErr{409, "The rules changed since this import was proposed. Import the files again, or use Edit before applying."}
+		}
+		if imp.Edited { // the admin's own edit of the document: a rule of prism's they reworded is theirs now
+			return markPersonEdits(cur, doc, time.Now().UTC().Format(time.RFC3339)), nil
+		}
+		return doc, nil
+	})
+	return err
 }
 
 // markImportUndone marks the newest applied, not yet undone import with this label as undone, so the chat no longer
@@ -459,58 +462,7 @@ func markImportUndone(o, n, label string) {
 	}
 }
 
-type ruleVersion struct {
-	ID    int64  `json:"id"`
-	At    string `json:"at"`
-	Note  string `json:"note"` // what replaced this version
-	Chars int    `json:"chars"`
-}
-
-const versionPage = 20 // rule versions per page
-
-// ruleVersionPage is one page of the repository's earlier rule versions, newest first (a list, not a
-// conversation): the newest, or those before the id p.Before; the cursor is the oldest id served.
-func ruleVersionPage(o, n string, p histPage) ([]ruleVersion, string) {
-	out := []ruleVersion{}
-	err := dbRows(`SELECT id, at, note, length(body) FROM rule_versions WHERE repo = $1 AND ($2 = 0 OR id < $2) ORDER BY id DESC LIMIT $3`,
-		[]any{repoKey(o, n), p.Before, p.Limit + 1}, func(r pgx.Rows) error {
-			var v ruleVersion
-			var at time.Time
-			if err := r.Scan(&v.ID, &at, &v.Note, &v.Chars); err != nil {
-				return err
-			}
-			v.At = at.Format(time.RFC3339)
-			out = append(out, v)
-			return nil
-		})
-	if err != nil {
-		log.Printf("rule versions of %s/%s: %v", o, n, err)
-	}
-	if len(out) > p.Limit {
-		out = out[:p.Limit]
-		return out, strconv.FormatInt(out[p.Limit-1].ID, 10)
-	}
-	return out, ""
-}
-
 func learnImportRoutes(api registrar) {
-	// The rules' earlier versions, newest first, a page at a time: {versions, next_cursor}; POST /api/dream/{owner}/{repo}/restore puts back the newest.
-	api("GET /api/learnings/{owner}/{repo}/versions", func(w http.ResponseWriter, r *http.Request) (any, error) {
-		o, n, err := repoParams(r)
-		if err != nil {
-			return nil, err
-		}
-		p, err := histPageOf(r, versionPage)
-		if err != nil {
-			return nil, err
-		}
-		if p.After > 0 {
-			return nil, codeErr{400, "versions page backwards only: use before"}
-		}
-		vs, next := ruleVersionPage(o, n, p)
-		return map[string]any{"versions": vs, "next_cursor": next}, nil
-	})
-
 	// Importing is an admin action: it spends Claude usage and its result rewrites the rules once applied.
 	api("POST /api/learnings/{owner}/{repo}/import", adminOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
 		o, n, err := repoParams(r)

@@ -85,8 +85,10 @@ var oldTabs = map[string]func(map[string]any) bool{
 	"triage":    oldNeedsTriage,
 	"running":   func(c map[string]any) bool { return c["status"] == "running" && !oldPRClosed(c) },
 	"submitted": func(c map[string]any) bool { return c["submitted"] != nil && !oldPRClosed(c) },
-	"failed":    func(c map[string]any) bool { return c["status"] == "error" && !oldPRClosed(c) },
-	"closed":    oldPRClosed,
+	"failed": func(c map[string]any) bool {
+		return c["status"] == "error" && c["resumed_by"] == nil && !oldPRClosed(c)
+	},
+	"closed": oldPRClosed,
 }
 
 func filterCards(cs []map[string]any, f func(map[string]any) bool) []map[string]any {
@@ -159,7 +161,7 @@ func TestListTabsMatchOldRules(t *testing.T) {
 		for _, c := range all {
 			prState, _ := c["pr_state"].(string)
 			held := c["manual"] == true || c["post_error"] != ""
-			if got := tabMatch(tab, c["status"].(string), c["submitted"] != nil, held, prState); got != rule(c) {
+			if got := tabMatch(tab, c["status"].(string), c["submitted"] != nil, held, c["resumed_by"] != nil, prState); got != rule(c) {
 				t.Errorf("tabMatch(%q) on %s = %v, want %v", tab, c["id"], got, rule(c))
 			}
 		}
@@ -444,4 +446,24 @@ func mustZone(t *testing.T, name string) *time.Location {
 		t.Skip("no tzdata:", err)
 	}
 	return l
+}
+
+// Two reviews of one pull request started in the same second: the later one is the newest, and the earlier one
+// points at it. CreatedAt has whole seconds and the database the fraction, so newerReview compares the fraction.
+func TestNewerReviewSameSecond(t *testing.T) {
+	authServer(t)
+	base := time.Date(2026, 12, 22, 3, 6, 6, 0, time.UTC)
+	mk := func(id string, ms int) *Review {
+		at := base.Add(time.Duration(ms) * time.Millisecond)
+		rv := &Review{ID: id, Status: "done", CreatedAt: at.Format(time.RFC3339), created: at, PR: PRInfo{Owner: "acme", Repo: "web", Number: 22}}
+		putReview(t, rv)
+		return rv
+	}
+	first, second := mk("acme-web-22-x", 401), mk("acme-web-22-x-2", 931)
+	if got := newerReview(second); got != "" {
+		t.Fatalf("the newest review points at %q", got)
+	}
+	if got := newerReview(first); got != second.ID {
+		t.Fatalf("the earlier review points at %q, want %s", got, second.ID)
+	}
 }

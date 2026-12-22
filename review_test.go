@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,16 @@ func TestNormPath(t *testing.T) {
 		if got := normPath("/repo", in); got != want {
 			t.Errorf("normPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+	// a real top-level b/ folder keeps its name
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "b", "web"), 0o755)
+	os.WriteFile(filepath.Join(root, "b", "web", "token.go"), []byte("package web\n"), 0o644)
+	if got := normPath(root, "b/web/token.go"); got != "b/web/token.go" {
+		t.Errorf("a path under b/: %q", got)
+	}
+	if got := normPath(root, "b/a.js"); got != "a.js" {
+		t.Errorf("the diff prefix: %q", got)
 	}
 }
 
@@ -258,7 +269,7 @@ func TestOldReviewJSONLoads(t *testing.T) {
 func TestPromptTemplatesFillCompletely(t *testing.T) {
 	re := regexp.MustCompile(`\{\{(\w+)\}\}`)
 	provided := map[string][]string{
-		"review.md": {"ctx", "turns", "stop_at", "lead_calls", "catalog", "instructions", "learnings", "scope", "stat", "title", "body", "issues", "existing", "previous", "focus", "leads", "callers", "dependents", "diff", "rest", "related"},
+		"review.md": {"ctx", "turns", "stop_at", "lead_calls", "catalog", "instructions", "learnings", "scope", "stat", "title", "body", "issues", "existing", "previous", "focus", "leads", "callers", "dependents", "diff", "rest", "related", "must_follow"},
 		"verify.md": {"ctx", "reachable_rule", "instructions", "learnings", "catalog", "flow_checklist", "lens", "finding", "evidence", "gate_notes", "hunk", "related", "dependents"},
 	}
 	for name, keys := range provided {
@@ -321,7 +332,7 @@ func prevReview(t *testing.T, id, head, diff string, fs ...*Finding) *Review {
 	return rv
 }
 
-// A rebase (same patch-id, new head) copies the previous result and makes no Claude call.
+// A rebase (same patch-id, new head) copies the previous result, its explainer too, and makes no Claude call.
 func TestIncrementalSamePatchCopiesWithoutClaude(t *testing.T) {
 	testHome(t)
 	tree, mb := fixtureRepo(t, map[string]string{"lib/a.js": numbered(20, nil), "other.js": "x\n"}, map[string]string{"lib/a.js": numbered(20, map[int]string{15: "line 15 changed"})})
@@ -330,7 +341,8 @@ func TestIncrementalSamePatchCopiesWithoutClaude(t *testing.T) {
 	f := &Finding{ID: "f1", Path: "lib/a.js", Line: 15, Severity: "medium", Category: "bug", Title: "Changed line is wrong", Body: "b", Status: "verified",
 		InDiff: true, Selected: true, Confidence: 0.9, Fingerprint: fingerprint("lib/a.js", "Changed line is wrong"),
 		Evidence: []Evidence{{Path: "lib/a.js", Line: 15, Code: "line 15 changed"}}}
-	prevReview(t, "o-r-1-prev", head1, diff1, f)
+	prev := prevReview(t, "o-r-1-prev", head1, diff1, f)
+	prev.Explainer, prev.RiskBeforeEdit = &Explainer{Sequence: "sequenceDiagram\n  A->>B: call"}, true
 
 	// the base moves: three lines inserted at the top of the same file, then the PR is rebased onto it
 	mustGit(t, tree, "checkout", "-q", "-b", "newbase", mb)
@@ -356,6 +368,9 @@ func TestIncrementalSamePatchCopiesWithoutClaude(t *testing.T) {
 	}
 	if g := r.Findings[0]; g.Line != 18 || g.Evidence[0].Line != 18 || !g.InDiff || !g.Selected || g == f {
 		t.Errorf("copied finding not re-anchored: %+v", g)
+	}
+	if !r.RiskBeforeEdit {
+		t.Error("the copied risk was judged before the description edit too")
 	}
 	if f.Line != 15 {
 		t.Error("the previous review must not change")
@@ -455,5 +470,57 @@ func TestTouched(t *testing.T) {
 	}
 	if !touched(focus, &Finding{Path: "b.js", Line: 1, Evidence: []Evidence{{Path: "a.js", Line: 26}}}) {
 		t.Error("touched through evidence in another file")
+	}
+	// a refutation that rests on a guard in another file (present=no, ref a.js:26) is stale once that guard changes,
+	// in the ancestor path (touched) and the carry path (refsPaths); a linked repository's ref is not this diff's
+	refuted := &Finding{Path: "b.js", Line: 30, Checks: &Checks{Present: Check{Answer: "no", Ref: "`a.js:26`"}, Reachable: Check{Answer: "no", Ref: "acme/lib:a.js:5"}}}
+	if !touched(focus, refuted) || touched(focus, withChecks(refuted, nil)) {
+		t.Error("touched through the code a verdict cited")
+	}
+	if ps := refsPaths(refuted); !slices.Contains(ps, "a.js") || slices.Contains(ps, "acme/lib:a.js") {
+		t.Errorf("refsPaths: %v", ps)
+	}
+	// a verdict's refs are the earlier head's lines: ten lines inserted above the cited guard (old line 40) and the
+	// guard removed still touch it, though its new-side lines are 49-50
+	var ins strings.Builder
+	ins.WriteString("diff --git a/g.js b/g.js\n--- a/g.js\n+++ b/g.js\n@@ -9,2 +9,12 @@\n l9\n")
+	for i := range 10 {
+		fmt.Fprintf(&ins, "+n%d\n", i)
+	}
+	ins.WriteString(" l10\n@@ -39,3 +49,2 @@\n l39\n-guard\n l41\n")
+	moved := parseDiff(ins.String())
+	guarded := &Finding{Path: "b.js", Line: 3, Checks: &Checks{Present: Check{Answer: "no", Ref: "g.js:40"}}}
+	if !touched(moved, guarded) || !touchedPrev(moved, &Finding{Path: "g.js", Line: 40}) || touchedPrev(moved, &Finding{Path: "g.js", Line: 25}) {
+		t.Error("a cited guard in the earlier head's lines")
+	}
+}
+
+// Copying a finding to a rebased diff moves every line it cites (anchor, evidence, each data-flow step), not only
+// the anchor: the posted comment's flow must not point at unrelated code. Base-side evidence and other
+// repositories' steps stay as they were.
+func TestShiftFindingMovesFlow(t *testing.T) {
+	shift := func(p string, _ int) int {
+		if p == "a.go" {
+			return 10
+		}
+		return 0
+	}
+	f := &Finding{Path: "a.go", Line: 55, StartLine: 50, Evidence: []Evidence{{Path: "a.go", Line: 40}, {Path: "a.go", Line: 41, Side: "base"}},
+		Flow: &Flow{Source: FlowStep{Path: "a.go", Line: 40}, Hops: []FlowStep{{Path: "a.go", Line: 47}, {Repo: "acme/lib", Path: "a.go", Line: 3}}, Sink: FlowStep{Path: "a.go", Line: 55}}}
+	orig := f.Flow
+	shiftFinding(f, shift, nil)
+	if f.Line != 65 || f.StartLine != 60 || f.Evidence[0].Line != 50 || f.Evidence[1].Line != 41 {
+		t.Fatalf("anchor or evidence: %+v", f)
+	}
+	if f.Flow.Source.Line != 50 || f.Flow.Sink.Line != 65 || f.Flow.Hops[0].Line != 57 || f.Flow.Hops[1].Line != 3 {
+		t.Fatalf("flow: %+v", f.Flow)
+	}
+	if orig.Source.Line != 40 || orig.Hops[0].Line != 47 {
+		t.Fatal("the original finding's flow was changed")
+	}
+	g := &Finding{Path: "a.go", Line: 5, Flow: &Flow{Source: FlowStep{Path: "b.go", Line: 9}}}
+	shiftFinding(g, func(string, int) int { return 1 }, map[string]bool{"a.go": true})
+	if g.Line != 6 || g.Flow.Source.Line != 9 {
+		t.Fatalf("limited to the diff's paths: %+v %+v", g, g.Flow)
 	}
 }

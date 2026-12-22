@@ -27,6 +27,29 @@ type prevFinding struct {
 	Head                  string `json:",omitempty"` // the head SHA that run reviewed
 	Path                  string `json:",omitempty"`
 	Line, StartLine       int    `json:",omitempty"`
+	// Checks: the verifier's answers, whose refs a refutation rests on (touched): a change there makes it stale
+	Checks *Checks `json:",omitempty"`
+	// Bypassed: who set it aside (Status dismissed or accepted) and why: a later review's copy carries it
+	Bypassed *FindingNote `json:",omitempty"`
+	// Removed: a person deleted prism's comment for it on the pull request (Status removed): never posted there again
+	Removed *PrismNote `json:",omitempty"`
+	// Engine: the engine fingerprint of the review it comes from: a refutation by another engine is stale
+	Engine string `json:",omitempty"`
+	// Category and Codes (the lines it cited in its own file, trimmed): with Line, where it was, so the history gate
+	// takes a new finding for it only at the same spot (sameSpot), not anywhere a title repeats
+	Category string   `json:",omitempty"`
+	Codes    []string `json:",omitempty"`
+}
+
+// citedCodes is the code f cited in its own file at its head (evidence on the head side), trimmed (sameSpot).
+func citedCodes(f *Finding) []string {
+	var out []string
+	for _, e := range f.Evidence {
+		if c := strings.TrimSpace(e.Code); c != "" && e.Side != "base" && e.Path == f.Path && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // ---- annotated diff ----
@@ -423,6 +446,11 @@ var fpMarker = regexp.MustCompile(`prism:fp=([0-9a-f]{12})`)
 // the summary already said it; unlike fpMarker it doesn't mean a comment is on the line.
 var sfpMarker = regexp.MustCompile(`prism:sfp=([0-9a-f]{12})(?::([vu]))?`)
 
+// reviewIDMarker finds the review a posted summary came from (reviewMarker, recovery.go): only on its own line at the
+// end of the body (before the summary marker postReview adds), where prism puts it, so text quoted above it never counts.
+var reviewIDMarker = regexp.MustCompile(`(?:^|\n)` + regexp.QuoteMeta(reviewMarkerPrefix) + `([A-Za-z0-9._-]+) -->\s*(?:` +
+	regexp.QuoteMeta(summaryMarker) + `\s*)?$`)
+
 // formatExisting lists earlier comments for the prompt and collects prism's own fingerprints. The fp markers are read
 // before HTML comments are stripped, or prism could never recognise its own earlier posts, and only from prism's own
 // comments (isPrismComment: by prism's account, with its marker): a marker typed by anyone else must not hide a
@@ -458,7 +486,10 @@ func formatExisting(cs []ghComment, me string) (string, map[string]bool) {
 }
 
 // prismMarkers: the fingerprints prism's own comments on the PR carry, on lines (fp) and in summaries (sfp, with
-// the heading they were listed under: "v" or "u", see summaryEntry). It fails rather than return a partial picture.
+// the heading they were listed under: "v" or "u", see summaryEntry), and under "review:<id>" the address of a whole
+// review prism posted (its marker: the outbox, recovery.go), also under "none:<id>" when that was its "nothing new" note,
+// under "same:<fp>" a same-change suggestion prism posted, and under "mention:<kind>:<id>" its
+// answer to that question. It fails rather than return a partial picture.
 func prismMarkers(gh *GH, owner, repo string, num int) (lines map[string]bool, summaries map[string]string, err error) {
 	me := prismLogin()
 	lines, summaries = map[string]bool{}, map[string]string{}
@@ -480,6 +511,18 @@ func prismMarkers(gh *GH, owner, repo string, num int) (lines map[string]bool, s
 			}
 			if summaries[m[1]] != "v" { // verified wins over an earlier "needs confirmation"
 				summaries[m[1]] = h
+			}
+		}
+		if m := sameIDMarker.FindStringSubmatch(c.Body); m != nil { // a same-change suggestion prism posted (commentLanded)
+			summaries["same:"+m[1]] = c.HTMLURL
+		}
+		for _, m := range answerMarker.FindAllStringSubmatch(c.Body, -1) { // prism's answer to a question (retryMention)
+			summaries["mention:"+c.kind()+":"+m[1]] = c.HTMLURL
+		}
+		if m := reviewIDMarker.FindStringSubmatch(c.Body); m != nil && !strings.Contains(c.Body, diagramsMarker) { // a whole review prism posted (not its diagrams): the outbox reads it
+			summaries["review:"+m[1]] = c.HTMLURL
+			if strings.Contains(c.Body, nothingNewTag) { // its "nothing new" note (postNothingNew)
+				summaries["none:"+m[1]] = c.HTMLURL
 			}
 		}
 	}
@@ -539,14 +582,17 @@ func previousRuns(owner, repo string, num int, self string, posted map[string]bo
 			if _, ok := prev[f.Fingerprint]; ok {
 				continue
 			}
-			st := f.Status
+			st, by, rm := f.Status, (*FindingNote)(nil), (*PrismNote)(nil)
 			switch {
+			case f.Removed != nil && (f.Removed.Team || f.Status != "refuted"): // deleted on the pull request: a later review skips it (gate); one refuted since stays refuted unless the team deleted it
+				st, rm = "removed", f.Removed
 			case posted[f.Fingerprint] || f.Outcome == "posted" || f.Outcome == "posted_edited" || f.Outcome == "addressed":
 				st = "posted"
-			case f.Outcome == "dismissed":
-				st = "dismissed"
+			case setAsideOutcome(f.Outcome): // dismissed or accepted: a later review skips it (gate)
+				st, by = f.Outcome, f.Bypassed
 			}
-			prev[f.Fingerprint] = prevFinding{Review: rv.ID, Status: st, Title: f.Title, Head: rv.PR.HeadSHA, Path: f.Path, Line: f.Line, StartLine: f.StartLine}
+			prev[f.Fingerprint] = prevFinding{Review: rv.ID, Status: st, Title: f.Title, Head: rv.PR.HeadSHA, Path: f.Path, Line: f.Line, StartLine: f.StartLine, Checks: f.Checks, Bypassed: by, Removed: rm, Engine: rv.Engine,
+				Category: f.Category, Codes: citedCodes(f)}
 			fmt.Fprintf(&b, "- [%s] %s:%d %s (fp %s, review %s)\n", st, f.Path, f.Line, f.Title, f.Fingerprint, rv.ID)
 		}
 		rv.mu.Unlock()

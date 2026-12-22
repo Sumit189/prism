@@ -8,11 +8,17 @@ a summary comment, following up on its comments, skip drafts, holding comments f
 **related repositories** with a note on what must stay in sync. When a repository is added, prism can **index** it:
 it reads the code and writes down what lives there, its modules, what it exposes and which services it calls. That
 description is what other reviews read about it, and the **Map** (Repositories → Map) shows every repository, its
-links and the links indexing suggests. A reviewer of one side reads the other's checkout,
-and a change that drifts from its counterpart is a finding citing both repos, posted on the PR: linking two repos
-shows the related repo's code to whoever can read the PR. So a public repository's reviews never read a private
-related repository (or one GitHub won't say is public), and a cross-repo finding the verifier couldn't confirm stays
-in the app. With **keep learning** on, two
+links and the links indexing suggests. A reviewer of one side reads the other's checkout (and the checkout of any
+listed repository the code graph finds depending on the change, linked or not). A change that **breaks** its
+counterpart, or **needs a matching change** there (a new required field, a new enum value, a renamed event), is a
+finding naming every repository it reaches, each with what to change there and the counterpart `path:line`; prism
+checks the code on both sides. Code elsewhere that reads what changed, with no break found, is a **May affect**
+heads-up, never a finding. The PR summary, the summary comment and the review page list all of it under **Other
+repositories**, grouped by repository, with links into each one's default branch. That shows the related repo's
+code to whoever can read the PR, so a public repository's reviews never read a private repository (or one GitHub
+won't say is public), linked or found by the graph, and a cross-repo finding the verifier couldn't confirm stays
+in the app. A link can carry a **contract** (what passes between the two) and **cross-repo rules** ("changing X
+here needs Y in repo B"), which reviews read with it. With **keep learning** on, two
 pull requests whose verified findings cross into another listed repo link the two automatically (marked *learned*).
 
 - **Code graph**: prism reads every listed repository's main branch without a model (Go with its own parser, the

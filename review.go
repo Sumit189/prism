@@ -68,31 +68,46 @@ type Finding struct {
 	// Added later, all optional so older review.json files load and re-marshal unchanged.
 	Evidence []Evidence `json:"evidence,omitempty"` // exact lines the reviewer read; side "base" = removed code
 	Flow     *Flow      `json:"flow,omitempty"`     // source -> hops -> sink for data-flow findings
-	Repo     string     `json:"repo,omitempty"`     // another repository (summary only)
-	Bucket   string     `json:"bucket,omitempty"`   // "pre_existing": not caused by this PR
-	Reports  int        `json:"reports,omitempty"`  // >1 when duplicates were merged into this finding
-	Checks   *Checks    `json:"checks,omitempty"`   // the verifier's answers that decided the status
+	Repo     string     `json:"repo,omitempty"`     // another repository (summary only): the first of Repos, kept for older reviews
+	// Repos: every other repository the finding reaches, what must change there and the counterpart (xrepo.go)
+	Repos   []CrossRepo `json:"repos,omitempty"`
+	Bucket  string      `json:"bucket,omitempty"`  // "pre_existing": not caused by this PR
+	Reports int         `json:"reports,omitempty"` // >1 when duplicates were merged into this finding
+	Checks  *Checks     `json:"checks,omitempty"`  // the verifier's answers that decided the status
 	// What the user did with it (set at submit, by dismiss-and-teach, or when a later push touches it).
 	Outcome   string      `json:"outcome,omitempty"`    // posted | posted_edited | skipped | dismissed | addressed | resolved | disputed | ignored
 	Reply     string      `json:"reply,omitempty"`      // disputed: the latest reply on its GitHub thread (the watcher)
 	Thread    *ThreadInfo `json:"thread,omitempty"`     // its GitHub conversation, as last fetched
 	Talk      *Talk       `json:"talk,omitempty"`       // what prism did in that conversation (reply.go)
 	EditRatio float64     `json:"edit_ratio,omitempty"` // posted_edited: 1 - token Jaccard(generated comment, posted body)
+	// OnPR: left out when this review posted because prism's comment for it was on the pull request already (another
+	// review of the PR posted it): there is nothing left to post for it
+	OnPR bool `json:"on_pr,omitempty"`
 	// CarriedFrom: the review this finding was carried over from, unchanged (rereview.go); its verdict and outcome came with it.
 	CarriedFrom string `json:"carried_from,omitempty"`
+	// Accepted: a person accepted it as is after it was posted ("Bypass"): it keeps its posted outcome
+	Accepted bool `json:"accepted,omitempty"`
 	// Guided from the review's chat (rvchat.go): who added, withdrew or corrected it there, and why.
-	Source    string        `json:"source,omitempty"`    // "chat": a person added it from the review's chat
-	Added     *FindingNote  `json:"added,omitempty"`     // source "chat": who added it and why
-	Withdrawn *FindingNote  `json:"withdrawn,omitempty"` // status "withdrawn": who withdrew it, why, and its status before
-	Edited    []FindingEdit `json:"edited,omitempty"`    // each correction from the chat, with what it replaced
+	Source    string       `json:"source,omitempty"`    // "chat": a person added it from the review's chat
+	Added     *FindingNote `json:"added,omitempty"`     // source "chat": who added it and why
+	Withdrawn *FindingNote `json:"withdrawn,omitempty"` // status "withdrawn": who withdrew it, why, and its status before
+	// Bypassed: who set it aside from the review page and why ("Bypass"): discarded when it wasn't posted, accepted
+	// and its thread resolved when it was
+	Bypassed *FindingNote  `json:"bypassed,omitempty"`
+	Edited   []FindingEdit `json:"edited,omitempty"` // each correction from the chat, with what it replaced
 	// Advisory: a known vulnerability in a dependency, from OSV.dev, not from the model (advisory.go).
 	Advisory *AdvisoryHit `json:"advisory,omitempty"`
+	// What people did on the pull request to prism's own comment for it (hook_prism_own.go): deleted it (never posted
+	// again on this PR), edited it (prism keeps their text), or dismissed the review that carried it.
+	Removed         *PrismNote `json:"removed,omitempty"`
+	PersonEdited    *PrismNote `json:"person_edited,omitempty"`
+	ReviewDismissed *PrismNote `json:"review_dismissed,omitempty"`
 
 	gateNote string // deterministic-gate notes for the verifier
 }
 
 type Check struct {
-	Answer string `json:"answer"` // yes | no
+	Answer string `json:"answer"` // yes | no; impact also: unproven
 	Ref    string `json:"ref"`    // path:line
 }
 
@@ -115,7 +130,6 @@ type Stats struct {
 	Refuted       int `json:"refuted"`
 	Uncertain     int `json:"uncertain"`
 	LowConfidence int `json:"low_confidence"`
-	OverCap       int `json:"over_cap"`
 	Merged        int `json:"merged,omitempty"` // duplicates folded into another finding
 	Gated         int `json:"gated,omitempty"`  // stopped by a deterministic gate before verification
 }
@@ -182,6 +196,8 @@ type Submitted struct {
 	Event string `json:"event,omitempty"` // COMMENT | APPROVE | REQUEST_CHANGES
 	Auto  bool   `json:"auto,omitempty"`  // posted by prism when the review finished, not by a person
 	None  string `json:"none,omitempty"`  // prism settled the review without posting anything, and why
+	// More: the reviews posted afterwards with findings a person ticked then (postMore), oldest first
+	More []string `json:"more,omitempty"`
 }
 
 type Review struct {
@@ -223,11 +239,21 @@ type Review struct {
 	// Run costs and phase timings (optional, so older review.json files still load).
 	Runs    []RunStats       `json:"runs,omitempty"`    // one per model run: review pass(es), explainer, verifiers
 	Timings map[string]int64 `json:"timings,omitempty"` // ms per phase: fetch, context, review, verify, render
-	// Cross-repo: the linked repositories checked out for this review (Settings > Repositories).
+	// Cross-repo: the linked repositories checked out for this review (Settings > Repositories), and those the code
+	// graph found depending on the change (Graph).
 	Related []Related `json:"related,omitempty"`
+	// HeadsUps: code in another repository that reads what this PR changed, with no break shown ("may affect"): not
+	// findings, listed under Other repositories (xrepo.go)
+	HeadsUps []HeadsUp `json:"heads_ups,omitempty"`
+	// RiskBeforeEdit: Risk was judged before a description edit refuted one of the findings (hook_prdesc.go).
+	RiskBeforeEdit bool `json:"risk_before_edit,omitempty"`
 	// Trigger says who started a review that ran without a person in the app (webhook, Action, Slack, PR comment).
 	Trigger *Trigger `json:"trigger,omitempty"`
 	Sticky  string   `json:"sticky,omitempty"` // the summary comment's URL, once posted
+	// Diagrams: the comment a person's Post diagrams put on the pull request (POST /api/reviews/{id}/diagrams), so a
+	// second press edits it instead of posting another
+	DiagramsID  int64  `json:"diagrams_id,omitempty"`
+	DiagramsURL string `json:"diagrams_url,omitempty"`
 	// WritersOnly: everything the review read was written by people with write access (reviewWritersOnly), so its
 	// digest may reach the run that can push to the branch. Worked out only where prism may push; false when unknown.
 	WritersOnly bool `json:"writers_only,omitempty"`
@@ -237,6 +263,7 @@ type Review struct {
 	Continued  *Continued `json:"continued,omitempty"`
 	ResumedBy  string     `json:"resumed_by,omitempty"`  // a failed or stopped review: the review that resumed it
 	AutoResume bool       `json:"auto_resume,omitempty"` // prism started it after a restart, to finish an interrupted review
+	Recovery   *Recovery  `json:"recovery,omitempty"`    // it failed, and prism continues it by itself or a person must (recovery.go)
 
 	// Guided: this review was run again from a chat proposal, with the team's notes in its review and verify prompts
 	// (rvchat.go). GuidedRerun: the review a chat proposal ran again from this one.
@@ -245,6 +272,17 @@ type Review struct {
 	// Advisories: what the check of the changed dependencies against OSV.dev did (advisory.go); nil when no
 	// dependency file changed or checking is off.
 	Advisories *AdvisoryCheck `json:"advisories,omitempty"`
+	// SameChange: places in other listed repositories that probably need this pull request's change too
+	// (samechange.go). Never findings of this pull request.
+	SameChange []*SameChange `json:"same_change,omitempty"`
+	// What people did on the pull request to prism's summary comment and its reviews (hook_prism_own.go): deleted the
+	// summary comment (prism posts it again only for a new head, or when a person presses Post summary), edited it
+	// (prism's next update replaces it, with a note), or edited one of its reviews' bodies (kept, never overwritten).
+	SummaryGone   *PrismNote  `json:"summary_gone,omitempty"`
+	SummaryEdited *PrismNote  `json:"summary_edited,omitempty"`
+	ReviewEdits   []PrismNote `json:"review_edits,omitempty"`
+	// PRChange: the pull request's base, title or description changed since this review read it (hook_prdesc.go)
+	PRChange *PRChange `json:"pr_change,omitempty"`
 
 	base       *Review    // the review it continues from, when one was named (Resume, the review chat, re-check)
 	opts       RunOptions // fresh or findings only (rereview.go)
@@ -268,6 +306,14 @@ type Review struct {
 	watchSaved time.Time  // when the watcher last saved it (watch.go saves an unchanged review only now and then)
 	artMu      sync.Mutex // materialize and persistArtifacts, one at a time; users: borrow calls not given back yet
 	users      int
+	// holds: background work holding this *Review across long waits (hold): the store keeps it in memory meanwhile,
+	// or a second copy would be loaded and the two copies' saves would overwrite each other
+	holds atomic.Int32
+	// checkpoints waiting to be stored (checkpoint), and whether a writer is on its way; ckWrite keeps writes in order
+	ckMu      sync.Mutex
+	ckPending map[string][]byte
+	ckBusy    bool
+	ckWrite   sync.Mutex
 }
 
 type PresetInfo struct {
@@ -373,12 +419,15 @@ func (r *Review) cardLocked() map[string]any {
 		"pr":        map[string]any{"owner": r.PR.Owner, "repo": r.PR.Repo, "number": r.PR.Number, "title": r.PR.Title, "url": r.PR.URL},
 		"counts":    map[string]int{"verified": r.Stats.Verified, "uncertain": r.Stats.Uncertain, "refuted": r.Stats.Refuted},
 		"submitted": r.Submitted, "error": errLine(r.Error, 300), "stopped": r.Stopped, "manual": r.Manual,
-		"post_error": errLine(r.PostError, 300), "deferred": r.Deferred}
+		"post_error": errLine(r.PostError, 300), "deferred": r.Deferred, "recovery": r.Recovery}
 	if r.Preset != nil {
 		c["depth"] = r.Preset.Name
 	}
 	if r.BaseReview != "" {
 		c["base_review"] = r.BaseReview
+	}
+	if r.ResumedBy != "" {
+		c["resumed_by"] = r.ResumedBy // continued in another review: not failed (the list's Failed tab leaves it out)
 	}
 	return c
 }
@@ -503,9 +552,94 @@ func (r *Review) artifact(name string) []byte {
 	return b
 }
 
+// checkpoint writes one of a running review's files (pr.diff, shards.json, raw-review.json, verdicts.json…) to the
+// scratch folder, where the pipeline and the model runs read it, and to the database, so a crash or a lost disk
+// mid-review loses nothing a resume needs (artifact reads either). The database write runs in the background and
+// coalesces: files written while one write waits or is in flight go together in the next, each in its newest version,
+// so a burst of shards finishing at once is one write, and the pipeline never waits for it.
+func (r *Review) checkpoint(name string, b []byte) {
+	r.mu.Lock()
+	gone := r.deleted // a deleted review's pipeline, still finishing, must not recreate its folder or rows
+	r.mu.Unlock()
+	if gone {
+		return
+	}
+	os.MkdirAll(r.dir(), privDir)
+	os.WriteFile(filepath.Join(r.dir(), name), b, privFile)
+	r.ckMu.Lock()
+	if r.ckPending == nil {
+		r.ckPending = map[string][]byte{}
+	}
+	r.ckPending[name] = b
+	start := !r.ckBusy
+	r.ckBusy = true
+	r.ckMu.Unlock()
+	if start {
+		go func() {
+			time.Sleep(checkpointDelay)
+			r.storeCheckpoints()
+		}()
+	}
+}
+
+// checkpointDelay lets files written together (shards finishing at once, a batch of verdicts) share one write.
+const checkpointDelay = 200 * time.Millisecond
+
+// storeCheckpoints writes the pending checkpoints to review_files until none is left: one statement per round, in
+// order (ckWrite). The pipeline calls it when it returns, so what it wrote is stored before anything reads the database.
+func (r *Review) storeCheckpoints() {
+	r.ckWrite.Lock()
+	defer r.ckWrite.Unlock()
+	for {
+		r.ckMu.Lock()
+		p := r.ckPending
+		r.ckPending = nil
+		if len(p) == 0 {
+			r.ckBusy = false
+			r.ckMu.Unlock()
+			return
+		}
+		r.ckMu.Unlock()
+		r.mu.Lock()
+		gone := r.deleted
+		r.mu.Unlock()
+		if gone {
+			continue
+		}
+		var names []string
+		var bodies [][]byte
+		for n, b := range p {
+			names, bodies = append(names, n), append(bodies, b)
+		}
+		err := retryBlip(context.Background(), func() error { // a database blip (a failover) is retried in place
+			return dbExec(`INSERT INTO review_files (review_id, name, body) SELECT $1, n, b FROM unnest($2::text[], $3::bytea[]) AS t (n, b)
+			WHERE EXISTS (SELECT 1 FROM reviews WHERE id = $1) ON CONFLICT (review_id, name) DO UPDATE SET body = EXCLUDED.body`, r.ID, names, bodies)
+		})
+		if err != nil {
+			// still failing: the files wait in ckPending (unless rewritten since) for the next checkpoint or the
+			// review's end, so a resume on another machine doesn't pay for them again
+			log.Printf("checkpointing %s of review %s: %v", strings.Join(names, ", "), r.ID, err)
+			r.ckMu.Lock()
+			if r.ckPending == nil {
+				r.ckPending = map[string][]byte{}
+			}
+			for n, b := range p {
+				if _, newer := r.ckPending[n]; !newer {
+					r.ckPending[n] = b
+				}
+			}
+			r.ckBusy = false
+			r.ckMu.Unlock()
+			return
+		}
+	}
+}
+
 // persistArtifacts moves a finished review's files from its scratch folder into the database. The model runs' raw logs
-// (run-*.jsonl) stay on this machine for debugging; the worktree and the context pack are rebuilt from GitHub.
+// (run-*.jsonl) stay on this machine for debugging and can be lost: the review keeps each run's cost, turns and error
+// (Runs), and nothing reads a log after its run; the worktree and the context pack are rebuilt from GitHub.
 func (r *Review) persistArtifacts() {
+	r.storeCheckpoints() // first: the database never ends with an older copy of a file than the one moved there
 	r.artMu.Lock()
 	defer r.artMu.Unlock()
 	if r.users > 0 {
@@ -540,6 +674,14 @@ func (r *Review) persistArtifacts() {
 
 // borrow puts the review's files back in its scratch folder for a reader (a review chat, the explainer) and keeps them
 // there until it calls giveBack: another reader finishing first doesn't move them into the database under it.
+// hold keeps r in the store (sweepStore) until the returned release is called: for work that holds the pointer
+// across model runs or GitHub calls and saves it as it goes.
+func (r *Review) hold() (release func()) {
+	r.holds.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { r.holds.Add(-1) }) }
+}
+
 func (r *Review) borrow() {
 	r.artMu.Lock()
 	r.users++
@@ -594,6 +736,9 @@ func deleteReview(id string) error {
 	defer cancel()
 	return pgx.BeginFunc(ctx, pool(), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM messages WHERE thread = $1`, "review:"+id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM chat_reads WHERE thread = $1`, "review:"+id); err != nil { // attention.go
 			return err
 		}
 		_, err := tx.Exec(ctx, `DELETE FROM reviews WHERE id = $1`, id) // events and files go with it
@@ -661,7 +806,7 @@ type SlackReply struct {
 func startHooks() []func(*Review) { return []func(*Review){stickyStart} }
 
 func doneHooks() []func(*Review) {
-	return []func(*Review){autoPost, learnLinks, slackDone, statusDone, stickyDone}
+	return []func(*Review){autoPost, learnLinks, slackDone, statusDone} // autoPost draws the summary comment last
 }
 
 func runHooks(hooks []func(*Review), r *Review) {
@@ -695,13 +840,16 @@ func startReviewWith(o reviewOpts) (*Review, error) {
 	if o.Run.RecheckOnly { // only verifiers run: the depth's question is about the reviewer
 		confirmDepth = ""
 	}
-	if msg := needsConfirm(confirmDepth, lastRateLimit()); msg != "" {
+	rl := lastRateLimit()
+	if o.Trigger != nil && rl != nil && rl.ResetsAt > 0 && time.Unix(rl.ResetsAt, 0).After(time.Now()) {
+		rl = nil // high usage with a known reset: an automatic review waits for it in the queue (pausedAtTurn)
+	}
+	if msg := needsConfirm(confirmDepth, rl); msg != "" {
 		ask = append(ask, msg)
 	}
-	if why := overBudget(); why != "" {
-		if o.Trigger != nil { // nobody is there to confirm
-			return nil, codeErr{429, "not started: " + why}
-		}
+	// Over budget, an automatic review is queued all the same: it pauses at its turn (pausedAtTurn) with reason budget,
+	// and continues by itself when an admin raises the budget or the month turns. Nobody is there to confirm it.
+	if why := overBudget(); why != "" && o.Trigger == nil {
 		ask = append(ask, why)
 	}
 	if len(ask) > 0 && !confirm {
@@ -715,6 +863,11 @@ func startReviewWith(o reviewOpts) (*Review, error) {
 		Findings: []*Finding{}, Files: []*DiffFile{}, Walkthrough: []WalkItem{}, Checklist: []ChecklistItem{}, Questions: []string{},
 		Trigger: o.Trigger, opts: o.Run, base: o.Run.Base, Guided: o.Run.Guidance,
 	}
+	if b := o.Run.Base; b != nil { // a continuation shows its pull request's title (lists, Problems) before it reads it again
+		b.mu.Lock()
+		r.PR.Title = b.PR.Title
+		b.mu.Unlock()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	r.seq, r.created, r.used = reviewSeq.Add(1), now, now
@@ -723,6 +876,7 @@ func startReviewWith(o reviewOpts) (*Review, error) {
 	store.m[r.ID] = r
 	store.Unlock()
 	r.save() // in the database from the start, so every query sees it
+	reviewQueued(r)
 	r.emit(Event{Phase: "queued", Message: "Queued"})
 	if r.Trigger != nil {
 		runHooks(startHooks(), r)
@@ -741,6 +895,7 @@ func startReviewWith(o reviewOpts) (*Review, error) {
 			r.Status, r.Error = "error", err.Error()
 		}
 		r.mu.Unlock()
+		reviewEnded(r, err, stopped) // paused, retried or needing a person: before the end hooks tell GitHub (recovery.go)
 		if stopped {
 			r.emit(Event{Phase: "error", Message: why})
 		} else if err != nil {
@@ -950,19 +1105,31 @@ func (r *Review) acquire(ctx context.Context) (func(), error) {
 // notStartedPrefix starts the error of a queued review whose turn came with the budget or the usage window used up.
 const notStartedPrefix = "not started: "
 
-// pausedAtTurn is why a review nobody is there to confirm must not run now. Checked again when its turn comes: a
-// burst of pull requests all passes the check at the door before any of them has spent anything.
-func (r *Review) pausedAtTurn() string {
+// pausedAtTurn is why a review must not run now, and when that ends (zero: not known). Checked again when its turn
+// comes: a burst of pull requests all passes the check at the door before any of them has spent anything. A paused
+// model holds every review (its first run would fail); the budget and high usage hold those nobody is there to
+// confirm.
+func (r *Review) pausedAtTurn() (string, time.Time) {
+	if until, why := modelPaused(); !until.IsZero() {
+		return why, until
+	}
 	r.mu.Lock()
 	auto := r.Trigger != nil
 	r.mu.Unlock()
 	if !auto {
-		return ""
+		return "", time.Time{}
 	}
 	if why := overBudget(); why != "" {
-		return why
+		return why, time.Time{}
 	}
-	return needsConfirm("", lastRateLimit())
+	rl := lastRateLimit()
+	if why := needsConfirm("", rl); why != "" {
+		if rl != nil && rl.ResetsAt > 0 && time.Unix(rl.ResetsAt, 0).After(time.Now()) {
+			return why, time.Unix(rl.ResetsAt, 0)
+		}
+		return why, time.Time{}
+	}
+	return "", time.Time{}
 }
 
 const ignoreGlobs = ".github/workflows/**,**/package-lock.json,**/yarn.lock,**/pnpm-lock.yaml,**/*.min.js,**/dist/**"
@@ -986,14 +1153,38 @@ func (r *Review) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer release()
-	if why := r.pausedAtTurn(); why != "" {
-		return errors.New(notStartedPrefix + why)
+	defer func() { release() }()
+	// a limit with a known end keeps the review waiting in the queue, its place given up meanwhile; one without
+	// (the budget) ends it paused, and prism continues it when the budget allows (recovery.go)
+	for {
+		why, until := r.pausedAtTurn()
+		if why == "" {
+			break
+		}
+		if until.IsZero() && overBudget() != "" {
+			return pauseErr{reason: "budget", scope: "budget", why: notStartedPrefix + why}
+		}
+		if until.IsZero() {
+			// high usage with no known reset is a warning, not a limit: this review waits and looks again, but the
+			// provider isn't paused (people's reviews, chats and dreaming still run, and their runs refresh the reading)
+			return pauseErr{reason: "model_limit", why: notStartedPrefix + why, until: pausedRetryAt(pollClock())}
+		}
+		release()
+		release = func() {}
+		r.emit(Event{Phase: "queued", Message: "Waiting: " + why + "; continues at " + until.Format("3:04 PM")})
+		if err := waitPause(ctx, until); err != nil {
+			return err
+		}
+		if release, err = r.acquire(ctx); err != nil {
+			release = func() {}
+			return err
+		}
 	}
 	r.mu.Lock()
 	r.StartedAt = time.Now().Format(time.RFC3339)
 	r.mu.Unlock()
 	r.save() // a restart tells a review cut off at work from one still waiting (resumeInterrupted)
+	reviewStarted(r)
 	t0 := time.Now()
 	gh := newGH()
 	pr := &ghPR{}
@@ -1143,9 +1334,10 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	owner, repo, num, head := r.PR.Owner, r.PR.Repo, r.PR.Number, r.PR.HeadSHA
 	r.mu.Unlock()
 
-	os.MkdirAll(r.dir(), privDir)
-	os.WriteFile(filepath.Join(r.dir(), "pr.diff"), []byte(in.DiffText), privFile) // for ask/chat, which read the review dir
-	os.WriteFile(filepath.Join(r.dir(), "commits.txt"), []byte(in.Commits), privFile)
+	// whatever ends the pipeline, its checkpoints are in the database when it returns
+	defer r.storeCheckpoints()
+	r.checkpoint("pr.diff", []byte(in.DiffText)) // for ask/chat, which read the review dir, and a resume
+	r.checkpoint("commits.txt", []byte(in.Commits))
 
 	// Re-reviews continue from the last review point (rereview.go, incremental.go): a base review of this PR, and
 	// what this run takes from it. eval -live (pin) is a first review: it must not see its own labels, and must not
@@ -1201,7 +1393,7 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 		changedSet[f.Path] = true
 	}
 	instructions, truncated := repoInstructions(tree, in.BaseRef, changed, 30000)
-	learn := learningsFor(owner, repo, sharedLearnings(owner, repo, in.BaseRef))
+	learn := learningsFor(owner, repo, sharedLearnings(owner, repo, in.BaseRef), in.SelfPrivate)
 	previous, prev := "", map[string]prevFinding{}
 	if r.pin == "" {
 		previous, prev = previousRuns(owner, repo, num, r.ID, in.PostedFPs)
@@ -1215,8 +1407,12 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	}
 	callersMD, callersTop, callerCount := callerHits(tree, files, 5, 40)
 	write("callers.md", callersMD)
-	depsTop, depsMD := dependents(ctx, owner, repo, tree, in.MergeBase, files, in.SelfPrivate) // the code graph (graph_query.go)
+	depsTop, depsMD, depRepos, err := dependents(ctx, owner, repo, tree, in.MergeBase, files, in.SelfPrivate) // the code graph (graph_query.go)
+	if err != nil {
+		return fmt.Errorf("the code graph of %s/%s: %w", owner, repo, err)
+	}
 	write("dependents.md", orNone(depsMD))
+	in.Related = append(in.Related, readGraphRepos(owner+"/"+repo, in.SelfPrivate, depRepos, in.Related, func(m string) { r.emit(Event{Phase: "fetch", Message: m}) })...)
 	leads := taintLeads(files, tree, cat, 8)
 	write("taint-leads.md", orNone(renderLeads(leads, 8, 0)))
 	catalog := renderCatalog(cat, changedSet, in.DiffText, 4000)
@@ -1245,18 +1441,27 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 		prevVerdicts = nil // other prompts or another model, or the team's notes: every finding is verified again
 	}
 	// A refuted finding stays suppressed only while its code is unchanged (at the same head, or the push since didn't
-	// touch its lines) and its verdict came from this engine. Otherwise one bad verifier would silence a real bug for
+	// touch it) and its verdict came from this engine. Otherwise one bad verifier would silence a real bug for
 	// the life of the PR, or an old prompt's verdict would outlive the prompt.
 	for fp, p := range prev {
-		if p.Status == "refuted" && ((p.Head != head && (focusFiles == nil || touched(focusFiles, &Finding{Path: p.Path, Line: p.Line, StartLine: p.StartLine}))) || (cp.stale && p.Review == cp.base.ID)) {
+		if p.Status == "refuted" && refutedStale(p, head, r.Engine, cp, focusFiles) {
 			delete(prev, fp)
+			previous = markRefutedStale(previous, fp)
 		}
 	}
-	decided := recentDecisions(owner + "/" + repo)
+	logged, err := queryDecisions(owner+"/"+repo, decisionsSince())
+	if err != nil {
+		return fmt.Errorf("the decisions of %s/%s: %w", owner, repo, err)
+	}
+	decided := latestDecisions(logged)
 	priors := categoryStats(decided)
-	var dismissed []Decision
+	var dismissed, others []Decision
 	for _, d := range decided {
-		if d.Outcome == "dismissed" && (r.pin == "" || d.PR != num) { // eval -live: this PR's dismissals are its labels
+		if r.pin != "" && d.PR == num { // eval -live: this PR's decisions are its labels
+			continue
+		}
+		others = append(others, d)
+		if personSetAside(d) {
 			dismissed = append(dismissed, d)
 		}
 	}
@@ -1264,11 +1469,6 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	p, why, err := choosePreset(r.depth, files, leads, sensitiveModels)
 	if err != nil {
 		return err
-	}
-	if p.ExplainModel == "-" && actionReview(r) {
-		// the Action's PR comment carries the sequence diagram: quick runs the explainer as standard does
-		std := presets["standard"]
-		p.ExplainModel, p.ExplainEffort, p.ExplainBudget = std.ExplainModel, std.ExplainEffort, std.ExplainBudget
 	}
 	reviewModel := p.ReviewModel
 	if reviewModel == "" {
@@ -1286,13 +1486,15 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	turns := p.turnsFor(files)
 	base := map[string]string{
 		"ctx": ctxDir, "out": ctxDir, "title": untrustedText(in.Title), "body": untrustedText(clip(in.Body, 4000)), "stat": in.Stat,
-		"instructions": orNone(instructions), "learnings": orNone(learn), "existing": orNone(in.Existing),
+		"instructions": orNone(instructions), "learnings": orNone(untrustedText(learn)), "existing": orNone(in.Existing),
 		"issues": orNone(in.Issues), "previous": orNone(previous), "catalog": orNone(catalog),
 		"leads": orNone(renderLeads(leads, p.InlineLeads, 3)), "callers": orNone(callersTop), "dependents": orNone(depsTop),
 		"turns": fmt.Sprint(turns), "stop_at": fmt.Sprint(turns * 7 / 10), "lead_calls": fmt.Sprint(turns * 4 / 10),
 		"focus": focus, "related": orNone(renderRelated(in.SelfRole, in.Related)),
 		"team_notes": teamNotes(r.Guided), // appended to the review and verify prompts (withTeamNotes)
 	}
+	// what other repositories changed that this one must follow (dreaming's "explain" switch, dream_explain_follow.go)
+	base["must_follow"] = orNone(mustFollowBlock(owner, repo, in.SelfPrivate))
 	adv := advisories() // waits at most prAdvisoryWait, beside the context build
 	base["advisories_note"] = adv.promptNote()
 	if adv != nil {
@@ -1303,8 +1505,13 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	r.mu.Lock()
 	r.Related = in.Related
 	r.mu.Unlock()
+	sctx, scancel := context.WithCancel(ctx) // a review that stops or fails stops it too
+	defer scancel()
+	sameChanges := r.startSameChange(sctx, sameInput{self: owner + "/" + repo, tree: tree, mergeBase: in.MergeBase, ctxDir: ctxDir, num: num,
+		files: files, related: in.Related, adv: adv, decided: decided, prev: cp.base, stale: cp.stale, preset: p}) // beside the review pass
 	readDirs := append([]string{ctxDir}, relatedDirs(in.Related)...)
 	keepCats := keptCategories(instructions + "\n" + learn)
+	maps.Copy(keepCats, keptFromDecisions(others))
 
 	// Review pass(es) and the explainer run side by side. A failed review cancels the explainer. A file-by-file run
 	// reviews only the files that changed (none: the reviewer doesn't run); a resume at the same head runs the shards
@@ -1325,16 +1532,14 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 		}
 	}
 	explain := p.ExplainModel != "-"
-	if cp.mode == modeCarry && (len(shards) == 0 || cp.sameHead) {
-		switch {
-		case cp.explainer != nil: // the PR's story is what it was
-			r.mu.Lock()
-			r.Explainer = cp.explainer
-			r.mu.Unlock()
-			explain = false
-		case len(shards) == 0 && !actionReview(r):
-			explain = false
-		}
+	// the PR's story is what it was; without one (the base's explainer failed, or it ran before every depth had one)
+	// the explainer runs, a re-check at the same head too, so this review's post carries the diagrams as well
+	if cp.mode == modeCarry && (len(shards) == 0 || cp.sameHead) && cp.explainer != nil {
+		r.mu.Lock()
+		r.Explainer = cp.explainer
+		r.mu.Unlock()
+		r.save() // saved now, as a finished explainer is: a resume of this review cut off before render reuses it too
+		explain = false
 	}
 	r.timing("context", t0)
 	t1 := time.Now()
@@ -1350,7 +1555,7 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ex, err := explainRun(ectx, r, base, tree, readDirs, p.ExplainModel, p.ExplainEffort, p.ExplainBudget)
+			ex, err := explainRun(ectx, r, base, tree, readDirs, p.ExplainModel, p.ExplainEffort, p.ExplainBudget, p.ExplainTurns)
 			r.mu.Lock()
 			if err != nil {
 				r.ExplainErr = err.Error()
@@ -1393,7 +1598,7 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	if len(raws) > 0 {
 		raw = combineRaws(raws)
 	}
-	raw.save(r.dir())
+	r.checkpoint("raw-review.json", raw.encode())
 	if len(shards) > 0 || explain {
 		r.timing("review", t1)
 	}
@@ -1414,8 +1619,17 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	}
 	env.PostedFPs, env.Previous, env.KeepCats = in.PostedFPs, prev, keepCats
 	env.Priors, env.Dismissed = priors, dismissed
-	saveReplay(r.dir(), in.MergeBase, env)
+	r.checkpoint("replay.json", replayJSON(in.MergeBase, env))
 	findings, alias := mergeFindings(toFindings(raw, tree, env))
+	hs := raw.HeadsUps
+	if cp.findings() { // the base's heads-ups about files this run didn't review again come with its findings
+		for _, h := range cp.snap.HeadsUps {
+			if p, _, _ := strings.Cut(h.From, ":"); h.From == "" || cp.keep[p] {
+				hs = append(hs, h)
+			}
+		}
+	}
+	heads := checkHeadsUps(hs, env)
 	stats := Stats{Raised: len(raw.Findings), Merged: len(raw.Findings) - len(findings)}
 	findings, advDup := dropAdvisoryDuplicates(findings, adv) // the model repeating an advisory prism raises itself
 	stats.Merged += advDup
@@ -1444,8 +1658,11 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	}
 	r.overviewLocked(raw, len(shards) > 0, cp, alias, ids)
 	all := mergeAdvisoryFindings(append(findings, carried...), advFindings, adv.ran(), &stats)
-	r.Findings, r.Stats = all, stats
+	r.Findings, r.Stats, r.HeadsUps = all, stats, heads
 	r.mu.Unlock()
+	if r.pin == "" {
+		keepRemoved(r)
+	}
 	r.save()
 
 	verify, verdicts := r.carryVerdicts(verify, prevRv, prevVerdicts, focusFiles, env)
@@ -1455,10 +1672,24 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	}
 	verify = append(verify, again...)
 	t2 := time.Now()
-	r.verifyAll(ctx, verify, env, base, verdicts)
+	stop := r.verifyAll(ctx, verify, env, base, verdicts)
 	r.timing("verify", t2)
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	r.mu.Lock()
+	limited := slices.ContainsFunc(verify, unverifiedForLimit)
+	r.mu.Unlock()
+	if limited { // the usage limit, the budget or rejected credentials stopped the verifiers: the resume verifies only the rest
+		if why := overBudget(); why != "" {
+			return pauseErr{reason: "budget", scope: "budget", why: "the verifiers stopped: " + why}
+		}
+		// on the provider that failed (a second-opinion verifier's, not the reviewer's): only its scope pauses
+		prov := cmpOr(stop.provider, activeProvider())
+		if stop.class == "auth" { // a person must fix the key: not a pause, and not called a usage limit
+			return &ModelError{Class: "auth", Msg: "the verifiers stopped: " + providerLabel(prov) + " rejected the credentials", Provider: prov}
+		}
+		return &ModelError{Class: "usage_limit", Msg: "the verifiers stopped at the usage limit", Provider: prov}
 	}
 	if len(again) > 0 {
 		r.mu.Lock()
@@ -1468,12 +1699,15 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 		r.mu.Unlock()
 	}
 
+	same := sameChanges()
 	t3 := time.Now()
 	r.emit(Event{Phase: "render", Message: "Rendering review"})
 	r.mu.Lock()
+	r.SameChange = same
+	anchorInDiff(r.Findings, env.Diff)
 	finalize(r.Findings, &r.Stats, priors)
 	for _, f := range r.Findings {
-		if f.CarriedFrom != "" && in.PostedFPs[f.Fingerprint] { // its comment is on the PR already
+		if f.Removed != nil || (f.CarriedFrom != "" && in.PostedFPs[f.Fingerprint]) { // its comment was deleted there, or is on the PR already
 			f.Selected = false
 		}
 	}
@@ -1588,6 +1822,7 @@ func combineRaws(raws []rawReview) rawReview {
 		out.Walkthrough = append(out.Walkthrough, rw.Walkthrough...)
 		out.Questions = append(out.Questions, rw.Questions...)
 		out.Findings = append(out.Findings, rw.Findings...)
+		out.HeadsUps = append(out.HeadsUps, rw.HeadsUps...)
 		for _, c := range rw.Checklist {
 			if c.Finding > 0 {
 				c.Finding += offset
@@ -1610,18 +1845,19 @@ func combineRaws(raws []rawReview) rawReview {
 var sevRank = map[string]int{"high": 0, "medium": 1, "low": 2}
 
 type rawFinding struct {
-	Path       string     `json:"path"`
-	Line       int        `json:"line"`
-	StartLine  int        `json:"start_line"`
-	Severity   string     `json:"severity"`
-	Category   string     `json:"category"`
-	Title      string     `json:"title"`
-	Body       string     `json:"body"`
-	Suggestion string     `json:"suggestion"`
-	Confidence float64    `json:"confidence"`
-	Evidence   []Evidence `json:"evidence,omitempty"`
-	Repo       string     `json:"repo,omitempty"`
-	Flow       *Flow      `json:"flow,omitempty"`
+	Path       string      `json:"path"`
+	Line       int         `json:"line"`
+	StartLine  int         `json:"start_line"`
+	Severity   string      `json:"severity"`
+	Category   string      `json:"category"`
+	Title      string      `json:"title"`
+	Body       string      `json:"body"`
+	Suggestion string      `json:"suggestion"`
+	Confidence float64     `json:"confidence"`
+	Evidence   []Evidence  `json:"evidence,omitempty"`
+	Repo       string      `json:"repo,omitempty"` // older outputs: one other repository, its counterpart in evidence
+	Repos      []CrossRepo `json:"repos,omitempty"`
+	Flow       *Flow       `json:"flow,omitempty"`
 }
 
 type rawReview struct {
@@ -1635,16 +1871,25 @@ type rawReview struct {
 		Status  string `json:"status"`
 		Finding int    `json:"finding"`
 	} `json:"checklist"`
-	Questions []string `json:"questions"`
+	Questions []string  `json:"questions"`
+	HeadsUps  []HeadsUp `json:"heads_ups,omitempty"`
 }
 
-func (raw rawReview) save(dir string) {
+// encode is raw-review.json: what the review pass(es) returned, before the gates.
+func (raw rawReview) encode() []byte {
 	b, _ := json.MarshalIndent(raw, "", " ")
-	os.WriteFile(filepath.Join(dir, "raw-review.json"), b, privFile)
+	return b
 }
 
+// normPath is a path the model gave, relative to root: git's "b/" diff prefix is taken off, unless the checkout has
+// a top-level b/ that the path really is in.
 func normPath(root, p string) string {
-	p = strings.TrimPrefix(strings.TrimPrefix(p, "b/"), "./")
+	if rest, ok := strings.CutPrefix(p, "b/"); ok {
+		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(p))); root == "" || err != nil {
+			p = rest
+		}
+	}
+	p = strings.TrimPrefix(p, "./")
 	if filepath.IsAbs(p) {
 		if rel, err := filepath.Rel(root, p); err == nil {
 			p = rel

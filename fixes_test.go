@@ -39,12 +39,23 @@ func TestDecideNeedsRefForNo(t *testing.T) {
 	if s, _ := decide(f, Verdict{Checks: &Checks{bare, yes, yes, yes}, Verdict: "uncertain"}, env); s != "uncertain" {
 		t.Errorf("present no without a ref and not refuted: %s", s)
 	}
-	if s, _ := decide(f, Verdict{Checks: &Checks{bare, yes, yes, yes}, Verdict: "refuted"}, env); s != "refuted" {
-		t.Errorf("present no with verdict refuted: %s", s)
+	// the model's own "refuted" doesn't stand in for the ref: a refuted finding is hidden
+	if s, _ := decide(f, Verdict{Checks: &Checks{bare, yes, yes, yes}, Verdict: "refuted"}, env); s != "uncertain" {
+		t.Errorf("present no with verdict refuted but no ref: %s", s)
+	}
+	if s, _ := decide(f, Verdict{Checks: &Checks{Check{"no", "a.js:3"}, yes, yes, yes}, Verdict: "refuted"}, env); s != "refuted" {
+		t.Errorf("present no with a ref: %s", s)
 	}
 	f.Severity = "medium"
 	if s, b := decide(f, Verdict{Checks: &Checks{yes, bare, yes, yes}, Verdict: "confirmed"}, env); s == "skipped" || b != "" {
 		t.Errorf("introduced no without a ref must not skip as pre-existing: %s %s", s, b)
+	}
+	// an introduced "no" citing the line this PR added proves nothing about the code predating it
+	if s, b := decide(f, Verdict{Checks: &Checks{yes, Check{"no", "a.js:2"}, yes, yes}, Verdict: "confirmed"}, env); s == "skipped" || b != "" {
+		t.Errorf("introduced no on an added line: %s %s", s, b)
+	}
+	if s, b := decide(f, Verdict{Checks: &Checks{yes, Check{"no", "a.js:1-2"}, yes, yes}, Verdict: "confirmed"}, env); s != "skipped" || b != "pre_existing" {
+		t.Errorf("introduced no on a range with an older line: %s %s", s, b)
 	}
 }
 

@@ -34,6 +34,9 @@ func linkTargets(r *Review) []string {
 			continue
 		}
 		add(f.Repo)
+		for _, c := range f.Repos { // every repository it reaches (xrepo.go)
+			add(c.Repo)
+		}
 		if f.Flow != nil {
 			for _, s := range f.Flow.steps() {
 				add(s.Repo)

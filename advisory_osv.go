@@ -7,8 +7,9 @@ package main
 //
 // Cached in Postgres: osv_queries keeps each package@version's answer for osvQueryTTL (6 hours); advisories keeps each
 // advisory's record and is fetched again only when OSV reports a newer modified time. Every request goes through
-// one global gate: requests are spaced, and a 429 or 5xx pauses all of them (honouring Retry-After, else backing off
-// from 30 seconds to 10 minutes), during which callers get errOSVPaused at once instead of waiting.
+// one global gate (osvWait, in recovery.go with prism's other pauses): requests are spaced, and a 429 or 5xx pauses
+// all of them (honouring Retry-After, else backing off from 30 seconds to 10 minutes), during which callers get
+// errOSVPaused at once instead of waiting.
 
 import (
 	"bytes"
@@ -90,60 +91,6 @@ func (v *OSVVuln) aliasesIn(m map[string]*OSVVuln) []string {
 type osvRef struct {
 	ID       string `json:"id"`
 	Modified string `json:"modified"`
-}
-
-// ----- the gate -----
-
-var osvGate struct {
-	sync.Mutex
-	next        time.Time
-	pausedUntil time.Time
-	backoff     time.Duration
-}
-
-// osvWait takes the next slot, or says OSV paused prism.
-func osvWait(ctx context.Context) error {
-	osvGate.Lock()
-	now := time.Now()
-	if now.Before(osvGate.pausedUntil) {
-		osvGate.Unlock()
-		return errOSVPaused
-	}
-	at := osvGate.next
-	if at.Before(now) {
-		at = now
-	}
-	osvGate.next = at.Add(osvMinGap)
-	osvGate.Unlock()
-	if d := time.Until(at); d > 0 {
-		select {
-		case <-time.After(d):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
-}
-
-// osvPause: OSV answered 429 or 5xx.
-func osvPause(retryAfter string) {
-	osvGate.Lock()
-	defer osvGate.Unlock()
-	d := 30 * time.Second
-	if osvGate.backoff > 0 {
-		d = min(osvGate.backoff*2, 10*time.Minute)
-	}
-	osvGate.backoff = d
-	if s, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && s > 0 {
-		d = min(time.Duration(s)*time.Second, 30*time.Minute)
-	}
-	osvGate.pausedUntil = time.Now().Add(d)
-}
-
-func osvOK() {
-	osvGate.Lock()
-	osvGate.backoff = 0
-	osvGate.Unlock()
 }
 
 // osvDo sends one request to OSV and decodes the answer.

@@ -317,13 +317,21 @@ func TestHookBodyBounded(t *testing.T) {
 	if code := do(t, h, "POST", "/hooks/github", "{}", map[string]string{"X-GitHub-Event": "ping"}).Code; code != 401 {
 		t.Fatalf("unsigned body: %d", code)
 	}
-	// the bytes of bodies being read at once are bounded, not the connections
-	oldB := hookBudget
+	// the bytes of bodies being read at once are bounded, not the connections; small bodies have their own budget
+	oldB, oldS, oldC := hookBudget, hookSmallBudget, hookClientSmall
 	hookBudget = 10
+	if code := do(t, h, "POST", "/hooks/github", `{"zen":"more than ten bytes"}`, signed).Code; code == 503 {
+		t.Fatal("large bodies' budget kept a small body out")
+	}
+	hookSmallBudget = 10
 	code := do(t, h, "POST", "/hooks/github", `{"zen":"more than ten bytes"}`, signed).Code
-	hookBudget = oldB
-	if code != 503 || hookInFlight.Load() != 0 {
-		t.Fatalf("bodies over the byte budget: %d, %d bytes still charged", code, hookInFlight.Load())
+	hookSmallBudget = oldS
+	// one client address can't fill a budget alone
+	hookClientSmall = 10
+	code2 := do(t, h, "POST", "/hooks/github", `{"zen":"more than ten bytes"}`, signed).Code
+	hookBudget, hookClientSmall = oldB, oldC
+	if code != 503 || code2 != 503 || hookInFlight.Load() != 0 || hookSmallFlight.Load() != 0 || len(hookClients.m) != 0 {
+		t.Fatalf("bodies over the byte budget: %d %d, %d+%d bytes still charged, %d clients", code, code2, hookInFlight.Load(), hookSmallFlight.Load(), len(hookClients.m))
 	}
 
 	old := hookReadTimeout
@@ -539,3 +547,39 @@ func TestValidOllamaHost(t *testing.T) {
 		t.Error("an unusable host still falls back to the default at run time")
 	}
 }
+
+// A late or out-of-order push event for a head the PR has moved past neither stops the review of the PR's head nor
+// starts another of it; a head that merely differs (GitHub's API a moment behind its own webhook) still starts one.
+func TestStaleHeadTriggerKeepsRunningReview(t *testing.T) {
+	_, _, launched := hookEnv(t)
+	oldF, oldB := fetchPR, headBehind
+	t.Cleanup(func() { fetchPR, headBehind = oldF, oldB })
+	fetchPR = func(string, string, int) (*ghPR, error) {
+		pr := &ghPR{State: "open"}
+		pr.Head.SHA = "bbbbbbb"
+		return pr, nil
+	}
+	headBehind = func(_, _, base, head string) (bool, error) { return base == "aaaaaaa" && head == "bbbbbbb", nil }
+	stopped := false
+	running := &Review{ID: "rvB", Status: "running", PR: PRInfo{Owner: "acme", Repo: "api", Number: 7, HeadSHA: "bbbbbbb"},
+		Trigger: &Trigger{Source: "github", Event: "synchronize", Head: "bbbbbbb", Depth: "standard"}, cancel: func() { stopped = true }}
+	putReview(t, running)
+	rv, err := triggerReview(Trigger{Source: "github", Event: "synchronize", Head: "aaaaaaa"}, "acme", "api", 7, "standard")
+	if err != nil || rv != running || len(*launched) != 0 || stopped {
+		t.Fatalf("a stale push event: %v, %v, %d launched, stopped %v", rv, err, len(*launched), stopped)
+	}
+	// finished: the stale event is answered as already reviewed, not reviewed again
+	running.mu.Lock()
+	running.Status = "done"
+	running.mu.Unlock()
+	running.save()
+	if _, err := triggerReview(Trigger{Source: "github", Event: "synchronize", Head: "aaaaaaa"}, "acme", "api", 7, "standard"); !isAlreadyReviewed(err) || len(*launched) != 0 {
+		t.Fatalf("a stale push event after the review finished: %v, %d launched", err, len(*launched))
+	}
+	// a newer head than GitHub's API reports yet: not stale, reviewed
+	if _, err := triggerReview(Trigger{Source: "github", Event: "synchronize", Head: "ccccccc"}, "acme", "api", 7, "standard"); err != nil || len(*launched) != 1 {
+		t.Fatalf("a head GitHub's API doesn't show yet: %v, %d launched", err, len(*launched))
+	}
+}
+
+func isAlreadyReviewed(err error) bool { _, ok := err.(alreadyReviewed); return ok }

@@ -26,6 +26,9 @@ func seedReview(i, repos int, base time.Time, heavy bool) *Review {
 		rv.Status = "running"
 	case k == 1:
 		rv.Status, rv.Error = "error", "claude: the run failed\nstack…"
+		if i%40 == 21 { // paused, then continued in another review: not failed
+			rv.ResumedBy = rv.ID + "-resume"
+		}
 	case k == 2:
 		rv.Status, rv.Error, rv.Stopped = "error", "Stopped by you", true
 	case k <= 5: // finished and held for a person

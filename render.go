@@ -157,7 +157,7 @@ func renderBody(r *Review) string {
 		}
 		L = append(L, "", "</details>")
 	}
-	if d := diagramsSection(r.Explainer); len(d) > 0 {
+	if d := diagramsSection(r.Explainer, r.ExplainErr); len(d) > 0 {
 		L = append(L, safeText(strings.Join(d, "\n"))) // one string, so safeText sees the fences
 	}
 	if r.Coverage != nil && len(r.Coverage.UnreadFiles) > 0 {
@@ -165,11 +165,14 @@ func renderBody(r *Review) string {
 	}
 	var outside, human []*Finding
 	for _, f := range r.Findings {
-		if f.Advisory != nil { // listed under their own heading (advisorySummary)
+		if f.Advisory != nil || setAsideOutcome(f.Outcome) { // advisories have their own heading; a discarded one isn't said
 			continue
 		}
 		switch summaryEntry(f) {
 		case "v":
+			if f.Repo != "" { // under Other repositories, with what to change there
+				continue
+			}
 			outside = append(outside, f)
 		case "u":
 			human = append(human, f)
@@ -196,6 +199,8 @@ func renderBody(r *Review) string {
 		}
 		L = append(L, "", "</details>")
 	}
+	// one "Other repositories" section: the impact (xrepo.go) and the same change suggested there (samechange.go)
+	L = append(L, otherReposSection(r, sameChangeSummary(r))...)
 	L = append(L, advisorySummary(r)...)
 	if len(r.Checklist) > 0 {
 		num := map[string]int{}

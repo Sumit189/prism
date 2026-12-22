@@ -688,3 +688,48 @@ func TestAppNamedAfterItsOrg(t *testing.T) {
 		t.Fatalf("own name: %d %s", w.Code, w.Body)
 	}
 }
+
+// While GitHub fails, /api/me's read of prism's account is kept for a while: the pages polling it don't each make a
+// new GitHub request; once GitHub answers again the answer is read anew.
+func TestCachedSelfKeepsFailures(t *testing.T) {
+	testHome(t)
+	var mu sync.Mutex
+	calls, fail := 0, true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if fail {
+			w.WriteHeader(502)
+			fmt.Fprint(w, `{"message":"bad gateway"}`)
+			return
+		}
+		fmt.Fprint(w, `{"login":"prism-cache[bot]","id":9}`)
+	}))
+	t.Cleanup(srv.Close)
+	old := ghAPIBase
+	ghAPIBase = srv.URL + "/"
+	t.Cleanup(func() { ghAPIBase = old })
+	useTestApp(t, "prism-cache")
+	var u struct{ Login string }
+	for range 5 {
+		if err := cachedSelf(&u); err == nil {
+			t.Fatal("no failure")
+		}
+	}
+	mu.Lock()
+	n := calls
+	mu.Unlock()
+	if n == 0 || n > 3 { // one read, and the transport's own retries of a 502 at most
+		t.Fatalf("GitHub was asked %d times for five pages", n)
+	}
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	selfCache.Lock()
+	selfCache.errAt = time.Now().Add(-selfFailKeep - time.Second) // the failure has aged out
+	selfCache.Unlock()
+	if err := cachedSelf(&u); err != nil || u.Login != "prism-cache[bot]" {
+		t.Fatalf("after GitHub came back: %v %q", err, u.Login)
+	}
+}

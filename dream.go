@@ -15,6 +15,7 @@ package main
 //     survives, a run that shrinks the rules by more than 30% is rejected whole, and every write keeps a backup.
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -22,12 +23,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -36,6 +36,11 @@ type DreamCfg struct {
 	Hour    int    `json:"hour"`             // 0-23: tonight's run starts after this time (the "dream" job, scheduler.go)
 	Minute  int    `json:"minute,omitempty"` // 0-59
 	TZ      string `json:"tz,omitempty"`     // an IANA zone; "" is the server's
+	// The switches (dream_passes.go), by pass key; a pass not here has its defaults. 0 below: the default.
+	Passes         map[string]DreamSwitch `json:"passes,omitempty"`
+	RepoBudgetUSD  float64                `json:"repo_budget_usd,omitempty"`  // per repository per run; default $1.5
+	NightBudgetUSD float64                `json:"night_budget_usd,omitempty"` // all of dreaming in one night; default $10
+	RetireNights   int                    `json:"retire_nights,omitempty"`    // before prism retires its own learning; default 2
 }
 
 // ---- the learnings file as items ----
@@ -51,7 +56,11 @@ type Item struct {
 	Helpful int      `json:"helpful"`
 	Harmful int      `json:"harmful"`
 	Note    string   `json:"note,omitempty"` // conflict note
+	Edited  string   `json:"-"`              // when a person last reworded it (edited=): kept as written
 	line    int      // position in the file
+	// the file lines it spans, lines[start:end] (the bullet and its indented continuation lines): a change to the
+	// rule replaces or removes them whole (ruleSpan)
+	start, end int
 }
 
 // doc is the file: items in place, and every other line (headings, prose) kept verbatim where it was.
@@ -62,8 +71,9 @@ type doc struct {
 
 var (
 	provRe = regexp.MustCompile(`\s*<!--(.*?)-->\s*$`)
-	kvRe   = regexp.MustCompile(`\b(fp|cat|at|origin|h|x|conflict)=("[^"]*"|\S+)`)
-	fromRe = regexp.MustCompile(`from (\S+)`)
+	kvRe   = regexp.MustCompile(`\b(fp|cat|at|origin|h|x|conflict|edited)=("[^"]*"|\S+)`)
+	// a source runs to the next "; from", key= or the end: "from dreaming over PRs 11,12" is one source, not "dreaming"
+	fromRe = regexp.MustCompile(`from (.+?)\s*(?:;|\s\w+=|$)`)
 	tickRe = regexp.MustCompile("`([^`]+)`")
 )
 
@@ -78,7 +88,7 @@ func parseLearnings(text string) doc {
 			}
 			continue
 		}
-		body := strings.TrimSpace(l[2:])
+		body, first := strings.TrimSpace(l[2:]), i
 		for i+1 < len(lines) && strings.HasPrefix(lines[i+1], "  ") && !strings.HasPrefix(strings.TrimSpace(lines[i+1]), "- ") {
 			i++
 			body += " " + strings.TrimSpace(lines[i])
@@ -113,11 +123,14 @@ func parseLearnings(text string) doc {
 					it.Harmful, _ = strconv.Atoi(v)
 				case "conflict":
 					it.Note = v
+				case "edited":
+					it.Edited = v
 				}
 			}
 		}
 		it.Text = body
 		it.line = len(d.lines)
+		it.start, it.end = first, i+1
 		d.items = append(d.items, it)
 		d.lines = append(d.lines, fmt.Sprintf("\x00%d", len(d.items)-1))
 	}
@@ -158,10 +171,15 @@ func (it *Item) render() string {
 	if it.Note != "" {
 		prov += fmt.Sprintf(" conflict=%q", strings.ReplaceAll(it.Note, `"`, "'"))
 	}
-	if prov = strings.TrimSpace(prov); prov == "" {
-		return "- " + it.Text
+	if it.Edited != "" {
+		prov += " edited=" + it.Edited
 	}
-	return fmt.Sprintf("- %s <!-- %s -->", it.Text, prov)
+	// the text as safeRule stores it: a model's ADD/EDIT/MERGE (tidy, retire) can't hide words from the page or pose
+	// as provenance (h=, origin=) with an HTML comment of its own
+	if prov = strings.TrimSpace(prov); prov == "" {
+		return "- " + safeRule(it.Text)
+	}
+	return fmt.Sprintf("- %s <!-- %s -->", safeRule(it.Text), prov)
 }
 
 // render writes the file: kept lines in place, surviving items where they were, new items at the end.
@@ -217,7 +235,10 @@ func gatherEvidence(items []*Item, ds []Decision) []DreamEvidence {
 	var ev []DreamEvidence
 	for _, d := range ds {
 		e := DreamEvidence{Outcome: d.Outcome, Category: d.Category, Severity: d.Severity, Title: clipRunes(d.Title, 160), Reason: clipRunes(d.Reason, 300), PR: d.PR, FP: d.Fingerprint, At: d.At}
-		agree := d.Outcome == "dismissed" || d.Outcome == "disputed"
+		if protectedNote(d.Reason) {
+			e.Reason = "" // a protected note goes to an admin (a member's Bypass note was proposed): never a rule by night
+		}
+		agree := personSetAside(d) || d.Outcome == "disputed" // set aside by a person: dismissed, accepted as is, or bypassed after posting
 		against := d.Outcome == "addressed" || d.Outcome == "posted" || d.Outcome == "posted_edited"
 		if !agree && !against {
 			continue
@@ -250,10 +271,8 @@ func gatherEvidence(items []*Item, ds []Decision) []DreamEvidence {
 		}
 		ev = append(ev, e)
 	}
-	if len(ev) > 120 { // the newest matter most; the prompt stays small
-		ev = ev[len(ev)-120:]
-	}
-	for i := range ev {
+	for i := range ev { // every row: dreamRepo puts the newest in the prompt and the rest in a file the model reads
+
 		ev[i].ID = fmt.Sprintf("E%d", i+1)
 	}
 	return ev
@@ -269,6 +288,9 @@ type DreamOp struct {
 	Reason   string   `json:"reason"`
 	Applied  bool     `json:"applied"`
 	Rejected string   `json:"rejected,omitempty"` // why Go refused it
+	// Ask: the op passed Go's checks but changes a rule a person wrote, or one about security, data or high severity:
+	// these changes go to an admin in the learnings chat (dreamRepo), never in by model output alone
+	Ask []RuleChange `json:"ask,omitempty"`
 }
 
 type DreamReport struct {
@@ -286,6 +308,10 @@ type DreamReport struct {
 	Applied     bool      `json:"applied"` // written to the learnings file
 	Stats       *RunStats `json:"run,omitempty"`
 	BaseHash    string    `json:"base_hash"` // the file this was computed from; apply refuses if it changed since
+
+	evidence []DreamEvidence // this run's evidence, for the report's proof (not stored)
+	run      *DreamSection   // the pass's own section when a run computed it (its trigger, who, cost); nil from the page
+	by       string          // the admin applying it from the page (its version's who); never stored
 }
 
 const maxRuleRunes = 400
@@ -351,6 +377,11 @@ func applyDream(d doc, ev []DreamEvidence, ops []DreamOp) (kept []*Item, archive
 			reject(o, "unknown or already used rule id")
 			continue
 		}
+		// a person's rule, or a protected one: an edit, merge or retirement Go would allow is asked of an admin instead
+		// and so is an edit or merge whose text is on a protected topic: the model doesn't write security rules alone
+		ask := (o.Op == "EDIT" || o.Op == "MERGE" || o.Op == "RETIRE") && slices.ContainsFunc(srcs, func(it *Item) bool { return !retireAuto(it) }) ||
+			(o.Op == "EDIT" || o.Op == "MERGE") && protectedNote(o.Text)
+		prev := len(archived)
 		switch o.Op {
 		case "KEEP":
 		case "EDIT":
@@ -416,8 +447,15 @@ func applyDream(d doc, ev []DreamEvidence, ops []DreamOp) (kept []*Item, archive
 				changes++
 			}
 		case "CONFLICT":
-			if len(srcs) < 2 {
+			switch {
+			case len(srcs) < 2:
 				reject(o, "CONFLICT takes two or more rules")
+			// the note would be model text (from evidence people's dismissal notes shape) written into a person's
+			// rule, which every review reads beside it: never without an admin. The report shows it instead.
+			case slices.ContainsFunc(srcs, func(it *Item) bool { return !retireAuto(it) }):
+				reject(o, "names a rule a person wrote: the conflict is in this report for an admin, not written into the rules")
+			}
+			if o.Rejected != "" {
 				break
 			}
 			for _, s := range srcs {
@@ -431,14 +469,15 @@ func applyDream(d doc, ev []DreamEvidence, ops []DreamOp) (kept []*Item, archive
 					n++
 					fps = appendUniq(fps, e.FP)
 					prs = appendUniq(prs, fmt.Sprintf("#%d", e.PR))
-					protected = protected || protectedKind(e.Category, e.Severity)
+					protected = protected || protectedKind(e.Category, e.Severity) || protectedNote(e.Reason)
 				}
 			}
+			protected = protected || protectedNote(o.Text)
 			switch {
 			case o.Text == "" || runes(o.Text) > maxRuleRunes:
 				reject(o, "ADD needs a rule of reasonable length")
-			case protected: // as learnFromThread: these lessons go to an admin, never in by themselves
-				reject(o, "security, data and high-severity lessons need an admin: teach them from the review page")
+			case protected: // as learnFromThread and a Bypass note: these lessons go to an admin, never in by themselves
+				reject(o, "security, data, high-severity and protected-topic lessons need an admin: teach them from the review page")
 			case n < 2 || len(prs) < 2:
 				reject(o, "a new rule needs two dismissals from different pull requests")
 			default:
@@ -448,8 +487,21 @@ func applyDream(d doc, ev []DreamEvidence, ops []DreamOp) (kept []*Item, archive
 		default:
 			reject(o, "unknown operation")
 		}
+		if o.Rejected == "" && ask { // undo what the op did to the copies, and ask instead
+			for _, it := range srcs {
+				orig := d.items[slices.IndexFunc(d.items, func(x *Item) bool { return x.ID == it.ID })]
+				it.Text, it.Note = orig.Text, orig.Note
+				delete(gone, it.ID)
+			}
+			archived = archived[:prev]
+			if o.Op == "MERGE" {
+				replaced = replaced[:len(replaced)-1]
+			}
+			changes--
+			o.Ask = dreamAsk(o, srcs)
+		}
 		if o.Rejected == "" {
-			o.Applied = true
+			o.Applied = o.Ask == nil
 			for _, id := range o.IDs {
 				used[id] = true
 			}
@@ -497,6 +549,31 @@ func applyDream(d doc, ev []DreamEvidence, ops []DreamOp) (kept []*Item, archive
 	return kept, archived, ops, ""
 }
 
+// dreamAsk is what an admin is asked for an op that changes a rule a person wrote (or a protected one): an edit, a
+// removal, or for a merge the first rule edited into the merged text and the others removed, each kept or discarded
+// on its own in the learnings chat.
+func dreamAsk(o *DreamOp, srcs []*Item) []RuleChange {
+	cat := ""
+	for _, it := range srcs {
+		if len(it.Cats) > 0 {
+			cat = it.Cats[0]
+			break
+		}
+	}
+	why := cmp.Or(strings.TrimSpace(o.Reason), "Clean up learnings")
+	switch o.Op {
+	case "EDIT":
+		return []RuleChange{{Op: "edit", Old: srcs[0].Text, Text: o.Text, Why: why, Category: cat}}
+	case "RETIRE":
+		return []RuleChange{{Op: "remove", Old: srcs[0].Text, Why: why, Category: cat}}
+	}
+	out := []RuleChange{{Op: "edit", Old: srcs[0].Text, Text: o.Text, Why: "Merge: " + why, Category: cat}}
+	for _, it := range srcs[1:] {
+		out = append(out, RuleChange{Op: "remove", Old: it.Text, Why: "Merged into: " + o.Text, Category: cat})
+	}
+	return out
+}
+
 // ---- running it ----
 
 var dreamSchema = object(obj{
@@ -509,8 +586,6 @@ var dreamSchema = object(obj{
 
 func sha(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:8]) }
 
-var dreamMu sync.Mutex // one dream at a time
-
 // teamDecisions drops the disputes the watcher recorded from people who can't push to the repository: anyone can
 // reply on a public pull request, and only the team teaches prism (rows from before the watcher checked included).
 func teamDecisions(owner, name string, ds []Decision) []Decision {
@@ -520,16 +595,75 @@ func teamDecisions(owner, name string, ds []Decision) []Decision {
 	})
 }
 
-// dreamRepo consolidates one repository's local learnings. With dry it only proposes (pending.json); otherwise it
-// writes the result, a backup and the archive.
-func dreamRepo(owner, name string, dry bool) (*DreamReport, error) {
-	dreamMu.Lock()
-	defer dreamMu.Unlock()
+// ---- the "tidy" switch: today's consolidation ----
+
+func init() {
+	registerDreamPass(&dreamPass{Key: "tidy", Name: "Clean up learnings",
+		Desc:  "Merge duplicates, reword unclear ones, and drop rules your team keeps rejecting.",
+		Model: true, PerRepo: true, DefaultOn: true, Run: tidyPass, Digest: tidyDigest})
+}
+
+// tidyDigest: the rules and how many decisions of merged pull requests there are. A night with neither changed
+// leaves tidy asleep.
+func tidyDigest(dc *dreamCtx) string {
+	return sha(rulesOf(dc.Owner, dc.Name) + fmt.Sprint(countLearnableDecisions(dc.Repo)))
+}
+
+// tidyDecisions is what tidy learns from: one row per finding (its latest: a finding posted, then fixed, counts once),
+// from the team, of pull requests merged into the main branch (mainbranch.go).
+func tidyDecisions(owner, name string) []Decision {
+	return latestDecisions(teamDecisions(owner, name, loadLearnableDecisions(owner+"/"+name, decisionsSince())))
+}
+
+// tidyPass runs the consolidation and puts its report in the section: what changed, with the pull requests behind
+// each change, and what Go refused.
+func tidyPass(ctx context.Context, dc *dreamCtx) error {
+	rep, err := dreamRepo(ctx, dc)
+	if rep == nil {
+		return err
+	}
+	dc.Section.Tidy = rep
+	dc.Say(rep.Summary)
+	if rep.Rejected != "" {
+		dc.Refuse("the whole night", rep.Rejected)
+	}
+	prs := map[string]string{}
+	for _, e := range rep.evidence {
+		prs[e.ID] = fmt.Sprintf("#%d", e.PR)
+	}
+	dc.Count("rules", len(parseLearnings(rep.Before).items))
+	dc.Count("decisions", rep.Evidence)
+	for _, o := range rep.Ops {
+		if o.Op == "KEEP" {
+			continue
+		}
+		var proof []string
+		for _, id := range o.Evidence {
+			if p := prs[id]; p != "" {
+				proof = appendUniq(proof, p)
+			}
+		}
+		what := strings.TrimSpace(strings.Join(o.IDs, ", ") + " " + o.Text)
+		switch {
+		case o.Rejected != "":
+			dc.Refuse(o.Op+" "+what, o.Rejected)
+		case o.Applied && rep.Rejected == "":
+			dc.Count(strings.ToLower(o.Op), 1)
+			dc.Note(strings.ToLower(o.Op), cmp.Or(o.Text, what+": "+o.Reason), proof...)
+		}
+	}
+	return err
+}
+
+// dreamRepo consolidates one repository's local learnings. In a dry run it only proposes (dream_pending, applied or
+// discarded on the Learnings page); otherwise it writes the result, a backup and the archive. The model reads the
+// main branch, checked out read-only, so it can check what a rule names before changing it.
+func dreamRepo(ctx context.Context, dc *dreamCtx) (*DreamReport, error) {
+	owner, name := dc.Owner, dc.Name
 	text := rulesOf(owner, name)
 	d := parseLearnings(text)
-	// only decisions of pull requests merged into the main branch teach (mainbranch.go); stats still count them all
-	ev := gatherEvidence(d.items, teamDecisions(owner, name, loadLearnableDecisions(owner+"/"+name, decisionsSince())))
-	rep := &DreamReport{Repo: owner + "/" + name, At: time.Now().Format(time.RFC3339), Before: text, BaseHash: sha(text), Evidence: len(ev)}
+	ev := gatherEvidence(d.items, tidyDecisions(owner, name))
+	rep := &DreamReport{Repo: owner + "/" + name, At: time.Now().Format(time.RFC3339), Before: text, BaseHash: sha(text), Evidence: len(ev), evidence: ev, run: dc.Section}
 	unmatched := 0
 	for _, e := range ev {
 		if e.Effect == "unmatched" {
@@ -541,26 +675,62 @@ func dreamRepo(owner, name string, dry bool) (*DreamReport, error) {
 		return rep, nil
 	}
 	ib, _ := json.MarshalIndent(d.items, "", " ")
-	eb, _ := json.MarshalIndent(ev, "", " ")
-	work, err := os.MkdirTemp("", "prism-dream-") // an empty folder: dreaming reads nothing from disk
-	if err != nil {
-		return nil, err
+	where := "There is no checkout of the code tonight: judge from the rules and evidence alone."
+	run := ModelRun{Schema: dreamSchema, MaxTurns: 16, Timeout: 12 * time.Minute, Effort: "high", Stats: &RunStats{Pass: "dream"}}
+	if dir, head, err := dc.Tree(); err == nil {
+		run.Dir = dir
+		where = fmt.Sprintf("The repository's main branch is checked out read-only in your working directory (commit %s). Read the code a rule names before you change it, and cite path:line in the reason.", shortSHA(head))
 	}
-	defer os.RemoveAll(work)
+	// Every evidence row counts (the rules' helpful/harmful come from all of them). The newest that fit go in the
+	// prompt; when there are more, all of them go in evidence.json, which the model reads: no row is left out.
+	shown := ev
+	if all, _ := json.MarshalIndent(ev, "", " "); len(all) > tidyEvidenceInline {
+		size, n := 0, 0
+		for i := len(ev) - 1; i >= 0; i-- {
+			b, _ := json.MarshalIndent(ev[i], " ", " ")
+			if size += len(b); size > tidyEvidenceInline {
+				break
+			}
+			n++
+		}
+		shown = ev[len(ev)-n:]
+		if dir, cleanup, err := writeTemp("prism-tidy-", map[string]string{"evidence.json": string(all)}); err == nil {
+			defer cleanup()
+			run.AddDirs = []string{dir}
+			where += fmt.Sprintf("\n\nOnly the newest %d evidence rows are below. All %d (E1 to E%d) are in %s: read it for the older ones before you judge a rule.", n, len(ev), len(ev), filepath.Join(dir, "evidence.json"))
+		} else {
+			log.Printf("dreaming %s/%s: writing the evidence file: %v", owner, name, err)
+		}
+	}
+	eb, _ := json.MarshalIndent(shown, "", " ")
+	run.Prompt = fill(prompt("dream.md"), map[string]string{"repo": owner + "/" + name, "items": string(ib), "evidence": string(eb), "dir": where})
 	var out struct {
 		Summary    string    `json:"summary"`
 		Operations []DreamOp `json:"operations"`
 	}
-	st := &RunStats{Pass: "dream"}
-	err = runModel(context.Background(), ModelRun{Prompt: fill(prompt("dream.md"), map[string]string{"repo": owner + "/" + name, "items": string(ib), "evidence": string(eb)}),
-		Schema: dreamSchema, Dir: work, MaxTurns: 4, Timeout: 8 * time.Minute, MaxBudgetUSD: 1, Effort: "high",
-		Stats: st}, &out)
-	rep.Stats = st
+	err := dc.Model(ctx, run, &out)
+	rep.Stats = run.Stats
 	if err != nil {
 		return rep, err
 	}
 	kept, archived, ops, whole := applyDream(d, ev, out.Operations)
 	rep.Summary, rep.Ops, rep.Rejected = out.Summary, ops, whole
+	if whole == "" {
+		prs := map[string]string{}
+		for _, e := range ev {
+			prs[e.ID] = fmt.Sprintf("#%d", e.PR)
+		}
+		for _, o := range ops {
+			for _, c := range o.Ask { // a person's rule, or a protected one: an admin decides (learnchat.go)
+				for _, id := range o.Evidence {
+					if p := prs[id]; p != "" {
+						c.Proof = appendUniq(c.Proof, p)
+					}
+				}
+				dc.ProposeFor(repoKey(owner, name), c)
+			}
+		}
+	}
 	rep.After = d.render(kept)
 	if whole != "" {
 		rep.After = text
@@ -569,16 +739,45 @@ func dreamRepo(owner, name string, dry bool) (*DreamReport, error) {
 		rep.Archived = append(rep.Archived, a.render())
 	}
 	rep.CharsBefore, rep.CharsAfter = runes(text), runes(rep.After)
-	if dry || whole != "" {
-		if dry && whole == "" {
+	if dc.Dry || whole != "" {
+		if dc.Dry && whole == "" {
 			if err := putRepoJSON(repoKey(owner, name), "dream_pending", rep); err != nil {
 				return rep, err
 			}
 		}
-		return rep, putRepoJSON(repoKey(owner, name), "dream_last", rep)
+		return rep, saveTidyLast(owner, name, rep)
 	}
 	return rep, commitDream(owner, name, rep)
 }
+
+// saveTidyLast puts a tidy report in the repository's dreaming report.
+// A merge's run is not the switch's last run: it is listed under since the night (runDreamPasses), so it leaves the
+// section alone. A run's section says who ran it and what it cost; one the page applies is an admin's.
+func saveTidyLast(owner, name string, rep *DreamReport) error {
+	if rep.run != nil && rep.run.Trigger == "merge" {
+		return nil
+	}
+	return updateDreamLast(repoKey(owner, name), func(d *DreamLast) {
+		s := d.Sections["tidy"]
+		if rep.run != nil {
+			s = rep.run
+			d.Sections["tidy"] = s
+		} else if s == nil {
+			s = &DreamSection{Pass: "tidy", Name: "Clean up learnings", At: rep.At, Trigger: "admin"}
+			d.Sections["tidy"] = s
+		}
+		s.Tidy = rep
+		if rep.Applied {
+			s.Undone = ""
+		}
+	})
+}
+
+// tidyEvidenceInline is how much evidence JSON tidy's prompt holds; the rest is in a file the model reads.
+const tidyEvidenceInline = 60000
+
+// tidyNote is the version note a tidy run leaves: Undo names what it restores.
+const tidyNote = "Dreaming"
 
 // commitDream writes a report's result: a backup of the rules, the archive, the new rules, the report. It refuses
 // when the rules changed since the report was computed, so a proposal never overwrites newer edits.
@@ -592,142 +791,91 @@ func commitDream(owner, name string, rep *DreamReport) error {
 	if rep.After == rep.Before && len(rep.Archived) == 0 { // every rule kept: no backup, so Undo stays on the last real change
 		rep.Applied = false
 		deleteRepoDoc(repo, "dream_pending")
-		return putRepoJSON(repo, "dream_last", rep)
-	}
-	if err := saveRuleVersion(repo, rep.Before, "Dreaming"); err != nil {
-		return err
+		return saveTidyLast(owner, name, rep)
 	}
 	if len(rep.Archived) > 0 {
 		if err := appendRepoDoc(repo, "archive", fmt.Sprintf("\n## Retired by dreaming, %s\n\n%s\n", rep.At, strings.Join(rep.Archived, "\n"))); err != nil {
 			return err
 		}
 	}
-	if err := putRules(owner, name, rep.After); err != nil {
+	by := cmp.Or(rep.by, "prism")
+	if rep.run != nil && rep.run.Trigger == "admin" {
+		by = cmp.Or(rep.run.By, by)
+	}
+	if _, err := changeRules(repo, ruleMeta{By: by, Source: srcDream + ":tidy", Note: tidyNote}, func(string) (string, error) { return rep.After, nil }); err != nil {
 		return err
 	}
 	rep.Applied = true
 	deleteRepoDoc(repo, "dream_pending")
-	return putRepoJSON(repo, "dream_last", rep)
+	return saveTidyLast(owner, name, rep)
 }
 
-// restoreDream puts back the newest backup (the rules as they were before the last applied dream, or import).
-// Undoing an import also marks its proposal in the learnings chat as undone.
-func restoreDream(owner, name string) error {
-	note, err := restoreNewest(owner, name)
-	if err == nil && strings.HasPrefix(note, "Imported from ") {
+// restoreDream undoes the newest change not undone yet (learnversions.go: a new version, history kept), says so in
+// the archive ("Undone <at>"), and marks what it undid: an import's proposal in the learnings chat, a kept dreaming
+// item, or the dreaming report's section (no longer applied).
+func restoreDream(owner, name, by string) (string, error) { return restoreDreamAt(owner, name, by, 0) }
+
+// restoreDreamAt is restoreDream of the version the page showed as the newest (want; 0: whatever is newest): a
+// change saved since (a keep in the chat, another admin's Undo) is a 409, not undone in its place.
+func restoreDreamAt(owner, name, by string, want int64) (string, error) {
+	note, err := undoNewest(repoKey(owner, name), by, "no earlier version to restore", want)
+	if err != nil {
+		return note, err
+	}
+	at := time.Now().Format(time.RFC3339)
+	if err := appendRepoDoc(repoKey(owner, name), "archive", fmt.Sprintf("\n## Undone %s: %s\n\nThe rules went back to how they were before it.\n", at, note)); err != nil {
+		log.Printf("learnings archive %s/%s: %v", owner, name, err)
+	}
+	switch {
+	case strings.HasPrefix(note, "Imported from "):
 		markImportUndone(owner, name, note) // outside learningsMu: the chat's apply takes learnChatMu, then learningsMu
+	case strings.HasPrefix(note, keptNote):
+		markDreamKeepUndone(owner, name, strings.TrimPrefix(note, keptNote))
+	case strings.HasPrefix(note, tidyNote):
+		pass := strings.TrimPrefix(strings.TrimPrefix(note, tidyNote), ": ") // "Dreaming: Retire outdated learnings", or tidy's "Dreaming"
+		updateDreamLast(repoKey(owner, name), func(d *DreamLast) {
+			for _, s := range d.Sections {
+				if s.Name == pass || (pass == "" && s.Pass == "tidy") {
+					s.Undone = at
+					if s.Tidy != nil {
+						s.Tidy.Applied = false
+					}
+				}
+			}
+		})
 	}
-	return err
+	return note, nil
 }
 
-// keptRuleVersions is how many backups of a repository's rules are kept; the oldest go as new ones are saved.
-const keptRuleVersions = 50
+// keptNote heads the version note of an item an admin kept in the chat ("Dreaming: kept by <who>").
+const keptNote = "Dreaming: kept by "
 
-// saveRuleVersion backs up a repository's rules (for Undo and the version history) and drops all but the newest
-// keptRuleVersions. The caller holds learningsMu.
-func saveRuleVersion(repo, body, note string) error {
-	if err := dbExec(`INSERT INTO rule_versions (repo, body, note) VALUES ($1, $2, $3)`, repo, body, note); err != nil {
-		return err
-	}
-	if err := dbExec(`DELETE FROM rule_versions WHERE repo = $1 AND id < (SELECT min(id) FROM (SELECT id FROM rule_versions WHERE repo = $1 ORDER BY id DESC LIMIT $2) t)`, repo, keptRuleVersions); err != nil {
-		log.Printf("pruning rule versions of %s: %v", repo, err) // the backup is saved; pruning is retried on the next one
-	}
-	return nil
-}
-
-func restoreNewest(owner, name string) (string, error) {
-	learningsMu.Lock()
-	defer learningsMu.Unlock()
-	repo := repoKey(owner, name)
-	var id int64
-	var body, note string
-	if err := dbScan(`SELECT id, body, note FROM rule_versions WHERE repo = $1 ORDER BY id DESC LIMIT 1`, []any{repo}, &id, &body, &note); err != nil {
-		if noRows(err) {
-			return "", codeErr{404, "no earlier version to restore"}
-		}
-		return "", err
-	}
-	if err := putRules(owner, name, body); err != nil {
-		return "", err
-	}
-	return note, dbExec(`DELETE FROM rule_versions WHERE id = $1`, id)
-}
-
-// ---- tonight's run ----
-
-type dreamState struct {
-	LastNight string            `json:"last_night"` // YYYY-MM-DD of the last completed nightly run
-	Seen      map[string]string `json:"seen"`       // repo -> hash of (learnings + decision count) at its last dream
-}
-
-func loadDreamState() dreamState {
-	st := dreamState{Seen: map[string]string{}}
-	getConfig("dream_state", &st)
-	if st.Seen == nil {
-		st.Seen = map[string]string{}
-	}
-	return st
-}
-
-// dreamTargets: listed repositories and any with local learnings.
-func dreamTargets() []string {
-	set := map[string]bool{}
-	for _, r := range getSettings().Repos {
-		set[r.Repo] = true
-	}
-	for _, x := range learningRepos() {
-		if x.Count > 0 {
-			set[x.Repo] = true
+// markDreamKeepUndone: Undo restored the rules from before an admin kept a dreaming item; the newest item that admin
+// kept says it was undone, and its key is freed so a later night may ask about it again.
+func markDreamKeepUndone(o, n, by string) {
+	learnChatMu.Lock()
+	defer learnChatMu.Unlock()
+	ms := loadLearnChat(o, n)
+	mi, ci, at := -1, -1, ""
+	for i := range ms {
+		if p := ms[i].Proposal; p != nil && p.PerItem {
+			for j, c := range p.Changes {
+				if c.Status == "kept" && c.By == by && c.At >= at {
+					mi, ci, at = i, j, c.At
+				}
+			}
 		}
 	}
-	return sortedKeys(set)
-}
-
-// nightly runs every repository whose learnings or decisions changed since its last dream. It waits for the review
-// slot (a dream never competes with a review) and pauses when Claude usage runs high. Each repository's mark is saved
-// as soon as it is dreamed, so a pause (the "dream" job tries again in 10 minutes: dreamNext) or a restart picks up
-// where it stopped instead of dreaming the same repositories again. It says how many it dreamed, and why it paused.
-// night is the date of the scheduled time it runs for, recorded as LastNight once it completes; "" for an admin's
-// "Run now", which never marks a night done.
-func nightly(night string) (int, string) {
-	st := loadDreamState()
-	dreamed := 0
-	for _, repo := range dreamTargets() {
-		o, n, _ := strings.Cut(repo, "/")
-		mark := sha(rulesOf(o, n) + fmt.Sprint(countLearnableDecisions(repo)))
-		if st.Seen[repo] == mark {
-			continue
-		}
-		msg := needsConfirm("", lastRateLimit())
-		if msg == "" {
-			msg = overBudget()
-		}
-		if msg != "" {
-			log.Printf("dream: pausing until usage drops: %s", msg)
-			return dreamed, msg
-		}
-		h := holder{id: "the nightly dream of " + repo}
-		reviewSlot.acquire(context.Background(), h, false, nil) // behind the reviews people started, like automatic ones
-		rep, err := dreamRepo(o, n, false)
-		reviewSlot.release(h)
-		if err != nil {
-			log.Printf("dream %s: %v", repo, err)
-			continue
-		}
-		log.Printf("dream %s: %s", repo, orDash(rep.Rejected+rep.Summary))
-		dreamed++
-		st.Seen[repo] = sha(rulesOf(o, n) + fmt.Sprint(countLearnableDecisions(repo)))
-		if err := putConfig("dream_state", st); err != nil {
-			log.Printf("dream state: %v", err)
-		}
+	if mi < 0 {
+		return
 	}
-	if night != "" {
-		st.LastNight = night
-		if err := putConfig("dream_state", st); err != nil {
-			log.Printf("dream state: %v", err)
-		}
+	now := time.Now().Format(time.RFC3339)
+	c := &ms[mi].Proposal.Changes[ci]
+	c.Status, c.Key = "undone", c.Key+":undone:"+now
+	id, _ := strconv.ParseInt(ms[mi].ID, 10, 64)
+	if err := updateMessage(learnThread(o, n), id, &ms[mi]); err != nil {
+		log.Printf("learnings %s/%s: marking a kept dreaming item undone: %v", o, n, err)
 	}
-	return dreamed, ""
 }
 
 // ---- API ----
@@ -738,8 +886,14 @@ func dreamIntegrationView() any {
 	return map[string]any{"enabled": c.Enabled, "hour": c.Hour, "minute": c.Minute, "zone": zoneName(c.TZ), "last_night": loadDreamState().LastNight}
 }
 
-// readReport is the repository's last or pending dream report (kind dream_last or dream_pending), or nil.
+// readReport is the repository's last tidy report (kind dream_last) or pending one (dream_pending), or nil.
 func readReport(owner, name, kind string) *DreamReport {
+	if kind == "dream_last" {
+		if s := loadDreamLast(repoKey(owner, name)).Sections["tidy"]; s != nil {
+			return s.Tidy
+		}
+		return nil
+	}
 	var r DreamReport
 	if !getRepoJSON(repoKey(owner, name), kind, &r) {
 		return nil
@@ -748,6 +902,8 @@ func readReport(owner, name, kind string) *DreamReport {
 }
 
 func dreamRoutes(api registrar) {
+	dreamSettingsRoutes(api)
+	dreamSecurityRoutes(api)
 	api("PUT /api/integrations/dream", adminOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var in struct {
 			Enabled bool `json:"enabled"`
@@ -779,12 +935,15 @@ func dreamRoutes(api registrar) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"last": readReport(o, n, "dream_last"), "pending": readReport(o, n, "dream_pending")}, nil
+		return dreamView(o, n), nil
 	})
-	// Dreaming on demand spends Claude usage, so it is an admin action. dry=true proposes; apply commits a proposal.
+	// Run now for one repository: the switches named (every one that is on, when none is), in order. It spends model
+	// usage, so it is an admin action. dry=true reports what would change and changes nothing (tidy keeps its
+	// proposal for apply).
 	api("POST /api/dream/{owner}/{repo}", adminOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
 		var in struct {
-			Dry bool `json:"dry"`
+			Dry    bool     `json:"dry"`
+			Passes []string `json:"passes"`
 		}
 		if err := decode(r, &in); err != nil {
 			return nil, err
@@ -793,7 +952,22 @@ func dreamRoutes(api registrar) {
 		if err != nil {
 			return nil, err
 		}
-		return dreamRepo(o, n, in.Dry)
+		keys := in.Passes
+		if len(keys) == 0 {
+			cfg := getSettings().Dream
+			for _, p := range dreamPassList() {
+				if p.PerRepo && cfg.Switch(p.Key).On {
+					keys = append(keys, p.Key)
+				}
+			}
+		}
+		steps, err := dreamStepsFor(keys, true)
+		if err != nil {
+			return nil, err
+		}
+		noteAudit(r, "", "passes", keys, "dry", in.Dry)
+		runDreamPasses(o, n, steps, dreamRun{Trigger: "admin", Dry: in.Dry, By: requester(r)})
+		return dreamView(o, n), nil
 	}))
 	api("POST /api/dream/{owner}/{repo}/apply", adminOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
 		o, n, err := repoParams(r)
@@ -804,6 +978,7 @@ func dreamRoutes(api registrar) {
 		if rep == nil {
 			return nil, codeErr{404, "no proposal to apply"}
 		}
+		rep.by = requester(r)
 		return rep, commitDream(o, n, rep)
 	}))
 	api("POST /api/dream/{owner}/{repo}/discard", adminOnly(func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -818,6 +993,15 @@ func dreamRoutes(api registrar) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]bool{"ok": true}, restoreDream(o, n)
+		var in struct {
+			Version int64 `json:"version"` // the newest version the page showed (Undo names it); absent: whatever is newest
+		}
+		if r.ContentLength > 0 {
+			if err := decode(r, &in); err != nil {
+				return nil, err
+			}
+		}
+		note, err := restoreDreamAt(o, n, requester(r), in.Version)
+		return map[string]any{"ok": err == nil, "restored": note}, err
 	}))
 }

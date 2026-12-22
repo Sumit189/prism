@@ -4,11 +4,12 @@ package main
 // copied from the providers' pricing pages (Anthropic and OpenAI, 2026-12); they are estimates, not a bill: discounts,
 // batch, regional and long-context pricing are not modelled. An admin can add or correct models in
 // <data dir>/prices.json, {"model-id": {"in": 2, "out": 10, "cache_read": 0.2, "cache_write": 2.5}}, read when it
-// changes. Ollama runs cost nothing. A model in neither table costs the dearest built-in price on Anthropic's or
+// changes and kept in the database (restored from there when the file is lost). Ollama runs cost nothing. A model in neither table costs the dearest built-in price on Anthropic's or
 // OpenAI's own API (so budgets still hold), and 0 elsewhere (an OpenAI-compatible server, LiteLLM), counted in tokens.
 // The Claude Code provider doesn't use this table: the CLI reports its own estimate.
 
 import (
+	"bytes"
 	"encoding/json"
 	"log"
 	"os"
@@ -86,12 +87,13 @@ func overridePrices() map[string]Price {
 		return priceFile.prices
 	}
 	priceFile.mod = fi.ModTime()
-	b, err := os.ReadFile(pricesPath())
+	b := readAdminFile("prices.json") // and kept in the database: a lost disk doesn't lose the overrides (storage.go)
 	var m map[string]Price
-	if err == nil {
-		err = json.Unmarshal(b, &m)
+	if len(bytes.TrimSpace(b)) == 0 { // emptied: no overrides
+		priceFile.prices = nil
+		return nil
 	}
-	if err != nil {
+	if err := json.Unmarshal(b, &m); err != nil {
 		log.Printf("prices.json: %v (using the built-in prices)", err)
 		m = nil
 	}

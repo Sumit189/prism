@@ -101,7 +101,21 @@ const appNeutralURL = "https://prismreview.dev/"
 
 // appEvents are the webhook events the app subscribes to (they matter only while its webhook is active): what
 // handleGitHubEvent acts on.
-var appEvents = []string{"issue_comment", "pull_request", "pull_request_review", "pull_request_review_comment", "pull_request_review_thread", "push"}
+var appEvents = []string{"issue_comment", "pull_request", "pull_request_review", "pull_request_review_comment", "pull_request_review_thread", "push", "repository"}
+
+// appMissingEvents are the events prism needs that the app doesn't send, as GitHub's settings page names them
+// ("Repository"): an app created before prism asked for one keeps its old list until someone ticks it. Nothing when
+// GitHub hasn't said yet (GET /app).
+func appMissingEvents(have []string) []string {
+	var out []string
+	for _, ev := range appEvents {
+		if have != nil && !slices.Contains(have, ev) {
+			label := strings.ReplaceAll(ev, "_", " ")
+			out = append(out, strings.ToUpper(label[:1])+label[1:])
+		}
+	}
+	return out
+}
 
 // appPerms are the permissions prism asks for: push adds Contents write, for pushing changes people ask for;
 // statuses adds Commit statuses write, for the "prism" status on pull requests.
@@ -410,7 +424,7 @@ func appRepos() ([]setupRepo, bool, error) {
 	}
 	for _, in := range insts {
 		g := &GH{app: true, owner: in.Account}
-		for page := 1; page <= setupRepoPages; page++ {
+		for page := 1; ; page++ { // every page: the endpoint has no sort, so the newest may be on the last one
 			var r struct {
 				Repos []struct {
 					FullName    string `json:"full_name"`
@@ -430,9 +444,6 @@ func appRepos() ([]setupRepo, bool, error) {
 			}
 			if len(r.Repos) < 100 {
 				break
-			}
-			if page == setupRepoPages {
-				more = true
 			}
 		}
 	}
@@ -491,6 +502,9 @@ type appView struct {
 	Public        bool              `json:"public"`
 	CallbackURL   string            `json:"callback_url"`
 	NeutralURL    string            `json:"neutral_url"`
+
+	// events prism needs that the app doesn't send (appMissingEvents)
+	MissingEvents []string `json:"missing_events,omitempty"`
 }
 
 type appInstallView struct {
@@ -524,6 +538,7 @@ func githubAppView(s Settings) appView {
 	v.SettingsURL, v.InstallURL, v.PostsAs, v.KeySet, v.CheckedAt = appSettingsURL(a), "https://github.com/apps/"+url.PathEscape(a.Slug)+"/installations/new", a.Slug+"[bot]", a.PEM != "", a.CheckedAt
 	v.Permissions, v.Events = a.Permissions, a.Events
 	v.Wider, v.Missing = appPermNotes(a.Permissions, a.Push)
+	v.MissingEvents = appMissingEvents(a.Events)
 	for _, in := range a.Installations {
 		pending := false
 		for k, w := range a.Permissions {

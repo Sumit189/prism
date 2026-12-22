@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"strings"
 )
 
@@ -93,17 +94,30 @@ func humanReviewComments(gh *GH, o, n string, num int) string {
 
 // latestReviewOf is prism's newest finished review of the PR, or nil.
 func latestReviewOf(o, n string, num int) *Review {
-	rs := reviewsOfPR(o, n, num)
+	r, err := latestReviewOfErr(o, n, num)
+	if err != nil {
+		log.Printf("reviews of %s/%s#%d: %v", o, n, num, err)
+	}
+	return r
+}
+
+// latestReviewOfErr is latestReviewOf with its database error, for a caller that must not take "couldn't read" for
+// "no review".
+func latestReviewOfErr(o, n string, num int) (*Review, error) {
+	rs, err := reviewsOfPRErr(o, n, num)
+	if err != nil {
+		return nil, err
+	}
 	for i := len(rs) - 1; i >= 0; i-- {
 		r := rs[i]
 		r.mu.Lock()
 		ok := r.Status == "done" && !r.Replay
 		r.mu.Unlock()
 		if ok {
-			return r
+			return r, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // writeRegressionCase stores a `prism eval` case: replaying prism's review reviewID must find something at

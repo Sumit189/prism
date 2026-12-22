@@ -73,10 +73,12 @@ func statusDone(r *Review) {
 
 // settledEarlier: fingerprints of prism comments on this PR that the team settled (teamSettled). A finding found
 // again counts as still open unless it is here: a comment no review here knows about (deleted, or posted by another
-// prism) is open.
+// prism) is open. A comment a team member deleted, or that went with a review they dismissed on this head, is set
+// aside (prismSetAside) and stays so for a later review that finds it again. So does one an admin
+// bypassed (bypassSettles): prism resolved its thread, or it has none left to resolve.
 func settledEarlier(r *Review) map[string]bool {
 	r.mu.Lock()
-	owner, name, num := r.PR.Owner, r.PR.Repo, r.PR.Number
+	owner, name, num, head := r.PR.Owner, r.PR.Repo, r.PR.Number, r.PR.HeadSHA
 	r.mu.Unlock()
 	settled := map[string]bool{}
 	for _, o := range reviewsOfPR(owner, name, num) { // already this PR's reviews only
@@ -85,7 +87,9 @@ func settledEarlier(r *Review) map[string]bool {
 		}
 		o.mu.Lock()
 		for _, f := range o.Findings {
-			if teamSettled(f) {
+			gone := (f.Removed != nil && f.Removed.Team) || (f.ReviewDismissed != nil && f.ReviewDismissed.Team && f.ReviewDismissed.Head == head) ||
+				(f.Bypassed != nil && f.Bypassed.Admin)
+			if teamSettled(f) || gone {
 				settled[f.Fingerprint] = true
 			}
 		}
@@ -102,6 +106,9 @@ func statusOf(r *Review, gate bool, settled map[string]bool) (state, desc string
 	switch {
 	case r.stopReq:
 		return "error", "The review was stopped before it finished" // a replacement's own status follows
+	case r.Status == "error" && publicRecovery(r.Recovery) != "":
+		// paused or retried: prism continues it by itself, so the check waits (a red one would say a person must act)
+		return "pending", publicRecovery(r.Recovery)
 	case r.Status == "error":
 		// GitHub shows the status to anyone who can see the PR: the error's text (a host, a path, a key in a URL) stays
 		// in prism, as on the sticky comment
@@ -137,16 +144,20 @@ func statusOf(r *Review, gate bool, settled map[string]bool) (state, desc string
 }
 
 // gateCounts counts findings by severity: verified now (by), and found again but already commented on earlier and not
-// settled by the team (still: the problem is still in this head's code). The caller holds r.mu. The commit status and
+// settled by the team, or set aside by one member when only an admin may (still: the problem is still in this head's
+// code). The caller holds r.mu. The commit status and
 // the GitHub Action's status both gate on it, so they can't drift apart.
 func gateCounts(r *Review, settled map[string]bool) (by, still map[string]int) {
 	by, still = map[string]int{}, map[string]int{}
 	for _, f := range r.Findings {
 		switch {
+		case prismSetAside(f): // the team removed prism's comment or dismissed its review (hook_prism_own.go)
 		case f.Status == "verified":
 			by[f.Severity]++
-		case f.Status == "skipped" && f.VerifierReason == alreadyRaised && !settled[f.Fingerprint]:
+		case raisedEarlier(f) && !settled[f.Fingerprint]: // its comment deleted by anyone else settles nothing
 			still[f.Severity]++
+		case f.Status == "skipped" && setAsideOutcome(f.Outcome) && !bypassSettles(f):
+			still[f.Severity]++ // one member set a protected finding aside (gate carried their bypass): an admin settles it
 		}
 	}
 	return by, still

@@ -52,6 +52,10 @@ type Settings struct {
 	TriggerRepos map[string]string `json:"trigger_repos,omitempty"`
 	Slack        SlackCfg          `json:"slack"`
 	Dream        DreamCfg          `json:"dream"`
+	// "Apply learnings automatically" for the team's shared learnings (learnauto.go), as RepoCfg.AutoLearn and
+	// AutoLearnAll are for a repository's: suggestions that change them are applied when they are made.
+	TeamAutoLearn    bool `json:"team_auto_learn,omitempty"`
+	TeamAutoLearnAll bool `json:"team_auto_learn_all,omitempty"`
 	// Security advisories (advisory.go), on or off per repository (RepoCfg.AdvisoriesOff). AdvisoryPrivate: package
 	// patterns never sent (GOPRIVATE-style). The Slack channel gets a message when a new high or critical advisory
 	// affects a repository's main branch.
@@ -151,6 +155,7 @@ func (s Settings) clone() Settings {
 	s.Google.Domains, s.Admins, s.Members = slices.Clone(s.Google.Domains), slices.Clone(s.Admins), slices.Clone(s.Members)
 	s.Repos, s.TriggerRepos = slices.Clone(s.Repos), maps.Clone(s.TriggerRepos)
 	s.AdvisoryPrivate = slices.Clone(s.AdvisoryPrivate)
+	s.Dream.Passes = maps.Clone(s.Dream.Passes)
 	s.GitHubApp = s.GitHubApp.clone()
 	return s
 }
@@ -174,12 +179,16 @@ func rememberOwnerPicture(email, picture string) {
 // updateSettings edits a copy and keeps it only once it is stored: a failed write changes nothing.
 // What the write changed is named for the audit log of the request making it, if any (noteSettingsWrite, audit.go):
 // computed here, under the lock, from this write's own copies, so a concurrent write is never put on its row.
-func updateSettings(f func(*Settings)) error {
+func updateSettings(f func(*Settings)) error { return updateSettingsWith(f, nil) }
+
+// updateSettingsWith is updateSettings with more writes (with) in the same transaction as the settings: both are
+// kept, or neither (a repository renamed on GitHub moves its settings and its rows at once, hook_repo.go).
+func updateSettingsWith(f func(*Settings), with txWrites) error {
 	cfg.Lock()
 	defer cfg.Unlock()
 	s := cfg.s.clone()
 	f(&s)
-	if err := putConfig("settings", s); err != nil {
+	if err := putConfigWith("settings", s, with); err != nil {
 		return err
 	}
 	s.forget = nil
@@ -278,13 +287,18 @@ func saveSession(id string, x *Session) error {
 		hashID(id), x.Email, x.Name, x.Picture, x.Expires)
 }
 
-func loadSession(id string) *Session {
+// loadSession is the session the cookie names: nil when there is none (or it expired); an error when the database
+// couldn't say, which is not "signed out".
+func loadSession(id string) (*Session, error) {
 	x := &Session{}
 	if err := dbScan(`SELECT email, name, picture, expires_at FROM sessions WHERE id = $1 AND expires_at > now()`, []any{hashID(id)},
 		&x.Email, &x.Name, &x.Picture, &x.Expires); err != nil {
-		return nil
+		if noRows(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	return x
+	return x, nil
 }
 
 func hashID(id string) string { h := sha256.Sum256([]byte(id)); return hex.EncodeToString(h[:]) }
@@ -295,21 +309,25 @@ func randomString(n int) string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func sessionFrom(r *http.Request) *Session {
+func sessionFrom(r *http.Request) (*Session, error) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
-		return nil
+		return nil, nil
 	}
-	s := loadSession(c.Value)
-	if s == nil {
-		return nil
+	s, err := loadSession(c.Value)
+	if s == nil || err != nil {
+		return nil, err
 	}
 	if !userAllowed(s.Email) { // an admin may have narrowed the domains since sign-in
-		return nil
+		return nil, nil
 	}
 	c2 := *s
-	return &c2
+	return &c2, nil
 }
+
+// whyDBDown is identify's answer when the database couldn't read the session: the API says 503 without `login`, so
+// the page keeps its state and tries again instead of showing the sign-in screen.
+const whyDBDown = "database unavailable"
 
 // userAllowed: SSO on, and the email is an onboarded member (not blocked) or its domain is allowed. With no members
 // and no domains nobody signs in: an empty domain list never means "any Google account".
@@ -357,8 +375,23 @@ type who struct {
 
 type whoKey struct{}
 
-// requester is who made the request, as a chat message names them: their email, or "you" with the token link.
-func requester(r *http.Request) string { return cmp.Or(whoFrom(r).Email, "you") }
+// requester is who made the request, as History, the chats and proposals record them for everyone to read: their
+// email; with the token link, the account created at first run (Settings.Owner) while Google sign-in is off (the link
+// is then the only way in: whoever runs prism), else "token link", as the audit log says (with Google sign-in on, the
+// link may be in someone else's hands: the startup log). Never "you": another admin reading it would take it for
+// themselves.
+func requester(r *http.Request) string {
+	w := whoFrom(r)
+	switch {
+	case w.Email != "":
+		return w.Email
+	case w.ViaToken && !ssoEnabled():
+		return cmp.Or(getSettings().Owner.Email, "token link")
+	case w.ViaToken:
+		return "token link"
+	}
+	return "you"
+}
 
 func whoFrom(r *http.Request) *who {
 	w, _ := r.Context().Value(whoKey{}).(*who)
@@ -375,7 +408,11 @@ func identify(r *http.Request, token string) (*who, string) {
 	if tokenMatches(r, token) {
 		return &who{Admin: true, ViaToken: true}, ""
 	}
-	s := sessionFrom(r)
+	s, err := sessionFrom(r)
+	if err != nil {
+		log.Printf("reading a session: %v", err)
+		return nil, whyDBDown
+	}
 	if s == nil {
 		if ssoEnabled() {
 			return nil, "sign in to continue"
@@ -394,13 +431,77 @@ func withWho(r *http.Request, w *who) *http.Request {
 
 // ---------- OAuth handlers ----------
 
+// authLimit is a token bucket per client address (clientIP: behind a PRISM_TRUSTED_PROXIES proxy, the visitor's) in
+// front of the callbacks that go on to Google: each costs a request to Google and an audit write. A person signs in
+// with a few; a flood gets 429s instead of reaching Google. /auth/google/login and a callback without this browser's
+// state cost nothing and are never charged, so a stranger can't empty a bucket that others behind the same address
+// share. Memory only (a rebuildable cache).
+var authLimit = struct {
+	sync.Mutex
+	m map[string]*authBucket
+}{m: map[string]*authBucket{}}
+
+type authBucket struct {
+	tokens float64
+	at     time.Time
+}
+
+const (
+	authBurst  = 30  // callbacks a client may make at once (behind an untrusted reverse proxy, everyone shares one address)
+	authPerSec = 1.0 // and then this many a second
+)
+
+// authAllowed takes one request from ip's bucket; false when it is empty.
+func authAllowed(ip string, now time.Time) bool {
+	authLimit.Lock()
+	defer authLimit.Unlock()
+	if len(authLimit.m) > 10000 { // full buckets carry nothing: forget them
+		for k, b := range authLimit.m {
+			if b.tokens+now.Sub(b.at).Seconds()*authPerSec >= authBurst {
+				delete(authLimit.m, k)
+			}
+		}
+	}
+	b := authLimit.m[ip]
+	if b == nil {
+		b = &authBucket{tokens: authBurst, at: now}
+		authLimit.m[ip] = b
+	}
+	b.tokens = min(authBurst, b.tokens+now.Sub(b.at).Seconds()*authPerSec)
+	b.at = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// authGate answers a sign-in request when Google sign-in is off (nothing to call). true when it answered.
+func authGate(w http.ResponseWriter) bool {
+	if !ssoEnabled() {
+		http.Error(w, "Google sign-in is not configured", 404)
+		return true
+	}
+	return false
+}
+
+// authThrottled answers a callback whose client sent too many (authAllowed); true when it answered. Called only once
+// the state cookie matched, right before the request to Google.
+func authThrottled(w http.ResponseWriter, r *http.Request) bool {
+	if authAllowed(clientIP(r), time.Now()) {
+		return false
+	}
+	w.Header().Set("Retry-After", "30")
+	http.Error(w, "too many sign-in attempts: try again in a minute", http.StatusTooManyRequests)
+	return true
+}
+
 func authRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /auth/google/login", func(w http.ResponseWriter, r *http.Request) {
-		s := getSettings()
-		if s.Google.ClientID == "" || s.Google.ClientSecret == "" {
-			http.Error(w, "Google sign-in is not configured", 404)
+		if authGate(w) { // keeps no state and calls nothing: never rate limited
 			return
 		}
+		s := getSettings()
 		state, verifier := randomString(24), randomString(48)
 		// the state is bound to this browser, so a callback link from someone else's sign-in can't log you in as them;
 		// the verifier stays with it (randomString never contains a ".")
@@ -417,6 +518,9 @@ func authRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("GET /auth/google/callback", func(w http.ResponseWriter, r *http.Request) {
+		if authGate(w) {
+			return
+		}
 		fail := func(code string) { http.Redirect(w, r, "/?login_error="+url.QueryEscape(code), http.StatusFound) }
 		if r.URL.Query().Get("error") != "" {
 			fail("cancelled")
@@ -432,6 +536,9 @@ func authRoutes(mux *http.ServeMux) {
 		}
 		if state == "" || verifier == "" || subtle.ConstantTimeCompare([]byte(boundState), []byte(state)) != 1 {
 			fail("expired")
+			return
+		}
+		if authThrottled(w, r) { // before any call to Google; a stray hit (no state of this browser) costs nothing
 			return
 		}
 		// sign-ins are audited from here on (audit.go): a request that got this far went to Google with its code
@@ -759,6 +866,14 @@ func settingsRoutes(api registrar) {
 			case len(pin.OpenAIOrg) > 100 || strings.ContainsAny(pin.OpenAIOrg, " \t\n"):
 				return nil, codeErr{400, "the OpenAI organization is an id like org-..."}
 			}
+			// a second opinion on another provider needs a model there: Ollama and LiteLLM have no default, and every
+			// verifier would fail with "no model is chosen" (verifierRoute)
+			next := getSettings()
+			next.Provider.Name = pin.Name
+			if vp := pin.VerifyProvider; vp != "" && vp != activeProviderOf(next) &&
+				cmp.Or(pin.VerifyModel, os.Getenv("PRISM_VERIFY_MODEL"), providerDefaults(vp).Main) == "" {
+				return nil, codeErr{400, "choose the verifier's model for " + providerLabel(vp) + ": it has no default model"}
+			}
 		}
 		for _, a := range cleanList(in.Admins) {
 			if !strings.Contains(a, "@") {
@@ -819,6 +934,9 @@ func settingsRoutes(api registrar) {
 			return nil, err
 		}
 		reviewSlot.wake() // a raised "reviews at once" starts waiting ones now
+		if in.Budget != nil {
+			wakePaused() // a raised budget continues the work it paused, now (recovery.go)
+		}
 		return viewSettings(), nil
 	}))
 

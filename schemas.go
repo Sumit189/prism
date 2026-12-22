@@ -27,12 +27,19 @@ var reviewSchema = object(obj{
 		"category": enum("bug", "security", "performance", "reliability", "data", "maintainability", "convention", "tests", "overengineering"),
 		"title":    str, "body": str, "suggestion": str, "confidence": obj{"type": "number"},
 		"evidence": array(object(obj{"path": str, "line": integer, "code": str}, "path", "line", "code")),
-		"repo":     str,
+		"repos":    crossRepoSchema,
 		"flow":     flowSchema,
 	}, "path", "line", "severity", "category", "title", "body", "confidence", "evidence")),
 	"checklist": array(object(obj{"item": str, "status": enum("pass", "fail", "na"), "finding": integer}, "item", "status")),
 	"questions": array(str),
+	"heads_ups": array(object(obj{"repo": str, "path": str, "line": integer, "code": str, "note": str, "from": str}, "repo", "path", "line", "code", "note")),
 }, "summary", "walkthrough", "risk", "risk_reason", "findings")
+
+// crossRepoSchema: the other repositories one finding reaches (xrepo.go). A finding the model wrote with the older
+// single "repo" still loads (rawFinding.Repo).
+var crossRepoSchema = array(object(obj{
+	"repo": str, "kind": enum("breaks", "needs_change"), "change": str, "path": str, "line": integer, "code": str,
+}, "repo", "kind", "change", "path", "line", "code"))
 
 var flowStep = object(obj{"path": str, "line": integer, "code": str, "note": str, "repo": str}, "path", "line", "code")
 
@@ -52,10 +59,14 @@ var flowSchema = object(obj{
 
 var check = object(obj{"answer": enum("yes", "no"), "ref": str}, "answer", "ref")
 
+// impactCheck: "unproven" is an impact that rests on something outside the repository, "no" is none. A verdict from
+// before it, or a model that only says yes or no, still loads.
+var impactCheck = object(obj{"answer": enum("yes", "no", "unproven"), "ref": str}, "answer", "ref")
+
 // verdictSchema v2: Go decides the status from checks; `verdict` stays for compatibility and for replay.
 var verdictSchema = object(obj{
 	"reason":         str,
-	"checks":         object(obj{"present": check, "introduced": check, "reachable": check, "impact": check}, "present", "introduced", "reachable", "impact"),
+	"checks":         object(obj{"present": check, "introduced": check, "reachable": check, "impact": impactCheck}, "present", "introduced", "reachable", "impact"),
 	"verdict":        enum("confirmed", "refuted", "uncertain"),
 	"confidence":     obj{"type": "number"},
 	"suggestion_ok":  obj{"type": "boolean"},

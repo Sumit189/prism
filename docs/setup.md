@@ -102,7 +102,8 @@ Give it an empty database and a user that can create tables in it, then paste it
 prism with `-db <URL>` once; either way the address is remembered in `~/.prism/database.json` (0600).
 `PRISM_DATABASE_URL` on the server wins over both. Started without any, prism still runs: it serves only onboarding
 (every other API answers 503) until a database is connected, and prints the `-db` usage in the terminal. On
-first start prism creates its tables (`CREATE TABLE IF NOT EXISTS`); there is nothing to migrate.
+first start prism creates its tables (`CREATE TABLE IF NOT EXISTS`), and on each start it adds the columns a newer
+version needs to tables an older one made (`ADD COLUMN IF NOT EXISTS`); there is no separate migration step.
 
 To try it locally:
 
@@ -157,8 +158,9 @@ docker compose logs prism   # the sign-in link: http://127.0.0.1:4517/?t=...
 
 Reviews and findings, review events and files, decisions, rules and their history, conversations, settings,
 accounts and sessions, the spend ledger and eval cases are rows there (see `docs/guide.md`, "Where things are
-stored"). The machine keeps only what it can rebuild: git clones, review scratch folders (removed after two weeks
-unused) and the model runs' raw logs. Run one prism server per database: running reviews are held in that server's memory.
+stored", and "What prism keeps where" for the full list). The machine keeps only what it can rebuild: git clones,
+review scratch folders (removed after two weeks unused) and the model runs' raw logs; a running review's checkpoints
+are in the database too, so a lost disk costs only re-cloning. Run one prism server per database: running reviews are held in that server's memory.
 
 ## Team sign-in and shared tokens (admins)
 
@@ -166,7 +168,14 @@ Open **Settings** with the token link from the terminal (it is always an admin),
 
 - **Google sign-in**: create an OAuth client of type *Web application* in Google Cloud Console, add the redirect URI
   shown in Settings, and paste the client ID and secret. Set the allowed email domains and the admin emails. Once it's
-  on, everyone else signs in with Google; the token link keeps working for the person who started prism.
+  on, everyone else signs in with Google; the token link keeps working for the person who started prism. Its changes
+  are then recorded as "token link" (the startup output may be read by others), and when prism's output isn't a
+  terminal (systemd, Docker) the link is no longer printed at start: `-print-token` (or `PRISM_PRINT_TOKEN=1`) prints
+  it anyway, and `-no-token-link` (or `PRISM_NO_TOKEN_LINK=1`) turns it off while Google sign-in and an admin
+  account exist, so a link copied from a log is worth nothing. Behind a
+  reverse proxy or load balancer, set `PRISM_TRUSTED_PROXIES` to its addresses or CIDRs (comma-separated, e.g.
+  `10.0.0.0/8`): prism then takes each visitor's address from `X-Forwarded-For` for the sign-in rate limit and the
+  audit log, instead of counting everyone as the proxy. Only list proxies that set that header themselves.
 - **Model provider**: choose Claude Code, the Anthropic API, OpenAI or Ollama, its credentials (an API key, an
   OpenAI base URL and organization, an Ollama host) and the main and fast models, picked from the list the provider
   reports or typed in. For Claude Code, paste a token from `claude setup-token` to review with that Claude account
@@ -262,8 +271,11 @@ prism hears from GitHub in one of two ways and picks by itself:
 - **With the app's webhook** (recommended): GitHub tells prism about pull requests and comments on every repository
   the app is installed on as they happen, so prism doesn't poll them. Settings → Repositories shows *Webhook:
   receiving · last event 3 min ago* while a correctly signed delivery named the repository in the last 24 hours. A safety sweep
-  still checks GitHub for it once a minute after prism starts and every 6 hours after that, because GitHub doesn't
-  redeliver a failed delivery on its own: what happened while prism was down or unreachable is caught then.
+  still checks GitHub for it once a minute after prism starts and every 6 hours after that (pull request states,
+  merges, the threads prism follows, edited and deleted comments). GitHub doesn't redeliver a failed delivery on its
+  own, so at the same times prism reads the app's delivery log (the last 3 days at most) and asks GitHub to redeliver
+  each delivery that never succeeded and never reached it: new pull requests, pushes and mentions from while prism
+  was down or unreachable arrive then.
 - **Without one**: *No webhook: checking GitHub every 15 min, mentions every 5 min*. Every 15 minutes prism asks
   about pull request states, merged pull requests and the threads it follows; every 5 minutes
   (`PRISM_MENTION_POLL_MINUTES`, at least 2; both intervals can be changed on the Schedules page) it looks for mentions of the app on open pull requests in repositories with

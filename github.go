@@ -122,7 +122,7 @@ func (g *GH) send(method, path string, body, out any, isWrite bool) error {
 }
 
 // roundTrip sends one request and returns the status, headers and body. Every answer's rate-limit headers are noted
-// for the pollers (ratelimit.go). status is 0 when no answer came.
+// for the pollers (recovery.go). status is 0 when no answer came.
 func (g *GH) roundTrip(method, path string, body any, hdr map[string]string) (int, http.Header, []byte, error) {
 	tok, err := g.tokenFor(path, body)
 	if err != nil {
@@ -262,6 +262,7 @@ type ghComment struct {
 	Body        string `json:"body"`
 	CreatedAt   string `json:"created_at"`   // comments
 	SubmittedAt string `json:"submitted_at"` // reviews
+	HTMLURL     string `json:"html_url"`
 	User        struct {
 		Login string `json:"login"`
 		Type  string `json:"type"` // "Bot" for CI and coverage bots

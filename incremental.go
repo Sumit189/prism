@@ -135,8 +135,8 @@ func lineShifter(oldFiles, newFiles []*DiffFile) func(path string, line int) int
 }
 
 // copyIfUnchanged copies prev's result when the PR's patch is the same as when prev ran. It runs only for a
-// review made by the preset pipeline, and only when the requested depth (if any) matches prev's. A review the Action
-// started gets an explainer run of its own when prev has none.
+// review made by the preset pipeline, and only when the requested depth (if any) matches prev's. It gets an explainer
+// run of its own when prev has none.
 func (r *Review) copyIfUnchanged(ctx context.Context, prev *Review, tree, diffText string, files []*DiffFile, posted map[string]bool) bool {
 	prev.mu.Lock()
 	preset := prev.Preset
@@ -154,29 +154,23 @@ func (r *Review) copyIfUnchanged(ctx context.Context, prev *Review, tree, diffTe
 	}
 	shift, diff := lineShifter(parseDiff(old), files), commentable(files)
 	for _, f := range cp.Findings { // what people did with each finding comes with it: posted stays posted
-		d := shift(f.Path, f.Line)
-		f.Line += d
-		if f.StartLine > 0 {
-			f.StartLine += d
-		}
-		for i := range f.Evidence {
-			if f.Evidence[i].Side != "base" {
-				f.Evidence[i].Line += shift(f.Evidence[i].Path, f.Evidence[i].Line)
-			}
-		}
+		shiftFinding(f, shift, nil)
 		f.InDiff = f.Repo == "" && canComment(diff, f.Path, f.Line, f.StartLine)
-		f.Selected = f.Selected && f.InDiff && !posted[f.Fingerprint] && !postedOutcome(f.Outcome) && f.Outcome != "dismissed"
+		f.Selected = keepSelected(f, posted)
 		f.CarriedFrom = prev.ID
 		f.Comment = renderComment(f)
 	}
 	claude := "no model call"
-	if cp.Explainer == nil && actionReview(r) {
-		// copied from a review that skipped the explainer (quick) or whose explainer failed: the Action's PR comment
-		// carries the sequence diagram, so this one runs it, with the standard depth's settings
-		p := presets["standard"]
+	if cp.Explainer == nil {
+		// copied from a review that skipped the explainer (quick, before every depth ran it) or whose explainer
+		// failed: every post carries the diagrams, so this one runs it, with its depth's settings
+		p, ok := presets[preset.Name]
+		if !ok {
+			p = presets["standard"]
+		}
 		claude = "only the explainer ran"
 		r.emit(Event{Phase: "explain", Message: "Generating the visual explainer"})
-		ex, err := explainRun(ctx, r, explainVars(r), tree, []string{r.dir()}, p.ExplainModel, p.ExplainEffort, p.ExplainBudget)
+		ex, err := explainRun(ctx, r, explainVars(r), tree, []string{r.dir()}, p.ExplainModel, p.ExplainEffort, p.ExplainBudget, p.ExplainTurns)
 		if err != nil {
 			cp.ExplainErr = err.Error()
 			r.emit(Event{Phase: "explain", Message: "Visual explainer failed: " + err.Error()})
@@ -187,7 +181,10 @@ func (r *Review) copyIfUnchanged(ctx context.Context, prev *Review, tree, diffTe
 	}
 	r.mu.Lock()
 	r.Summary, r.Risk, r.RiskReason, r.Walkthrough, r.Checklist, r.Questions = cp.Summary, cp.Risk, cp.RiskReason, cp.Walkthrough, cp.Checklist, cp.Questions
+	r.RiskBeforeEdit = cp.RiskBeforeEdit
 	r.Findings, r.Stats, r.Explainer, r.ExplainErr, r.Coverage, r.Model = cp.Findings, cp.Stats, cp.Explainer, cp.ExplainErr, cp.Coverage, cp.Model
+	r.Related, r.HeadsUps = cp.Related, cp.HeadsUps // the other repositories it read, and its heads-ups about them
+	r.SameChange = cp.SameChange                    // same pull request, same audience
 	r.Preset = &PresetInfo{Name: preset.Name, Reason: fmt.Sprintf("unchanged since %s (same patch after a rebase or base merge); copied, %s", prev.ID, claude)}
 	r.SummaryBody = renderBody(r)
 	r.Status = "done"
@@ -196,7 +193,7 @@ func (r *Review) copyIfUnchanged(ctx context.Context, prev *Review, tree, diffTe
 	}
 	r.mu.Unlock()
 	if b := prev.artifact("verdicts.json"); b != nil { // so the next push can carry them over
-		os.WriteFile(filepath.Join(r.dir(), "verdicts.json"), b, privFile)
+		r.checkpoint("verdicts.json", b)
 	}
 	r.emit(Event{Phase: "done", Message: "Unchanged since " + prev.ID + ": copied its result, " + claude})
 	return true
@@ -231,25 +228,127 @@ func (r *Review) focusSince(prev *Review, tree string, diffArgs []string, ctxDir
 }
 
 // touched: the focus diff has a hunk within ±2 lines of the finding's range, its evidence or its flow steps.
-func touched(focus []*DiffFile, f *Finding) bool {
+// shiftFinding moves every line a finding cites to the new diff's lines: its anchor, its evidence (not the base
+// side's) and every data-flow step in this repository. inDiff, when given, limits the moves to those paths. The one
+// place that knows which fields carry lines: copyIfUnchanged and carryFindings both use it.
+func shiftFinding(f *Finding, shift func(string, int) int, inDiff map[string]bool) {
+	in := func(p string) bool { return inDiff == nil || inDiff[p] }
+	d := shift(f.Path, f.Line)
+	f.Line += d
+	if f.StartLine > 0 {
+		f.StartLine += d
+	}
+	f.Evidence = slices.Clone(f.Evidence)
+	for i := range f.Evidence {
+		if f.Evidence[i].Side != "base" && in(f.Evidence[i].Path) {
+			f.Evidence[i].Line += shift(f.Evidence[i].Path, f.Evidence[i].Line)
+		}
+	}
+	if f.Flow != nil {
+		fl := *f.Flow
+		fl.Hops = slices.Clone(fl.Hops)
+		move := func(s *FlowStep) {
+			if s.Repo == "" && in(s.Path) {
+				s.Line += shift(s.Path, s.Line)
+			}
+		}
+		move(&fl.Source)
+		move(&fl.Sink)
+		for i := range fl.Hops {
+			move(&fl.Hops[i])
+		}
+		f.Flow = &fl
+	}
+}
+
+// keepSelected: a copied finding stays selected for posting only while it can be commented on, isn't posted yet
+// and nobody set it aside.
+func keepSelected(f *Finding, posted map[string]bool) bool {
+	return f.Selected && f.InDiff && !posted[f.Fingerprint] && !postedOutcome(f.Outcome) && !setAsideOutcome(f.Outcome)
+}
+
+// withChecks is f as judged by a verdict with checks c (a copy): touched then sees the code that verdict cited too.
+func withChecks(f *Finding, c *Checks) *Finding {
+	g := *f
+	g.Checks = c
+	return &g
+}
+
+// touched: the push since (focus, a diff from the earlier head to this one) changed lines f points at. f's own lines
+// are this head's; the refs of its Checks come from the earlier review's verdict, so they are in the earlier head's
+// lines and are compared with the hunks' old side (an insertion above a cited guard moves it on the new side).
+func touched(focus []*DiffFile, f *Finding) bool { return touchedLines(focus, f, false) }
+
+// touchedPrev is touched for a finding of the earlier review: all its lines are the earlier head's.
+func touchedPrev(focus []*DiffFile, f *Finding) bool { return touchedLines(focus, f, true) }
+
+// refutedStale: an earlier refutation (p) no longer holds for head: its own review had another engine, or its code
+// may have changed since p.Head. Lines are compared only when focus is a diff from p's own head (modeAncestor from
+// the review p comes from, or one at its head); a re-review of whole files (modeCarry) compares by file, as
+// carryFindings does: any of the paths it rests on reviewed again or gone. Anything else is stale: checked again.
+func refutedStale(p prevFinding, head, engine string, cp *contPlan, focus []*DiffFile) bool {
+	if p.Engine != engine {
+		return true
+	}
+	if p.Head == head {
+		return false
+	}
+	pf := &Finding{Path: p.Path, Line: p.Line, StartLine: p.StartLine, Checks: p.Checks}
+	switch {
+	case cp == nil || focus == nil:
+		return true
+	case cp.mode == modeCarry:
+		inFocus := map[string]bool{}
+		for _, df := range focus {
+			inFocus[df.Path], inFocus[df.OldPath] = true, true
+		}
+		for _, path := range refsPaths(pf) {
+			if path != "" && (inFocus[path] || cp.removed[path]) {
+				return true
+			}
+		}
+		return false
+	case cp.mode == modeAncestor && cp.base != nil && (p.Review == cp.base.ID || p.Head == cp.baseHead):
+		return touchedPrev(focus, pf)
+	}
+	return true
+}
+
+// markRefutedStale rewrites fp's "[refuted]" line in the previous-runs text the reviewer reads (previousRuns): that
+// refutation is stale, so the reviewer must not take it for one never to raise again.
+func markRefutedStale(previous, fp string) string {
+	lines := strings.Split(previous, "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(l, "- [refuted] ") && strings.Contains(l, "(fp "+fp+",") {
+			lines[i] = "- [refuted earlier, code changed since: check again] " + strings.TrimPrefix(l, "- [refuted] ")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func touchedLines(focus []*DiffFile, f *Finding, prev bool) bool {
 	type span struct {
 		path   string
 		lo, hi int
+		old    bool // in the earlier head's lines: compared with the hunks' old side
 	}
 	lo := f.Line
 	if f.StartLine > 0 {
 		lo = f.StartLine
 	}
-	spans := []span{{f.Path, lo, f.Line}}
+	spans := []span{{f.Path, lo, f.Line, prev}}
+	for _, e := range checkRefs(f.Checks) { // the code its verdict cited: a refutation resting on a guard elsewhere
+		spans = append(spans, span{e.Path, e.Line, e.Line, true})
+	}
 	for _, e := range f.Evidence {
 		if e.Side != "base" {
-			spans = append(spans, span{e.Path, e.Line, e.Line})
+			spans = append(spans, span{e.Path, e.Line, e.Line, prev})
 		}
 	}
 	if f.Flow != nil {
 		for _, s := range append(append([]FlowStep{f.Flow.Source}, f.Flow.Hops...), f.Flow.Sink) {
 			if s.Repo == "" {
-				spans = append(spans, span{s.Path, s.Line, s.Line})
+				spans = append(spans, span{s.Path, s.Line, s.Line, prev})
 			}
 		}
 	}
@@ -261,14 +360,19 @@ func touched(focus []*DiffFile, f *Finding) bool {
 			for _, h := range df.Hunks {
 				first, last := 0, 0
 				for _, l := range h.Lines {
-					if l.N > 0 {
+					n := l.N
+					if s.old {
+						n = l.O
+					}
+					if n > 0 {
 						if first == 0 {
-							first = l.N
+							first = n
 						}
-						last = l.N
+						last = n
 					}
 				}
-				if first == 0 || (first <= s.hi+2 && last >= s.lo-2) { // no new-side lines: the file went away
+				// no lines on that side: the file went away (new side) or is new (old side)
+				if first == 0 || (first <= s.hi+2 && last >= s.lo-2) {
 					return true
 				}
 			}
@@ -290,10 +394,26 @@ func (r *Review) carryVerdicts(verify []*Finding, prevRv *Review, prevVerdicts m
 	if len(prevVerdicts) == 0 {
 		return verify, carried
 	}
+	// where each of the earlier review's findings was: a verdict is reused only for the same finding at the same spot
+	// (sameSpot), not for a same-titled one elsewhere in the file
+	spots := map[string]prevFinding{}
+	if prevRv != nil {
+		prevRv.mu.Lock()
+		for _, pf := range prevRv.Findings {
+			spots[verdictKey(pf)] = prevFinding{Line: pf.Line, Category: pf.Category, Codes: citedCodes(pf)}
+		}
+		prevRv.mu.Unlock()
+	}
 	keep := []*Finding{}
 	r.mu.Lock()
 	for _, f := range verify {
-		if v, _ := lookupVerdict(prevVerdicts, f); len(v) > 0 && v[0].Error == "" && !touched(focusFiles, f) {
+		sp, known := spots[verdictKey(f)]
+		if v, _ := lookupVerdict(prevVerdicts, f); len(v) > 0 && v[0].Error == "" && (!known || sameSpot(f, sp, env)) && !touched(focusFiles, withChecks(f, v[0].Checks)) {
+			// a corrected_line is an absolute line of the earlier head: applied to this finding's lines it misanchors
+			v = slices.Clone(v)
+			for i := range v {
+				v[i].CorrectedLine = 0
+			}
 			applyVerdict(f, v, env)
 			f.VerifierReason = fmt.Sprintf("%s\n\nCarried over from review %s (these lines did not change since).", f.VerifierReason, prevRv.ID)
 			carried[verdictKey(f)] = v

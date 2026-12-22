@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,6 +41,7 @@ type LearnMsg struct {
 	Key      string        `json:"key,omitempty"`    // what an automatic post is about, so it is posted once
 	Error    string        `json:"error,omitempty"`
 	Proposal *RuleProposal `json:"proposal,omitempty"`
+	Auto     *LearnAuto    `json:"auto,omitempty"` // applied automatically (learnauto.go), with Undo
 }
 
 // LearnStep is one line of prism's live work: K is "read" (a tool call or a step prism took) or "think".
@@ -54,7 +56,26 @@ type RuleChange struct {
 	Text        string `json:"text,omitempty"` // add and edit: the new text
 	Why         string `json:"why"`
 	Category    string `json:"category,omitempty"`
+	Severity    string `json:"severity,omitempty"`    // the finding's, when a lesson came from one (protectedKind)
 	Fingerprint string `json:"fingerprint,omitempty"` // the finding a lesson came from
+	// Protected: a lesson about a check that protects users (proposeFromReply: security, data, a high-severity bug,
+	// or a protected topic): only an admin applies it, unless "Also apply security, data..." is on
+	Protected bool `json:"protected,omitempty"`
+	// Nightly dreaming's items (dream_passes.go), each decided on its own: Key is stable across nights, Pass the
+	// switch that asked, Proof what Go checked (file:line, a commit, a pull request), Data what an op other than a
+	// rule change needs (a link's id, a repository). Status is pending, kept or discarded, by whom and when.
+	Key    string            `json:"key,omitempty"`
+	Pass   string            `json:"pass,omitempty"`
+	Proof  []string          `json:"proof,omitempty"`
+	Data   map[string]string `json:"data,omitempty"`
+	Status string            `json:"status,omitempty"`
+	By     string            `json:"by,omitempty"`
+	At     string            `json:"at,omitempty"`
+	// main is the main branch the confirm route checked out before it took the chat lock (a catalog item's evidence
+	// is checked there again, applyCatalogFact); never stored
+	main *mainCheckout
+	// meta is the version record of an item applied automatically (learnauto.go); never stored
+	meta *ruleMeta
 }
 
 type Regression struct {
@@ -75,6 +96,7 @@ type RuleProposal struct {
 	Kept       []RuleChange `json:"kept,omitempty"`      // what was applied, as reworded
 	EvalCase   string       `json:"eval_case,omitempty"` // the eval case's name
 	Import     *RuleImport  `json:"import,omitempty"`    // set for an import from files (learnimport.go): a whole new document
+	PerItem    bool         `json:"per_item,omitempty"`  // nightly dreaming: each change is kept, reworded or discarded on its own
 }
 
 const (
@@ -122,15 +144,37 @@ func ruleText(line string) string {
 	return strings.TrimSpace(provRe.ReplaceAllString(t[2:], ""))
 }
 
-// rulesList is the repository's rules in order, by text.
+// rulesList is the repository's rules in order, by text: parseLearnings' items, the one reading of the rules (a
+// bullet's indented continuation lines are part of it, "* " bullets are rules too), as dreaming and needsAdmin see them.
 func rulesList(doc string) []string {
 	var out []string
-	for _, l := range strings.Split(doc, "\n") {
-		if t := ruleText(l); t != "" {
-			out = append(out, t)
+	for _, it := range parseLearnings(doc).items {
+		if it.Text != "" {
+			out = append(out, it.Text)
 		}
 	}
 	return out
+}
+
+// ruleSpan finds the rule whose text is text (rulesList's) in lines: it is lines[start:end], or start is -1.
+func ruleSpan(lines []string, text string) (start, end int) {
+	if text != "" {
+		for _, it := range parseLearnings(strings.Join(lines, "\n")).items {
+			if it.Text == text {
+				return it.start, it.end
+			}
+		}
+	}
+	return -1, -1
+}
+
+// spanText is a rule's lines as one line: each trimmed, joined by a space (its provenance comment at the end).
+func spanText(lines []string) string {
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = strings.TrimSpace(l)
+	}
+	return strings.Join(out, " ")
 }
 
 func numberedRules(rs []string) string {
@@ -145,61 +189,76 @@ func numberedRules(rs []string) string {
 }
 
 // applyRuleChanges edits and removes rules (found by their text, so a rule that changed since is an error, not a
-// wrong edit) and adds new ones with the provenance from. Removed rules go to the archive with the reason.
+// wrong edit) and adds new ones with the provenance from, as a learnings chat change. Removed rules go to the archive
+// with the reason.
 func applyRuleChanges(o, n string, cs []RuleChange, from string) error {
+	_, err := applyRuleChangesAs(o, n, cs, from, ruleMeta{Source: srcChat, PRs: prsIn(from), Note: "From the learnings chat"})
+	return err
+}
+
+// applyRuleChangesAs is applyRuleChanges as one version recording m (learnversions.go), whatever the changes are;
+// archived rules are headed with m.Note. It returns the version (0: nothing changed).
+func applyRuleChangesAs(o, n string, cs []RuleChange, from string, m ruleMeta) (int64, error) {
 	now := time.Now().Format(time.RFC3339)
-	learningsMu.Lock()
-	lines := strings.Split(rulesOf(o, n), "\n")
 	var removed []string
-	changed := false
-	for _, c := range cs {
-		if c.Op == "add" {
-			continue
-		}
-		at := -1
-		for i, l := range lines {
-			if ruleText(l) != "" && ruleText(l) == c.Old {
-				at = i
-				break
+	learningsMu.Lock()
+	id, err := changeRules(repoKey(o, n), m, func(cur string) (string, error) {
+		lines := strings.Split(cur, "\n")
+		removed = nil
+		for _, c := range cs {
+			if c.Op == "add" {
+				continue
+			}
+			at, end := ruleSpan(lines, c.Old) // the whole rule: a wrapped bullet is edited or removed with its continuation
+			if at < 0 {
+				return cur, codeErr{409, fmt.Sprintf("the rule “%s” changed since prism proposed this. Ask prism again.", clipRunes(c.Old, 80))}
+			}
+			switch c.Op {
+			case "edit":
+				prov := "from learnings chat" // a line with no provenance says where this edit came from
+				if from != "" {
+					prov = "from " + from
+				}
+				if pm := provRe.FindStringSubmatch(spanText(lines[at:end])); pm != nil {
+					prov = strings.TrimSpace(pm[1])
+					if !m.Auto && m.By != "" && m.By != "prism" { // a person's wording now: their rule
+						prov = personsProv(prov)
+					}
+				}
+				lines = slices.Replace(lines, at, end, fmt.Sprintf("- %s <!-- %s edited=%s -->", safeRule(c.Text), prov, now))
+			case "remove":
+				removed = append(removed, fmt.Sprintf("%s <!-- removed: %s -->", spanText(lines[at:end]), strings.Join(strings.Fields(c.Why), " ")))
+				lines = append(lines[:at], lines[end:]...)
 			}
 		}
-		if at < 0 {
-			learningsMu.Unlock()
-			return codeErr{409, fmt.Sprintf("the rule “%s” changed since prism proposed this. Ask prism again.", clipRunes(c.Old, 80))}
-		}
-		changed = true
-		switch c.Op {
-		case "edit":
-			prov := "from learnings chat"
-			if m := provRe.FindStringSubmatch(strings.TrimSpace(lines[at])); m != nil {
-				prov = strings.TrimSpace(m[1])
+		out := strings.Join(lines, "\n")
+		for _, c := range cs {
+			if c.Op == "add" {
+				if slices.Contains(rulesList(out), safeRule(c.Text)) { // already a rule (two proposals said the same): not twice
+					continue
+				}
+				if out != "" && !strings.HasSuffix(out, "\n") { // a hand edit without a final newline gets one first
+					out += "\n"
+				}
+				out += ruleLine(c.Text, from, &Finding{Category: c.Category, Fingerprint: c.Fingerprint})
 			}
-			lines[at] = fmt.Sprintf("- %s <!-- %s edited=%s -->", strings.Join(strings.Fields(c.Text), " "), prov, now)
-		case "remove":
-			removed = append(removed, fmt.Sprintf("%s <!-- removed: %s -->", strings.TrimSpace(lines[at]), strings.Join(strings.Fields(c.Why), " ")))
-			lines = append(lines[:at], lines[at+1:]...)
 		}
-	}
-	if changed {
-		if err := putRules(o, n, strings.Join(lines, "\n")); err != nil {
-			learningsMu.Unlock()
-			return err
-		}
-	}
+		return out, nil
+	})
 	learningsMu.Unlock()
+	if err != nil {
+		return 0, err
+	}
 	if len(removed) > 0 {
-		if err := appendRepoDoc(repoKey(o, n), "archive", fmt.Sprintf("\n## Removed in the learnings chat, %s\n\n%s\n", now, strings.Join(removed, "\n"))); err != nil {
+		heading := "Removed in the learnings chat"
+		if m.Source != srcChat && m.Note != "" {
+			heading = m.Note
+		}
+		if err := appendRepoDoc(repoKey(o, n), "archive", fmt.Sprintf("\n## %s, %s\n\n%s\n", heading, now, strings.Join(removed, "\n"))); err != nil {
 			log.Printf("learnings archive %s/%s: %v", o, n, err)
 		}
 	}
-	for _, c := range cs {
-		if c.Op == "add" {
-			if err := addLearning(o, n, c.Text, from, &Finding{Category: c.Category, Fingerprint: c.Fingerprint}); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return id, nil
 }
 
 // ----- one answer at a time per repository, shown live -----
@@ -405,7 +464,7 @@ func runLearnChat(o, n string, lr *chatRun, msg LearnMsg, attDir, attNote string
 	if len(p.Changes) > 0 || p.Regression != nil {
 		reply.Proposal = p
 	}
-	if _, err := appendLearnChat(o, n, reply); err != nil {
+	if _, err := postProposal(o, n, reply); err != nil { // applied at once with "Apply learnings automatically" (learnauto.go)
 		log.Printf("learnings chat %s/%s: %v", o, n, err)
 	}
 }
@@ -491,8 +550,11 @@ func learnChatRoutes(api registrar) {
 		var in struct {
 			Action  string `json:"action"` // apply | discard
 			Changes []struct {
-				I    int    `json:"i"`
-				Text string `json:"text"`
+				I int `json:"i"`
+				// The page sends text only when the admin edited it: absent means the proposal's own text, as stored.
+				// That keeps the request small (a firewall in front of prism may refuse a large or code-like body).
+				Text    *string `json:"text"`
+				Discard bool    `json:"discard"` // nightly dreaming's items: discard this one
 			} `json:"changes"`
 			Eval bool   `json:"eval"`
 			Doc  string `json:"doc"` // an import: the document as the admin edited it before applying ("" = as proposed)
@@ -500,9 +562,23 @@ func learnChatRoutes(api registrar) {
 		if err := decode(r, &in); err != nil {
 			return nil, err
 		}
+		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		var picks []dreamPick
+		for _, c := range in.Changes {
+			pk := dreamPick{I: c.I, Discard: c.Discard} // no text: the item as prism wrote it
+			if c.Text != nil {
+				pk.Text = *c.Text
+			}
+			picks = append(picks, pk)
+		}
+		// a kept security-helper item is checked on main again: that checkout (a fetch, maybe a clone, under the
+		// repository's lock) happens before the chat lock, which every repository's confirms and dreaming runs share
+		var main *mainCheckout
+		if pre := (&LearnMsg{}); in.Action == "apply" && getMessage(learnThread(o, n), id, pre) && pre.Proposal != nil && pre.Proposal.PerItem {
+			main = catalogMain(o, n, pre.Proposal, picks)
+		}
 		learnChatMu.Lock()
 		defer learnChatMu.Unlock()
-		id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
 		m := &LearnMsg{}
 		if !getMessage(learnThread(o, n), id, m) || m.Proposal == nil {
 			return nil, codeErr{404, "no such proposal"}
@@ -512,12 +588,22 @@ func learnChatRoutes(api registrar) {
 			return nil, codeErr{409, "this proposal was already " + p.Status}
 		}
 		by := requester(r)
+		if p.PerItem { // nightly dreaming: each item is decided on its own, and what was applied is saved even when one fails
+			derr := decideDreamItems(o, n, p, in.Action, picks, by, main)
+			if err := updateMessage(learnThread(o, n), id, m); err != nil {
+				return nil, err
+			}
+			if derr != nil {
+				return nil, derr
+			}
+			return map[string]any{"ok": true}, nil
+		}
 		switch in.Action {
 		case "discard":
 			p.Status = "discarded"
 		case "apply":
 			if p.Import != nil { // a whole document: checked against the rules it was made from, backed up first
-				if err := applyImport(o, n, p.Import, in.Doc); err != nil {
+				if err := applyImport(o, n, p.Import, in.Doc, by); err != nil {
 					return nil, err
 				}
 				p.Status = "applied"
@@ -530,7 +616,10 @@ func learnChatRoutes(api registrar) {
 				}
 				k := p.Changes[c.I]
 				if k.Op != "remove" {
-					if k.Text = strings.Join(strings.Fields(c.Text), " "); k.Text == "" {
+					if c.Text != nil { // the admin's edit; absent: the stored text exactly
+						k.Text = strings.Join(strings.Fields(*c.Text), " ")
+					}
+					if k.Text == "" {
 						return nil, codeErr{400, "a kept rule can't be empty"}
 					}
 				}
@@ -540,7 +629,9 @@ func learnChatRoutes(api registrar) {
 			if len(kept) == 0 && !eval {
 				return nil, codeErr{400, "keep at least one change, or discard the proposal"}
 			}
-			if err := applyRuleChanges(o, n, kept, p.From); err != nil {
+			meta := msgMeta(m)
+			meta.By = by
+			if _, err := applyRuleChangesAs(o, n, kept, p.From, meta); err != nil {
 				return nil, err
 			}
 			if eval {

@@ -511,7 +511,7 @@ func repoChatRoutes(api registrar) {
 			why += fmt.Sprintf(" while answering “%s”", question)
 		}
 		text := fmt.Sprintf("From the chat on %s’s page, %s asked to add this as a review rule. It waits for an admin to apply it, possibly reworded.", name, by)
-		lm, err := appendLearnChat(o, n, LearnMsg{Role: "prism", At: now.Format(time.RFC3339), Text: text, Source: "repochat",
+		lm, err := postProposal(o, n, LearnMsg{Role: "prism", At: now.Format(time.RFC3339), Text: text, Source: "repochat",
 			Key: fmt.Sprintf("repochat:%d", id), Proposal: &RuleProposal{Status: "pending", From: fmt.Sprintf("repository chat, %s", now.Format("2006-01-02")),
 				Changes: []RuleChange{{Op: "add", Text: m.RuleSuggestion, Why: why}}}})
 		if err != nil {

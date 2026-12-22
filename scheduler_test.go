@@ -163,7 +163,7 @@ func TestSchedulerDisabled(t *testing.T) {
 	if s.on("ev") || !s.on("locked") {
 		t.Error("on()")
 	}
-	s.record("ev", "merge of #3", func() (RunOut, error) { return RunOut{Msg: "o/r"}, errors.New("boom") })
+	s.record("ev", "merge of #3", "", func() (RunOut, error) { return RunOut{Msg: "o/r"}, errors.New("boom") })
 	if v := s.view("ev"); v.Last == nil || v.Last.Outcome != "error" || v.Last.By != "merge of #3" || v.When != "On merge into main" {
 		t.Errorf("event run: %+v", v)
 	}
@@ -306,11 +306,8 @@ func TestSchedulerSkips(t *testing.T) {
 	s.load()
 	updateSettings(func(st *Settings) { st.MonthlyBudget = 1 })
 	recordSpend(5, 10, 10)
-	ghRate.Lock()
-	old := ghRate.backoff
-	ghRate.backoff = pollClock().Add(time.Hour)
-	ghRate.Unlock()
-	t.Cleanup(func() { ghRate.Lock(); ghRate.backoff = old; ghRate.Unlock() })
+	setPause("github", pollClock().Add(time.Hour), "test")
+	t.Cleanup(func() { clearPause("github") })
 	tickAt(s, clk, sT0.Add(time.Minute))
 	if ran.Load() != 0 {
 		t.Fatal("ran while it should have been skipped")

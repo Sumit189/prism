@@ -118,7 +118,7 @@ func TestLicenseFooter(t *testing.T) {
 		if _, err := submitReview(storeReview(t), "COMMENT", body, map[string]string{}, false); err != nil {
 			t.Fatal(err)
 		}
-		return posted[len(posted)-1]
+		return strings.TrimSuffix(posted[len(posted)-1], "\n"+reviewMarker("o-r-7-test")) // the outbox's marker (recovery.go)
 	}
 	stale := "Summary.\n\n" + freeFooter + "\n" // sent back by the browser
 	if b := post(stale); b != "Summary.\n\n"+freeFooter {

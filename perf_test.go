@@ -94,7 +94,7 @@ func TestPerfSeed(t *testing.T) {
 		addMessage(mapThread, MapMsg{Role: role, By: "perf", At: base.Add(time.Duration(i-140) * time.Minute).Format(time.RFC3339), Text: fmt.Sprintf("Map message %d.", i)})
 	}
 	for i := range 45 {
-		saveRuleVersion("acme/repo00", fmt.Sprint("- rule ", i), fmt.Sprint("Version ", i))
+		changeRules("acme/repo00", ruleMeta{Note: fmt.Sprint("Version ", i)}, func(string) (string, error) { return fmt.Sprint("- rule ", i), nil })
 	}
 	putRepoDoc("acme/repo00", "rules", "- Always check the error\n- Prefer small functions\n")
 	pool().Exec(ctx, `ANALYZE`)

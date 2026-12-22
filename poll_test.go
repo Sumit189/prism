@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // pollTestClock stubs the polls' clock, sleep and jitter: the clock reads *now, sleeps are recorded, not slept.
@@ -258,13 +260,18 @@ func TestRateGuardPausesPolling(t *testing.T) {
 	if p, _ := pollPaused(); p {
 		t.Fatal("still paused after Retry-After")
 	}
-	// a secondary limit without Retry-After backs off, doubling
+	// a secondary limit without Retry-After backs off, doubling from one pause to the next (requests in flight that
+	// hit it during the pause add no step)
 	noteRate(403, http.Header{}, []byte(`{"message":"You have exceeded a secondary rate limit"}`))
 	_, u1 := pollPaused()
 	noteRate(403, http.Header{}, []byte(`{"message":"You have exceeded a secondary rate limit"}`))
-	_, u2 := pollPaused()
-	if !u1.Equal(clock.now.Add(time.Minute)) || !u2.Equal(clock.now.Add(2*time.Minute)) {
-		t.Fatalf("backoff: %v %v", u1.Sub(clock.now), u2.Sub(clock.now))
+	if _, again := pollPaused(); !u1.Equal(clock.now.Add(time.Minute)) || !again.Equal(u1) {
+		t.Fatalf("backoff: %v, then %v during the pause", u1.Sub(clock.now), again.Sub(clock.now))
+	}
+	clock.set(u1)
+	noteRate(403, http.Header{}, []byte(`{"message":"You have exceeded a secondary rate limit"}`))
+	if _, u2 := pollPaused(); !u2.Equal(clock.now.Add(2 * time.Minute)) {
+		t.Fatalf("the next pause: %v", u2.Sub(clock.now))
 	}
 	// a plain 403 (no permission) is no reason to stop
 	resetRate()
@@ -550,5 +557,163 @@ func TestMentionPassStagger(t *testing.T) {
 	}
 	if s := clock.sleeps()[before:]; len(s) != 2 || s[0] != time.Duration(float64(5*time.Minute)/2*0.9) {
 		t.Fatalf("gaps: %v", s)
+	}
+}
+
+// The 30-day prune forgets handled comments, but never what must hold for as long as a pull request is open: a review
+// command already handled, a comment a person edited, a summary a person edited.
+func TestPruneHandledKeepsPermanentFacts(t *testing.T) {
+	testHome(t)
+	old := time.Now().AddDate(0, 0, -(handledKeepDays + 5))
+	for _, k := range []string{"mention:acme/api:1", "review:acme/api:2"} {
+		if err := dbExec(`INSERT INTO handled_comments (key, at) VALUES ($1, $2)`, k, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, kind := range []string{"issue_comment", "prism_edited", "summary_edited"} {
+		if err := dbExec(`INSERT INTO hook_handled (kind, object, version, at) VALUES ($1, 'x', 'v', $2)`, kind, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneHandled()
+	var keys, kinds []string
+	dbRows(`SELECT key FROM handled_comments ORDER BY key`, nil, func(r pgx.Rows) error {
+		keys = append(keys, "")
+		return r.Scan(&keys[len(keys)-1])
+	})
+	dbRows(`SELECT kind FROM hook_handled ORDER BY kind`, nil, func(r pgx.Rows) error {
+		kinds = append(kinds, "")
+		return r.Scan(&kinds[len(kinds)-1])
+	})
+	if strings.Join(keys, ",") != "review:acme/api:2" || strings.Join(kinds, ",") != "prism_edited,summary_edited" {
+		t.Fatalf("after the prune: comments %v, events %v", keys, kinds)
+	}
+}
+
+// A polled mention whose write access GitHub couldn't tell (503: not decided, nothing recorded) is read again on the
+// next tick: the cursor stays before it and it isn't kept as seen.
+func TestPolledMentionRetriedAfter503(t *testing.T) {
+	c, _ := mentionEnv(t)
+	t0 := time.Now().Truncate(time.Second)
+	clock := stubPollClock(t, t0)
+	gh := &fakePollGitHub{top: t0.Add(-time.Hour)}
+	srv := httptest.NewServer(http.HandlerFunc(gh.serve))
+	defer srv.Close()
+	old := ghAPIBase
+	ghAPIBase = srv.URL + "/"
+	t.Cleanup(func() { ghAPIBase = old; etags.reset() })
+	etags.reset()
+	mentionRecheck.Delete("acme/api")
+	cfg, _ := repoConfig("acme", "api")
+	pollMentions(cfg) // the first look starts the cursor
+	oldW := canWrite
+	t.Cleanup(func() { canWrite = oldW })
+	down := true
+	canWrite = func(o, n, login string) (bool, error) {
+		if down {
+			return false, &APIError{Status: 502, Msg: "Bad Gateway"}
+		}
+		return login == "maintainer", nil
+	}
+	at := t0.Add(6 * time.Minute)
+	gh.mu.Lock()
+	gh.top = at
+	gh.prs = []map[string]any{{"number": 9, "updatedAt": at.UTC().Format(time.RFC3339),
+		"comments": map[string]any{"nodes": []any{pollIssueComment(401, "maintainer", "User", "@prism-bot what does this change?", at)}}}}
+	gh.mu.Unlock()
+	jobs := func() int { c.mu.Lock(); defer c.mu.Unlock(); return len(c.jobs) }
+	clock.set(t0.Add(10 * time.Minute))
+	pollMentions(cfg)
+	if jobs() != 0 {
+		t.Fatal("answered without knowing write access")
+	}
+	if cur, _ := mentionCursor("acme/api"); !cur.Before(at) {
+		t.Fatalf("the cursor moved past the undecided comment: %v", cur)
+	}
+	down = false
+	clock.set(t0.Add(15 * time.Minute)) // nothing changed on GitHub since: the recheck reads it all the same
+	pollMentions(cfg)
+	if jobs() != 1 {
+		t.Fatalf("the comment wasn't handed on again: %d jobs", jobs())
+	}
+}
+
+// A pull request with more review threads than the poll's query reads (prism posts one per finding): the rest are read
+// from the REST lists, so a question in an older thread is still answered.
+func TestMentionPollReadsPastTheQueryCaps(t *testing.T) {
+	c, _ := mentionEnv(t)
+	t0 := time.Now().Truncate(time.Second)
+	clock := stubPollClock(t, t0)
+	gh := &fakePollGitHub{top: t0.Add(-time.Hour)}
+	srv := httptest.NewServer(http.HandlerFunc(gh.serve))
+	defer srv.Close()
+	old := ghAPIBase
+	ghAPIBase = srv.URL + "/"
+	t.Cleanup(func() { ghAPIBase = old; etags.reset() })
+	etags.reset()
+	mentionRecheck.Delete("acme/api")
+	cfg, _ := repoConfig("acme", "api")
+	pollMentions(cfg)
+	at := t0.Add(6 * time.Minute)
+	var asked []string
+	oldRest := polledRest
+	t.Cleanup(func() { polledRest = oldRest })
+	polledRest = func(owner, name string, num int, lower time.Time, conv, threads, reviews bool) ([]polledItem, error) {
+		asked = append(asked, fmt.Sprintf("%s/%s#%d conv=%v threads=%v reviews=%v", owner, name, num, conv, threads, reviews))
+		var cm polledComment
+		b, _ := json.Marshal(pollReviewComment(501, "maintainer", "@prism-bot is this really reachable?", at))
+		json.Unmarshal(b, &cm)
+		return []polledItem{{event: "pull_request_review_comment", c: cm, side: "RIGHT"}}, nil
+	}
+	gh.mu.Lock()
+	gh.top = at
+	gh.prs = []map[string]any{{"number": 9, "updatedAt": at.UTC().Format(time.RFC3339),
+		"comments": map[string]any{"totalCount": 0, "nodes": []any{}},
+		"reviewThreads": map[string]any{"totalCount": 25, "nodes": []any{map[string]any{"diffSide": "RIGHT",
+			"comments": map[string]any{"totalCount": 1, "nodes": []any{pollReviewComment(301, "maintainer", "thanks", at)}}}}}}}
+	gh.mu.Unlock()
+	clock.set(t0.Add(10 * time.Minute))
+	pollMentions(cfg)
+	c.mu.Lock()
+	n := len(c.jobs)
+	var id int64
+	if n > 0 {
+		id = c.jobs[0].CommentID
+	}
+	c.mu.Unlock()
+	if len(asked) != 1 || asked[0] != "acme/api#9 conv=false threads=true reviews=false" || n != 1 || id != 501 {
+		t.Fatalf("REST reads %v, jobs %d (%d)", asked, n, id)
+	}
+}
+
+// polledRest reads GitHub's REST lists into the poll's comments: a review comment with its thread, and a review body.
+func TestPolledRestReadsLists(t *testing.T) {
+	testHome(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/api/pulls/9/comments":
+			fmt.Fprint(w, `[{"id":501,"body":"@prism-bot why?","html_url":"https://github.com/acme/api/pull/9#discussion_r501","created_at":"2026-12-01T10:00:00Z",
+				"user":{"login":"maintainer","type":"User"},"path":"a.go","line":12,"start_line":null,"original_line":12,"diff_hunk":"@@","in_reply_to_id":50,"side":"RIGHT"}]`)
+		case "/repos/acme/api/pulls/9/reviews":
+			fmt.Fprint(w, `[{"id":601,"body":"@prism-bot and this?","html_url":"u","submitted_at":"2026-12-01T11:00:00Z","user":{"login":"ci","type":"Bot"}}]`)
+		default:
+			http.Error(w, "unexpected "+r.URL.String(), 500)
+		}
+	}))
+	defer srv.Close()
+	old := ghAPIBase
+	ghAPIBase = srv.URL + "/"
+	t.Cleanup(func() { ghAPIBase = old; etags.reset() })
+	items, err := polledRest("acme", "api", 9, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), false, true, true)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("items %+v %v", items, err)
+	}
+	c, rv := items[0], items[1]
+	if c.event != "pull_request_review_comment" || c.side != "RIGHT" || c.c.DatabaseID != 501 || c.c.Path != "a.go" || c.c.Line != 12 ||
+		c.c.ReplyTo == nil || c.c.ReplyTo.DatabaseID != 50 || c.c.Author.Login != "maintainer" || c.c.CreatedAt.Hour() != 10 {
+		t.Errorf("review comment: %+v", c)
+	}
+	if rv.event != "pull_request_review" || rv.c.DatabaseID != 601 || rv.c.Author.Typename != "Bot" || rv.c.CreatedAt.Hour() != 11 {
+		t.Errorf("review: %+v", rv)
 	}
 }

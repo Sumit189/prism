@@ -7,8 +7,9 @@ package main
 // format) is still read, and written again as v2 on the next save. Encryption happens at the storage boundary only
 // (putConfig, getConfig, loadSettings): in memory, and everywhere else in the code, a secret is the plain string.
 //
-// The key never lives in the database: PRISM_SECRET_KEY (base64 of 32 bytes), else <data>/secret.key (the same
-// format, 0600), created on first run. PRISM_SECRET_KEY is read once and removed from prism's environment, so no
+// The key never lives in the database (a key stored next to the ciphertexts it opens would protect nothing against a
+// leaked database or backup): PRISM_SECRET_KEY (base64 of 32 bytes), else <data>/secret.key (the same format, 0600),
+// created on first run. PRISM_SECRET_KEY is read once and removed from prism's environment, so no
 // process prism starts (a claude run, git) inherits it. Losing the key means entering the secrets again; a value that
 // can't be decrypted (another key) reads as empty, prism keeps running and admins see a warning. Its stored
 // ciphertext is kept, so setting the right key back and restarting brings it back, unless an admin removes that

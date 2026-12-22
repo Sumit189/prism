@@ -20,7 +20,9 @@ own database instead, set `PRISM_TEST_DATABASE_URL` and the script runs `go test
 GitHub are stubbed in tests, so no API key or network is needed.
 
 The [developer guide](docs/guide.md) explains how the code is laid out, how a review travels through it, and how to
-make common changes (section 7) and test them (section 8). The HTTP API is in [docs/api.md](docs/api.md).
+make common changes (section 7) and test them (section 8). The HTTP API is in [docs/api.md](docs/api.md). The map of
+every subsystem, the rules every change keeps, the "one place per concern" table, the checklist for adding a feature,
+and how the tests stay fast are in [docs/architecture.md](docs/architecture.md).
 
 ## Pull requests
 

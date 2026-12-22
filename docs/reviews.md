@@ -45,10 +45,19 @@ search and list tools only.
 - **One chat sidebar**: every chat (a review, a repository, the Map, the Learnings page) opens in the same
   right-hand sidebar, from **Chat** at the end of the page's header or with `C`. The page stays beside it on a wide
   screen; it is remembered open or closed, and as wide as you dragged it, on every page.
+- **Review tab**: the findings **One at a time** or **All on one page** (a card each; your choice is remembered).
+  Switching keeps the finding you were on, and the page stays put when it is drawn again (a sync, a posted comment, a
+  change from the chat). A review prism posts, or one of a closed pull request, opens on its outcome and is
+  read-only: no Include boxes, each finding says Posted, Not posted or "In the review summary" (only findings the
+  summary really carries). Keys: `←` `→` move, `P` post, `S` skip, `E` edit, `D` Bypass, `J` `K` from card to card;
+  `?` lists them all.
 - **Files**: a diff viewer with findings inline. A file over 1,500 diff lines, and every file once 5,000 lines are shown, starts collapsed and loads when opened.
 - **Posted by itself**: nobody presses Submit. When a review finishes, prism posts its verified findings on the PR,
   as prism's GitHub App (`<app>[bot]`), or settles the review with the reason when there is
-  nothing new to post (its comments are already there, or a newer review of the PR posts instead). The review page
+  nothing new to post (its comments are already there, or a newer review of the PR posts instead). A review with
+  nothing new still says so on the PR, with both diagrams (or why there are none): prism posts that once per PR and
+  edits the same post on every later push or re-run; with the summary comment on, that comment says it instead.
+  The review page
   then shows each comment's conversation and what prism did in it. An admin can turn automatic posting off
   (Settings → Model provider) or hold one repository's comments; then, or when prism's own post fails, a person
   posts from the app, choosing and editing comments. That post goes out as prism's account too, so only an admin
@@ -64,7 +73,8 @@ search and list tools only.
   with tens of thousands of reviews. Long chats and a review's activity log open on their newest messages with
   **Show older**.
 - **Models and budget**: an admin picks the provider, the main and fast models and can set a monthly budget; at the
-  budget, automatic work stops until next month (Settings → Model provider). Every run records its tokens and an
+  budget, automatic work stops until next month or until the budget is raised (Settings → Model provider); an automatic
+review that arrives meanwhile waits, paused, and starts by itself then. Every run records its tokens and an
   estimated cost. For Claude Code the dollars are the CLI's list-price estimate: real spend with an Anthropic API key,
   but on a Claude subscription only a measure of usage (the app then calls it a "usage limit" and shows the 5-hour
   window), not a bill. For the Anthropic and OpenAI APIs prism estimates the cost from a price table (built in,
@@ -82,8 +92,11 @@ search and list tools only.
    can use another provider and model than the reviewer (a second opinion from another model family).
    - Refuted findings are shown struck through and are never posted.
    - Findings it can't settle are marked uncertain and stay in the app.
-   - Only verified findings are posted, at most five inline, and never the same one twice.
-2. **Deterministic gates.** Code, not the model, checks that each inline comment lands on a line GitHub accepts. Low-confidence nits are skipped, while medium/high findings are always verified. The stats strip counts every drop.
+   - When the harm depends on something outside the repository, such as a library's behaviour, the finding is posted
+     only if the verifier still confirms it. Otherwise it is marked uncertain.
+   - Only verified findings are posted, every one of them, and never the same one twice.
+2. **Deterministic gates.** Code, not the model, checks that each inline comment lands on a line GitHub accepts. Low-confidence nits are skipped, and so are security findings that only wish for a rate limit or guess at a denial of
+   service. Other medium/high findings on code the PR changes are always verified. The stats strip counts every drop.
 3. **The PR can't attack your machine.** The agent only gets `Read`/`Grep`/`Glob` (and `LS` on the API providers), confined to a per-review worktree.
    - It gets no shell and no network. With the API providers and Ollama the tools are prism's own: paths are resolved
      through symlinks and anything outside the run's directories (`..`, absolute paths, links pointing out) is refused,

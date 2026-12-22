@@ -62,10 +62,9 @@ func TestReposAPI(t *testing.T) {
 	if w.Code != 200 || len(rs) != 1 || rs[0].AutoReview || rs[0].Depth != "quick" || len(ls) != 1 || len(ls[0].Links) != 1 {
 		t.Fatalf("update: %d %s", w.Code, w.Body)
 	}
-	if rs[0].Role != "" {
-		t.Fatalf("the role came from the form; it comes from indexing: %q", rs[0].Role)
+	if rs[0].Role != "Public API" || !rs[0].RoleLocked {
+		t.Fatalf("a role typed in the form is the admin's, kept by indexing: %+v", rs[0])
 	}
-	updateSettings(func(s *Settings) { s.Repos[0].Role = "Public API" }) // as indexing writes it
 	// the link works from both sides
 	if rel := relatedOf("acme", "auth"); len(rel) != 1 || rel[0].Repo != "acme/api" || rel[0].Role != "Public API" || !strings.Contains(rel[0].Note, "password") {
 		t.Fatalf("reverse link: %+v", rel)

@@ -13,7 +13,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -390,9 +389,10 @@ type RunStats struct {
 
 // ModelError carries the classified failure so the pipeline can decide whether to retry and what to tell the user.
 type ModelError struct {
-	Class    string // usage_limit | max_turns | max_budget | structured_retries | transient | auth | context | refused | other
+	Class    string // usage_limit | max_turns | max_budget | structured_retries | transient | timeout | auth | context | refused | other
 	Msg      string
-	Provider string // "" = Claude Code
+	Provider string    // "" = Claude Code
+	Until    time.Time // a usage limit: when it lifts, if the provider said (zero: unknown)
 }
 
 func (e *ModelError) Error() string {
@@ -423,6 +423,11 @@ func (e *ModelError) Error() string {
 		return who + " rejected prism's credentials: " + e.Msg
 	case "context":
 		return "the prompt is too long for the model's context window: " + e.Msg
+	case "timeout":
+		if who == "Claude" {
+			return "claude: " + e.Msg
+		}
+		return "the model " + e.Msg
 	case "refused":
 		return who + " declined to answer: " + e.Msg
 	case "structured_retries":
@@ -435,22 +440,6 @@ func (e *ModelError) Error() string {
 	}
 	return e.Provider + ": " + e.Msg
 }
-
-func errClass(err error) string {
-	var ce *ModelError
-	if errors.As(err, &ce) {
-		return ce.Class
-	}
-	var ae *modelAPIError
-	if errors.As(err, &ae) {
-		return ae.class()
-	}
-	return ""
-}
-
-// stopsEverything: after this failure no other run of the same review can succeed either (the limit is per
-// account, a rejected key is rejected for every run), so the pipeline stops starting new ones.
-func stopsEverything(class string) bool { return class == "usage_limit" || class == "auth" }
 
 // Provider runs one model run. claudecode drives the CLI; the others are prism's agent loop over an API.
 type Provider interface {
@@ -526,7 +515,15 @@ func runModelReal(ctx context.Context, r ModelRun, out any) error {
 	if r.Model == "" {
 		return &ModelError{Class: "other", Msg: "no model is chosen for " + providerLabel(p) + ": pick one in Settings → Model provider", Provider: p}
 	}
-	return providerFor(p).Run(ctx, r, out)
+	if until, why := pausedFor("model:" + p); !until.IsZero() { // don't run into the limit again before it lifts
+		return &ModelError{Class: "usage_limit", Msg: why + "; it resets at " + until.Format("3:04 PM"), Provider: p, Until: until}
+	}
+	start := pollClock()
+	err := providerFor(p).Run(ctx, r, out)
+	if ctx.Err() == nil {
+		noteModelRun(p, start, err) // a usage limit pauses the provider; a success lifts its pause (recovery.go)
+	}
+	return err
 }
 
 // verifierRoute is where a verifier runs: the reviewer's provider with the preset's model, unless Settings (or
@@ -537,7 +534,22 @@ func verifierRoute(presetModel string) (provider, model string) {
 	if !validProvider(vp) || vp == activeProvider() {
 		return "", cmp.Or(vm, presetModel) // a verifier model of its own, on the same provider
 	}
-	return vp, cmp.Or(vm, providerDefaults(vp).Main)
+	if m := cmp.Or(vm, providerDefaults(vp).Main); m != "" {
+		return vp, m
+	}
+	// a second provider with no model to run (PRISM_VERIFY_PROVIDER=ollama alone): the reviewer's provider verifies,
+	// rather than every verifier failing with "no model is chosen" (logProviderStart says why)
+	return "", presetModel
+}
+
+// verifierNoModel is the second-opinion provider asked for that has no model to run, or "".
+func verifierNoModel() string {
+	pc := getSettings().Provider
+	vp, vm := cmp.Or(pc.VerifyProvider, os.Getenv("PRISM_VERIFY_PROVIDER")), cmp.Or(pc.VerifyModel, os.Getenv("PRISM_VERIFY_MODEL"))
+	if validProvider(vp) && vp != activeProvider() && cmp.Or(vm, providerDefaults(vp).Main) == "" {
+		return vp
+	}
+	return ""
 }
 
 // engineModels is what engineVersion mixes in: the provider and both models, and a second-opinion verifier.
@@ -583,4 +595,7 @@ func logProviderStart() {
 	p := activeProvider()
 	m := modelsFor(p)
 	log.Printf("model provider: %s (main %s, fast %s)", providerLabel(p), cmp.Or(m.Main, "not chosen"), cmp.Or(m.Fast, "not chosen"))
+	if vp := verifierNoModel(); vp != "" {
+		log.Printf("choose the verifier's model for %s (PRISM_VERIFY_MODEL): it has no default model; verifiers run on %s until then", providerLabel(vp), providerLabel(p))
+	}
 }

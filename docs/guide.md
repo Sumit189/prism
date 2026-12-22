@@ -57,6 +57,29 @@ scripts/test.sh -run TestLearnChat -v     # one test
 
 With your own database, set `PRISM_TEST_DATABASE_URL` and run `go test ./...`.
 
+**Behind a firewall, proxy or load balancer** (AWS ALB with WAF, Cloudflare, nginx). prism's API carries code and
+rule text in request bodies (a rule such as "never build SQL from user input", a finding's suggestion, a pasted
+diff), and managed rule sets for SQL injection, XSS or "code in body" refuse such requests with a 403 before prism
+sees them. Every answer of prism's own carries `X-Prism-Server: 1` (`securityHeaders`); an error without it is shown
+as "Something in front of prism (a firewall, proxy or load balancer) refused this request (HTTP 403), so prism never
+saw it. Ask whoever runs it to allow requests to /api/learnings/…" (`refusedBefore` in `ui/app.js`), not as prism's
+error. What to set there:
+
+- Exclude `/api/*` and `/hooks/*` (GitHub's webhook, Slack's and the Action's) from the body-inspection rules (AWS WAF:
+  a scope-down statement on the URI path for `AWSManagedRulesSQLiRuleSet`, `CrossSiteScripting` and
+  `SizeRestrictions_BODY`; Cloudflare: a WAF skip rule for those paths; nginx with ModSecurity: `SecRuleRemoveById`
+  in a `location /api/` block). prism checks every request itself: a token or session on `/api`, the sender's
+  signature on `/hooks`.
+- Allow bodies up to 8 MB, prism's own limit (`client_max_body_size 8m;` in nginx; AWS WAF inspects only the first
+  8 KB of a body, and its size rule must not refuse the rest) and long idle times for the live views
+  (`GET /api/reviews/{id}/events` and the other `/events` streams are server-sent events: `proxy_buffering off;` and
+  `proxy_read_timeout 1h;` in nginx; an ALB idle timeout of 300 seconds or more).
+- Pass `X-Token`, `X-Prism` and the `prism_session` cookie through unchanged.
+
+The UI also keeps requests small where it can: Apply in the learnings chat and Keep on a dreaming item send only the
+change's index, plus the text when the admin edited it (`keptChange`); an import sends its document only when edited;
+the map chat and the review chat send only the fields a person changed.
+
 ## 2. The shape of the code
 
 prism is one Go **package** (`package main`) in the repository root: every `.go` file there is part of the same
@@ -75,11 +98,11 @@ Each file opens with a comment that says what it is for. By area:
 | The model | `provider.go`, `claude.go`, `agent.go`, `tools.go`, `prov_anthropic.go`, `prov_openai.go`, `prov_ollama.go`, `prices.go`, `models.go` | One entry point, `runModel`, for every model run. `provider.go` picks the provider (Claude Code, Anthropic, OpenAI, Ollama) from Settings or the environment; `claude.go` drives the Claude Code CLI; `agent.go` is prism's own agent loop for the others, `tools.go` its sandboxed tools, the `prov_*.go` files talk to each API; `prices.go` estimates cost; `models.go` resolves the main and fast models |
 | Judging findings | `gates.go`, `taint.go`, `verify.go`, `decisions.go`, `incremental.go`, `render.go` | Merge, gate, verify, decide, rank and render; reuse earlier work |
 | The explainer | `explain.go`, `diagrams.go` | The visual explainer (run with the review or on demand) and its Mermaid sequence diagram and flowchart |
-| After posting | `autopost.go`, `sticky.go`, `own.go`, `watch.go`, `prstate.go`, `poll.go`, `reply.go`, `merged.go`, `learnchat.go`, `prcontext.go` | Post the review, keep the summary comment, know which comments on GitHub are prism's own (`own.go`), follow what happens to each comment and whether the PR is open, merged or closed (polling only while a repository's webhook isn't live: `poll.go`), answer replies, learn from merged PRs and the learnings chat |
+| After posting | `autopost.go`, `sticky.go`, `own.go`, `watch.go`, `prstate.go`, `poll.go`, `reply.go`, `merged.go`, `learnchat.go`, `prcontext.go` | Post the review, keep the summary comment, know which comments on GitHub are prism's own, and post every comment, thread reply and edit through one place (`own.go`: `postThreadReply`, `postConversationComment`, `editCommentText`), follow what happens to each comment and whether the PR is open, merged or closed (polling only while a repository's webhook isn't live: `poll.go`), answer replies, learn from merged PRs and the learnings chat |
 | Background jobs | `scheduler.go`, `cron.go` | Every background job in one registry and one loop: schedules, intervals and on-merge jobs, their settings and last runs (the Schedules page); a compact cron parser with time zones |
-| Guard rails | `spend.go`, `ratelimit.go`, `status.go` | The monthly budget for every provider (a "usage limit" on a Claude subscription: `claudeBilling`), with tokens and estimated cost per month; the GitHub rate-limit guard the pollers share (`ratelimit.go`); the `prism` commit status on the PR |
+| Guard rails | `spend.go`, `recovery.go`, `status.go` | The monthly budget for every provider (a "usage limit" on a Claude subscription: `claudeBilling`), with tokens and estimated cost per month; failures and recovery: what kind each failure is, pauses at a limit (the GitHub rate-limit guard the pollers share among them), retries, the outbox, the Problems page (`recovery.go`); the `prism` commit status on the PR |
 | Learning | `learnings.go`, `mainbranch.go`, `learnimport.go`, `dream.go`, `linklearn.go` | Rules per repository, learning only from PRs merged into the main branch (`mainbranch.go`), importing rules from files (`learnimport.go`), nightly consolidation, learned links between repositories |
-| Repositories | `repos.go`, `related.go`, `index.go`, `mapchat.go`, `repochat.go` | Listed repositories, cross-repo checkouts, indexing, the map and its chat, the chat on each repository's page |
+| Repositories | `repos.go`, `related.go`, `xrepo.go`, `samechange.go`, `index.go`, `mapchat.go`, `repochat.go` | Listed repositories, cross-repo checkouts, cross-repo impact in reviews (`xrepo.go`: findings that break or need a change in another repository, heads-ups, "Other repositories"), the same change suggested in other repositories (`samechange.go`, listed in the same section), indexing, the map and its chat, the chat on each repository's page |
 | The code graph | `graph.go`, `graph_lex.go`, `graph_extract.go`, `graph_go.go`, `graph_iface.go`, `graph_merge.go`, `graph_edges.go`, `graph_query.go` | Reading every listed repository's code without a model: symbols, calls, imports and interfaces (`graph_extract.go`, `graph_go.go`, `graph_iface.go` over `graph_lex.go`'s blanked source), storing and updating it (`graph.go`), keeping it current on merge (`graph_merge.go`), the repository graph with its evidence (`graph_edges.go`) and the queries reviews, chats and the API make (`graph_query.go`) |
 | Security advisories | `advisory_deps.go`, `advisory_osv.go`, `advisory.go`, `advisory_main.go` | Known vulnerabilities in dependencies, from OSV.dev: reading lockfiles and manifests per ecosystem (`advisory_deps.go`), the OSV client with its cache, rate limit and severity (`advisory_osv.go`), findings in a review (`advisory.go`) and the main branch's open advisories, their notifications and API (`advisory_main.go`) |
 | Conversation | `talk.go`, `rvchat.go`, `rvguide.go`, `attach.go`, `slack.go`, `mention.go`, `change.go` | Chat with a PR in the app, with attachments, and guiding its review from there (withdraw, correct, add, run again with notes); the Slack bot; answering people who mention prism on GitHub, and making the changes they ask for |
@@ -143,7 +166,8 @@ messages, and `func sortedKeys[V any](m map[string]V) []string` works on maps of
 
 **Goroutines.** `go f()` runs `f` at the same time as everything else. A review runs in its own goroutine
 (`startReviewWith`), as does each run of a background job (`scheduler.go`: one loop starts each job when it is due). A **channel** passes values
-between goroutines; `reply.go` queues conversation jobs on one (`threadQ.ch`) and a single worker takes them off.
+between goroutines; `recovery.go`'s runner wakes on one (`recoveryWake`). `reply.go` runs one worker goroutine per pull
+request with conversation jobs (`threadWorker`), pull requests side by side up to `convLimit`.
 
 **Mutexes.** Two goroutines must not change the same data at once. A `sync.Mutex` makes them take turns:
 
@@ -204,27 +228,51 @@ The Go Tour (https://go.dev/tour) covers all of this in about two hours; "Effect
    "Re-reviews continue from the last review" below. Same patch: copy. New commits: focus on what changed. Anything
    else: file by file, reviewing only the files whose change is new or different.
 6. **Review** (`r.review`). The reviewer runs in parallel shards with `prompts/review.md` and returns findings
-   matching `reviewSchema`. The explainer runs at the same time (`prompts/explain.md`). Quick skips it, except in a
-   review the GitHub Action started (`actionReview`): that one always runs it, with standard's settings, because its
-   PR comment shows the sequence diagram. A copied review (step 5) the Action started runs it too when the copy has none.
+   matching `reviewSchema`. The explainer runs at the same time (`prompts/explain.md`), at every depth (quick with the fast model at
+   low effort), so every summary posted on GitHub carries both diagrams (`diagramsSection`, shown open): what changed
+   and how it runs after the change, or one line saying why there are none (the explainer failed, ran out of time or
+   budget, or drew nothing GitHub can show). A copied or continued review (step 5) runs it too when the review it starts
+   from has none, a re-check or guided re-run at the same head included.
 7. **Judge** (`gates.go`). Findings are merged, checked by deterministic gates, and each surviving one is verified by
    an independent model run that sees only the claim and the code (on another provider and model when the admin set
    a second opinion) (`verifyOne`, `prompts/verify.md`). `decide`
-   turns the verdicts into `verified`, `uncertain` or `refuted`; `postProcess` ranks them and preselects the ones
-   worth posting.
+   turns the verdicts into `verified`, `uncertain` or `refuted`; `postProcess` ranks them and preselects every
+   verified one in the diff that isn't pre-existing (no count cap: the ranking orders them, the app collapses a long
+   list). The verifier's `impact` answer is `yes`, `no` or `unproven`. `no` (taste, or a learning says not to raise it)
+   stays in the review as low and isn't preselected. `unproven` (the harm rests on something outside the repository,
+   such as a library's behaviour) keeps its severity and is verified when the verifier's own verdict is `confirmed`,
+   else `uncertain`. The security exclusions (`excluded`: denial of service, rate limiting, ReDoS) stop findings that
+   are about one of these as a wish or a guess. One that only mentions it goes on to the verifier, and so does one that
+   names a concrete failure (a crash, backtracking, a bypass) untrusted input reaches through a line this PR changed.
 8. **Render and save** (`render.go`, `r.save`). Each finding gets its GitHub comment text with a hidden marker
    `<!-- prism:fp=... -->`, its fingerprint, so prism recognises its own comments later. The review is saved.
-9. **Done hooks.** `autoPost` posts the preselected findings as inline comments (`submitReview` in `server.go`),
-   `stickyDone` updates the summary comment, `slackDone` answers in Slack, `learnLinks` learns links between
+9. **Done hooks.** `autoPost` posts the preselected findings as inline comments (`submitReview` in `server.go`;
+   one post at a time per PR, `lockPRPosts`, from reading prism's comments on it to posting, shared with a person's
+   "Post comment"). With nothing new it settles the review and says so on the PR with the diagrams
+   (`sayNothingNew`): one review per PR, posted once and edited on every later push or re-run, or, with the summary
+   comment, in that comment.
+   `autoPost` then updates the summary comment last (`stickyDone`, deferred: one write with the final state, after
+  the post settled), `slackDone` answers in Slack, `learnLinks` learns links between
    repositories.
 
 The summary comment (`sticky.go`) is posted when a triggered review starts (`stickyStart`) and edited when it ends,
 on repositories with the summary comment turned on. A review the GitHub Action started always posts it, whatever that
 setting. Its start version gives the link to the review in prism (or, when no public URL is set, says it is under
-Reviews in prism); its final version adds the sequence diagram as an open `mermaid` code block under "How it
-runs after this change" (`stickySequence`), or one sentence when the explainer failed or drew nothing. The flowchart
-stays in the review's own summary only. A newer review of the PR takes the comment over only if it posts one itself
-(`stickySuperseded`), so a replaced Action review never leaves it at "Reviewing".
+Reviews in prism); its final version, for every review whoever started it, adds both diagrams as open `mermaid`
+code blocks, "What changed" and "How it runs after this change" (`stickySequence`, through `safeText`), or one
+sentence when the explainer failed or drew nothing, and says "Nothing new to post" when the review had nothing new
+(it then posts no review of its own). It lists every verified finding and every uncertain one that isn't low: the
+first 5 (3 uncertain) in the table, the rest under a collapsed "N more", up to `stickyRoom` characters (then "…and N
+more, too many for one comment: every one is in prism"). The whole comment stays under GitHub's limit (`stickyMax`):
+diagrams too large for what is left are replaced by a sentence, and the Other repositories section is cut to the rest
+(`fitStickySection`: "the rest is too long for this comment: every one is in prism", keeping the hidden summary
+markers of the items left out). A newer review of the PR takes the comment over only if it posts one itself
+(`stickySuperseded`), so a replaced Action review never leaves it at "Reviewing". Once such a newer triggered review
+is running or done, an older review never writes the comment again (`stickyNewer`, checked in `postSticky` under the
+PR's lock): a retried post, a retried summary edit or a description re-check of the older head leaves the newer
+summary alone. The final edit is `sticky` work in
+`recovery.go`, marked running before it writes: a failed edit is retried by the policy (`retrySticky`), and one a stop
+cut off is due again at start.
 
 The app follows along live: `r.emit` sends events to the browser over `GET /api/reviews/{id}/events`.
 
@@ -304,7 +352,7 @@ abc1234".
 | Same patch (a rebase or base merge), same engine | nothing (`copyIfUnchanged`) | the whole result, lines moved |
 | New commits (the base's head is an ancestor) | the reviewer on the whole PR, told what changed (`focusSince`) | verdicts of findings whose lines the push didn't touch (`carryVerdicts`) |
 | Force-push or rebase that changed the patch | the reviewer on the changed and new files only | findings of files whose change is the same (`filePatch`: path, status and every hunk's lines without numbers), lines moved (`lineShifter`), with their verdicts, outcomes and conversations |
-| Same head, Run again | nothing: 409 "no new commits since review X" | the person picks Re-check findings only or Review again from scratch (`fresh`) |
+| Same head, Review latest code | nothing: 409 "no new commits since review X" | the person picks Re-check findings only or Review again from scratch (`fresh`) |
 | Re-check findings only | only the verifier, over the base's findings | the base's overview, explainer and findings; every finding the verifier judged is judged again |
 | Provider, model or prompts changed (the engine fingerprint) | the reviewer on what changed only (file by file), then the verifier on every carried finding it judged before | the reviewer's output for unchanged files; no verdict |
 | Failed, stopped or interrupted base (Resume) | the shards it didn't finish (as they were planned, from `shards.json`), the verifier for findings without a good verdict | finished shards, verdicts, the explainer; if the head moved, file by file from what it finished |
@@ -314,38 +362,56 @@ Files no longer in the PR drop their findings; `continued.dropped` lists them ("
 reviewer raises again in a carried file is the carried one. The rule for what is sound to reuse: the reviewer's output
 is reused for a file whose change is the same, whatever the engine; a verdict is reused only from a review with the
 same engine fingerprint, and only for a finding whose code didn't change (and whose cited lines still match after the
-move: E1 runs again on carried findings). A finding the verifier never got to (stopped, failed, the usage limit) is
-verified now. A depth asked for that is deeper than the base's starts from scratch.
+move: E1 runs again on carried findings). A finding the verifier never got to (stopped, failed, the usage limit, the
+monthly budget) is verified now. No count limits the verifiers: every finding past the gates goes to one, highest
+severity first, and when the monthly budget is used up mid-review the rest wait ("Not verified: this month's model
+budget was used up"), the review pauses for the budget, and its resume verifies them. A verifier's usage limit or
+rejected credentials stop the rest the same way (`verifyAll` returns the `verifyStop`: the class and the provider that
+failed), and verifiers cut off mid-run by that stop are left for the resume, not saved as failed: a usage limit pauses
+only the provider that hit it (a second-opinion verifier's, not the reviewer's), and rejected credentials ("Not
+verified: the verifier's model provider rejected its credentials") fail the review as `auth` for an admin, never
+called a usage limit. A depth asked for that is deeper than the base's starts from scratch.
 
 Carried findings keep `outcome`, `thread` and `talk`, and get `carried_from`. One already on GitHub is never
 preselected, the app shows it as "Posted earlier", `submitReview` drops it from what it posts, and `recordSubmit`
 adds no second decision for it; `autoPost` also checks the PR's prism markers before posting (`postedOnPR`).
 
 Every run a person starts goes through `startRun(reviewOpts{..., Run: RunOptions{Fresh, RecheckOnly, Base, Guidance}})`:
-New review and Run again (`POST /api/reviews`), Resume (`POST /api/reviews/{id}/resume`, `resumeReview`) and the review
+New review and Review latest code (`POST /api/reviews`), Resume (`POST /api/reviews/{id}/resume`, `resumeReview`) and the review
 chat's "Run again with guidance" (`applyRerun` passes `Base: <the review>` and `Guidance`). Without `fresh`, `recheck` or guidance, a
 head the last finished review already saw answers `noNewCommits` (409) instead of spending. Automatic triggers
 (`triggerReview`: webhook, Action, Slack, `@<app> review`) never start a review of a head prism already reviewed
 (`alreadyReviewed`): the webhook answers so, the Action gets the existing review to follow, and `@<app> review` replies
-once on the PR with the link.
+once on the PR with the link. A late or redelivered push event whose head is an ancestor of the PR's head now
+(`staleTrigger`, one compare call to GitHub, only when the two differ) is matched by the PR's head instead, the one a
+review would check out: it attaches to the review running at that head or answers already reviewed, never stopping
+it to review the same head again. A head that merely differs (GitHub's API a moment behind its webhook, a
+force-push) keeps the event's head.
 
 The review pass checkpoints `shards.json` as each shard finishes (its files and its output); verdicts are checkpointed
-to `verdicts.json` after each one, and the explainer is saved when ready. A stopped review ends right after its shards
+to `verdicts.json` after each one, and the explainer is saved when ready. Checkpoints go to the database as they happen
+(`checkpoint` in `review.go`), so a resume needs nothing from the old review's scratch folder (see "What prism keeps
+where"). A stopped review ends right after its shards
 (it doesn't gate half a review). `recoverReviews` marks reviews a restart cut off as interrupted and resumes each in a
-new review (`resumeInterrupted`): the newest review of its PR only, never over the usage limit. One cut off at work
-(`started_at` set) is resumed once (`auto_resume`); one still waiting in the queue goes back to it after every restart.
+new review (`resumeInterrupted`): the newest review of its PR only; over the budget it pauses instead. One cut off at
+work (`started_at` set) is resumed once (`auto_resume`): cut off again, it needs attention (a crash loop); one still
+waiting in the queue goes back to it after every restart. A review that fails is paused, retried or needs attention
+by the recovery policy (Failures and recovery, below).
 
 **The queue** (`reviewSlot` in `review.go`). Reviews run `reviews_at_once` at a time across all repositories (Settings,
 1 to 8, default 1), never two of one PR; the rest wait, still `running`. A review a person started goes ahead of every
-automatic one. An automatic review checks the budget and the usage window again when its turn comes (`pausedAtTurn`):
-a burst of PRs all passes the check at the door before any of them has spent anything.
+automatic one. A review checks the model's pause, and an automatic one the budget and the usage window, again when its
+turn comes (`pausedAtTurn`): a burst of PRs all passes the check at the door before any of them has spent anything. A
+limit with a known end keeps it waiting in the queue until then; over the budget it pauses until an admin raises it.
+An automatic review that arrives while over the budget is queued all the same (never refused at the door), so it
+pauses for the budget and starts by itself once the budget is raised or the month turns.
 
 ## 5. After a comment is posted
 
 1. **Watching** (`watch.go`). `watchPR` reads every review thread on the PR (GitHub GraphQL), matches prism's own by
    fingerprint, and decides what happened: `addressed` (the commented lines changed), `resolved`, `disputed` (a
    person replied) or `ignored` (merged untouched). It runs on GitHub webhooks, every 15 minutes without a live webhook (the `watch` job, see "Webhook or polling") and
-   from the review page's "Refresh from GitHub". Each change is written as a `Decision` (`decisions.go`).
+   from the review page's "Sync comments". Each change is written as a `Decision` (`decisions.go`).
 2. **prism's own comments** (`own.go`). prism never answers, acts on or learns from its own comments, and reads
    fingerprints only from them. prism posts only as its GitHub App's bot (`appIdentity`: `<slug>[bot]`), an account no person
    shares. `isPrismComment` decides: a comment prism posted in this process (`postedIDs`, the ids GitHub returned for
@@ -356,8 +422,10 @@ a burst of PRs all passes the check at the door before any of them has spent any
    every marker), and a marker in anyone else's comment counts for nothing. A resolution by prism's login is
    prism's.
 3. **Following up** (`reply.go`). For each thread, `threadJobsFor` decides whether prism has something to do: a new
-   reply to answer, a fix to check, or a lesson to learn. Jobs go on a queue, and one worker runs them with
-   `prompts/reply.md` against the PR's current code. prism replies, resolves the thread when the code is fixed or
+   reply to answer, a fix to check, or a lesson to learn. Each job is a `queued` work row (so a restart runs it
+   again; none is ever turned away), and each pull request's worker runs its jobs in order with `prompts/reply.md`
+   against the PR's current code, pull requests side by side (at least two at once, more when Reviews at once is
+   higher). prism replies, resolves the thread when the code is fixed or
    the reply is right, and stops after three replies.
 4. **Mentions** (`mention.go`). Anyone with write access can ask prism something on a pull request: a comment in its
    conversation or in any review thread that mentions prism's GitHub App. The call word (`callWord`) is `@` and the
@@ -370,7 +438,7 @@ a burst of PRs all passes the check at the door before any of them has spent any
    or a quote; prism's own comments start nothing), then hands the comment to `mentionHook`: it answers only on repositories with
    on-demand reviews on, only people GitHub's permission API says can write (never the comment's
    author_association, which counts read-only members), never bots or prism itself (`isPrismComment`), each comment once
-   (`firstTimeKept`: in memory and in `handled_comments`, so the webhook and the mentions poll, before and after a restart, act on it once), and reacts with eyes. It records its decision per comment (`mentionSeen`). Jobs wait in a queue per pull request (`enqueueMention`, one answer at a time), and at most two answers run at once across pull requests (`mentionSlot`). `runMention` checks the
+   (`firstTimeKept`: in memory and in `handled_comments`, so the webhook and the mentions poll, before and after a restart, act on it once), and reacts with eyes. It records its decision per comment (`mentionSeen`). Jobs wait in a queue per pull request (`enqueueMention`, one answer at a time; none is turned away for the number waiting), and at most two answers run at once across pull requests (`mentionSlot`). Each question is a `mention` work row from when it is queued until its answer ends, so a restart answers one that waited or was cut off (`retryMention`; a question edited or deleted while it waits updates or closes its row). `runMention` checks the
    monthly budget / usage limit (over it, prism says so once), reads the PR (`mentionContext`: `fetchPRContext`, the review thread with
    prism's finding when it is one, or the conversation before the comment, and prism's latest review) and runs the model
    with `prompts/mention.md` and `mentionSchema` (Read, Grep and Glob only). The answer goes where the question was
@@ -381,8 +449,34 @@ a burst of PRs all passes the check at the door before any of them has spent any
    stays exact. A suggestion cut by the length limit is left out whole (`clipReply`). The reply ends with "Asked by
    @who". When prism can't read its own login, it still says it couldn't answer. When the person asked for a code
    change (intent `change`), `mentionChange` (`change.go`) takes over; a mention in one of prism's own threads is
-   answered here only: `threadForReplies` keeps the conversation worker away from it, following `mentionSeen` (the
-   same permission check when the hook never saw it), and the worker's prompt marks it as answered separately.
+   answered here only: `threadForReplies` keeps the conversation worker away from it, following `mentionSeen` or, after a
+   restart, `handled_comments`. A comment the hook never decided counts as a mention only while it is fresh (still on
+   its way by webhook or poll; the same permission check). An older one is the conversation worker's, so a question the
+   mention poll never read (it reads each pull request's newest threads; every pull request updated since its cursor,
+   page after page) is still answered. The worker's prompt marks it as answered separately.
+   A person's review body that calls prism (`pull_request_review` "submitted", `hookReviewBody`) is a question too:
+   the same checks, once per review (`reviewBodyKeyOf`), answered in the conversation ("Asked by @who in this review"),
+   no eyes (GitHub has no reactions on reviews).
+   **Edits and deletions** (`hook_mentions_edit.go`). Every answer is recorded as it is posted (`noteAnswer`, from the
+   answer's `prism:mention id=` marker, in `mention_answers`), so prism finds it again without asking GitHub. An edited
+   question (`hookMentionEdited`, `hookReviewBodyEdited`) waits until the comment has been quiet for 20 seconds
+   (`debounce`, `editDebounce`: quick edits are one), is handled once per edit (`handleOnce` on its `updated_at`) and
+   never after a later change was handled (`laterChangeHandled`). Still a question: it goes through the same queue and
+   checks as a new one (writers only, no bots, on-demand on), with `mentionJob.Edited`, and `postMentionReply` replaces
+   the answer in place (`editMentionAnswer` → `editOwnComment`; no new comment) ending "Updated after the question was
+   edited"; a question still waiting in the queue just gets the new text. No longer a question: the answer becomes one
+   line, "The question was edited and no longer asks prism anything.". A deleted question (`hookMentionDeleted`): the
+   answer becomes "The question was deleted." and a queued one is dropped. A question taken back while prism answers it
+   gets no answer: `questionTakenBack` reads it again (`readQuestion`) before the model runs, before a requested change
+   is made and pushed (`pushStillAllowed`), before the answer is posted (`postAnswer`) and right after, when the answer
+   becomes the one line. That doesn't depend on its event, so it holds without a webhook and after a restart. When
+   GitHub can't show the question, nothing is posted and the question is `mention` work `recovery.go` retries (a change
+   isn't pushed, and is proposed instead); when it can't right after the post, the retry only looks at the question
+   again (`Posted`) and never answers twice. An edit that adds a question, or
+   `@<app> review`, to a comment prism never acted on is handled like a new comment (once per comment ever, through
+   `firstTimeKept`); a review command already handled never starts another review, and taking it out does nothing. A
+   failed edit is `edit` work that `recovery.go` retries. An edited or deleted answer to a lesson ask: see Confirming
+   lessons on GitHub.
 5. **Changes** (`change.go`). `canPush` decides whether prism may push: the repository's "Let prism push changes"
    switch (`RepoCfg.Push`, off by default), the PR branch in the same repository (never a fork), the person can
    write, the PR is open, and GitHub doesn't guard the branch (`branchGuarded`: branch protection, or a ruleset rule
@@ -419,12 +513,13 @@ a burst of PRs all passes the check at the door before any of them has spent any
    change the run made when there is one (else the first proposal) and says why in one sentence. The worktree is
    removed every time.
 6. **Learning.** When the team resolves a thread they argued without changing the code, `learnFromThread` keeps the
-   lesson for the pull request (`holdLesson`, see "Learning only from the main branch" below); when the pull request
-   merges into the main branch, the PR's people are asked to confirm it on GitHub (`asks.go`, see "Confirming
-   lessons on GitHub" below), then `applyLesson` adds it to the repository's rules (`addLearning` in `learnings.go`).
+   lesson for the pull request (`holdLesson`, see "Learning only from the main branch" below). When prism agrees with a
+   reply, its answer carries the question whether to remember the lesson; the others are asked about when the pull
+   request merges into the main branch (`asks_early.go` and `asks.go`, see "Confirming lessons on GitHub" below).
+   After the merge `applyLesson` adds it to the repository's rules (`addLearning` in `learnings.go`).
    Lessons about security, data or high-severity bugs become proposals in the learnings chat, which an admin
    applies. Rules are injected into every later review of that repository. `Talk.Learned` says what became of a
-   lesson: `held`, `asking`, `dropped`, `rejected` (on GitHub), `rule`, `proposal` or `none`.
+   lesson: `held`, `asked` (in prism's reply), `confirmed` (it waits for the merge), `asking` (after the merge), `dropped`, `rejected` (on GitHub), `rule`, `proposal` or `none`.
 7. **The learnings chat** (`learnchat.go`). A conversation per repository, in the chat dock beside the Learnings
    page's rules. Someone writes
    what a review missed (naming a PR finds it: `prMention`), pastes a comment, or asks about the rules. The answer
@@ -436,6 +531,35 @@ a burst of PRs all passes the check at the door before any of them has spent any
    a rule that changed in the meantime is refused, edits keep the rule's provenance, removed rules go to the
    archive, and the regression case becomes a `prism eval` case (`writeRegressionCase`).
 
+   **Apply learnings automatically** (`learnauto.go`; Settings → Repositories, `auto_learn`, off by default). With
+   it on, every proposed learning change for that repository is applied the moment it is made instead of waiting
+   here: the learnings chat's own proposals, reading merged pull requests, nightly dreaming's rule items (every
+   switch), lessons from people's replies, Bypass notes and posted comments that would have become proposals, rules
+   suggested in the repository chat, and lesson asks nobody answered on GitHub (this replaces the old
+   `ask_auto_apply`, which is read as `auto_learn` when the settings load). Changes about security or data, and
+   edits or removals of a rule a person wrote (`ruleNeedsAdmin`: the same check dreaming uses), still wait for an
+   admin (a rule prism wrote that a person reworded, in the learnings chat or an import merge, is the person's from
+   then on: its `origin=` is dropped, `personsProv`; one reworded onto a protected topic is too, `rewordedProtected`) unless the second switch, **Also apply security, data and changes to people's own rules**
+   (`auto_learn_all`), is on too. The team's shared learnings have the same two switches on the Learnings page
+   (`team_auto_learn`, `team_auto_learn_all`): they govern "Share learnings across repos" suggestions. Imports from
+   files and dreaming's items that aren't learnings (links, summaries, security helpers) always wait. Each proposal
+   is stored in the chat first and applied after (`postProposal`, `applyAutoMsg`), so one that can't apply (a rule
+   changed since) stays waiting and says why, and a redelivered webhook or the poll finds the stored message instead
+   of applying twice. An applied change is a decided chat card marked **Applied automatically** with what changed,
+   where it came from and **Undo**; it never counts as waiting.
+
+   **Every change is a version** (`learnversions.go`). A repository's rules and the team's learnings are written
+   only by `changeRules` (a new document from the current one) or `appendRule` (one line appended in one statement,
+   never written back from a read): each reads the rules in the same transaction, locking the row, writes them, and
+   adds a `rule_versions` row with the rules before and after, who (`who`: a person, or `prism`), where from
+   (`source`: `manual`, `chat`, `lesson`, `bypass`, `merge`, `reply`, `repochat`, `ask`, `dream:<switch>`,
+   `import`, `shared`, `restore`), the pull requests (`prs`) and a short note. A read that fails ends the
+   transaction, so the rules are never wiped. Nothing is pruned. **History** under the rules (and under the team's
+   learnings) lists every change, newest first, a page at a time, with its added and removed lines; an admin
+   restores any version or undoes the newest change. Restoring and undoing write a new version ("Restored the
+   version from …") and never delete one; Undo after Undo walks back one change at a time. The chat's Undo of an
+   automatic change restores every learnings document it wrote (`undoBatch`) to how it was before it.
+
    **Importing rules from files** (`learnimport.go`). An admin who already has guidelines written for a repository
    (review notes, a style guide) uses **Import from file** next to the rules editor, or drops the files on it:
    up to five `.md`, `.markdown` or `.txt` files with the chat's limits, 200 KB of text in all, and an optional
@@ -446,8 +570,8 @@ a burst of PRs all passes the check at the door before any of them has spent any
    quoted, nothing changed) and `not_rule`; `remove` only when the instruction asks. `renderImport` builds the new
    document from them, keeping every other line verbatim with its provenance; new rules get `from import:<files>`.
    The result is a `RuleProposal` with `Import` set, posted in the chat with an "Imported from …" pill and shown as
-   a change list and a line diff. Applying it (`applyImport`) refuses if the rules changed since (`Base`), saves the
-   current rules in `rule_versions` with the note "Imported from …", then writes the document; **Edit before
+   a change list and a line diff. Applying it (`applyImport`) refuses if the rules changed since (`Base`) and writes
+   the document as a version with the note "Imported from …"; **Edit before
    applying** sends the admin's edited text through the same call. When the budget is reached or the model fails,
    **Append as is** (`as_is: true`, `appendAsIs`) proposes the files' text under `## Imported from <file>`, with
    comment markers broken up, the file's own headings moved two levels down (`demoteHeading`, fenced code left alone)
@@ -468,11 +592,20 @@ a burst of PRs all passes the check at the door before any of them has spent any
    points prism missed that make a rule arrive in the learnings chat as one prism message with a proposal, waiting
    for an admin like any other. A merged PR with no such threads costs no model run. One merged PR is read at a
    time (`mergedSlot`): a release that merges twenty PRs queues twenty reads instead of starting twenty checkouts.
-9. **Dreaming** (`dream.go`). Every night, prism consolidates each repository's rules: it proposes small, validated
-   edits (merge duplicates, retire rules the evidence goes against) and backs up what it changes. It reads only the
-   decisions of pull requests merged into the main branch (`loadLearnableDecisions`: decisions joined to
-   `pull_requests.into_main`); the nightly mark counts those, so a merge makes a repository due again. Insights,
-   `GET /api/stats` and the category priors count every decision: they measure, they don't learn rules.
+9. **Dreaming** (`dream_passes.go`, one `dream_<switch>.go` per switch; [learning](learning.md#dreaming-switches)).
+   Every night, and the instant parts on every merge, prism runs the switches an admin turned on (Settings →
+   Dreaming): links, summaries, retire, tidy (`dream.go`: small, validated edits of the rules, backed up), explain,
+   habits, security, share. It reads only the decisions of pull requests merged into the main branch
+   (`loadLearnableDecisions`: decisions joined to `pull_requests.into_main`); each switch's mark names its inputs, so
+   a merge makes it due again. Model calls are bounded by money (per repository, per night), never by count: tidy
+   reads every evidence row (`gatherEvidence`), the newest inline up to `tidyEvidenceInline` bytes and all of them in
+   `evidence.json` beside the prompt; its shrink guard (never more than max(3, 40%) of the rules removed at once) stays.
+   A link checked from both of its listed repositories counts one stale night a night (`dreamState.Flagged`).
+   Undo (`POST /api/dream/{owner}/{repo}/restore`) names the version the page showed as newest (`{version}`) and is
+   refused (409) when the rules changed since; undoing a kept dreaming item marks it "kept, then undone". The
+   on-merge run waits a few seconds (`dreamMergeSettle`) and then reads the main branch's head, so a burst of merges
+   (quick pushes, a merge's closed and push webhooks) is one run; merges during a run make one more run after it.
+   Insights, `GET /api/stats` and the category priors count every decision: they measure, they don't learn rules.
 
 ### Learning only from the main branch
 
@@ -490,7 +623,8 @@ everything asks. prism learns only from pull requests merged into it; it still r
   closed, `settlePR` decides once whether it merged into the main branch of that moment and stores it
   (`settled_at`, `into_main`, and `learn_note`, the sentence the review page shows otherwise). So changing the main
   branch later only affects later merges. A reopen after a close (`reopenPR`) clears the decision and holds the
-  dropped lessons again; a merge can't be reopened.
+  lessons that close dropped again (not one people said no to); a merge can't be reopened. Then `asksFollowPR` brings
+  the questions asked in prism's replies in line (below).
 - **Held learning** (`held_learning`, one row per lesson or per review's link evidence, deduped by `key`): lessons
   from `learnFromThread` (the `lesson` and `learn` thread jobs, and replies prism agreed with) and link evidence from
   `learnLinks` wait there while the pull request is open. `releaseHeld` applies them when it merges into the main
@@ -508,25 +642,84 @@ everything asks. prism learns only from pull requests merged into it; it still r
   default branch when none is set; the prompt names the branch (`readBranchText`). Reviews, indexing and the
   learnings chat keep reading the default branch (`relatedTree`).
 
+### What a pull request taught
+
+`hook_learned.go`. The review page of a pull request shows what it taught prism, read from the database only (no
+GitHub call, nothing new recorded): `loadPRLearned` joins what each learning path already keeps.
+
+- **Where a lesson came from** (`source`): `reply` (a person's reply or correction on prism's finding,
+  `held_learning`), `ask` (the same, after the PR's people were asked to confirm it: `lesson_asks`), `bypass` (a
+  Bypass or same-change note: a rule straight away, or a proposal for an admin), `chat` (the learnings chat about
+  this PR), `merged` (the team's resolved discussions read at merge, `merged.go`) and `signal` (a decision with no
+  rule text: a finding dismissed without a note, prism's comment deleted on the PR or its review dismissed; the
+  newest decision per finding, left out when that finding taught a lesson).
+- **What happened** (`outcome`): `held` (waits for the merge; the banner above the tabs lists these), `asking`,
+  `admin` (a pending proposal in the learnings chat, or an ask an admin decides), `rule`, `changed` (an admin's edit
+  or removal of an existing rule), `dropped` (with why: closed, merged elsewhere, discarded or left out by an admin,
+  dropped on GitHub), `removed` (it was a rule and isn't any more) and `signal`.
+- **Rule provenance.** A rule names the pull requests it came from in its provenance comment (`from
+  https://github.com/o/n/pull/12 (...)`), which every writer adds, edits keep and dreaming's merges combine, so a
+  rule's pull requests live with the rule in `repo_docs`. `rulePRs` reads them (only from the comment, never from the
+  rule's text); `ruleSources` lists them for the Learnings page ("from #12, #40"), and a chat proposal shows the
+  pull request its `from` names. Older rules without one show nothing. A lesson is matched to its rule by the rule's
+  text, else by its finding's fingerprint (`fp=`), so an admin's rewording still finds it.
+- **Undo** (admins) removes the rule through the one versioned write (`applyRuleChangesAs`): a new version in
+  `rule_versions` ("Undo: a rule from #12", who did it, the PR), so the Learnings page's History can put it back, and
+  the rule goes to the archive.
+- **Links.** `#/learned/<owner>/<repo>/<number>` opens the PR's review page at the panel
+  (`#/reviews/<id>/learned`), or the panel alone when prism never reviewed it. The Learnings page's "from #12" links
+  and a merge's run on the Schedules page (`learn-merged`) use it.
+
 ### Confirming lessons on GitHub
 
 `asks.go` (the rules) and `askgh.go` (GitHub). The people who argued on a pull request know why prism was wrong far
 better than an admin reading the lesson weeks later, and they never get prism's app: everything they do happens on
-GitHub. So when a pull request merges into the main branch, `releaseHeld` first hands its held lessons to `askFirst`
-(on when the repository's `ask_lessons` is, the default): up to `maxAsksPerPR` (5) lessons become rows of
-`lesson_asks` and their `held_learning` rows go to status `asking`; the rest are applied as before. One round per
-pull request: once it has asks, no more are made.
+GitHub. So prism asks them there (on when the repository's `ask_lessons` is, the default), one row of `lesson_asks`
+per held lesson: in its own reply while the pull request is open when it can, else at the merge.
 
-- **Where** (`postAsks`). A lesson whose finding has prism's review thread on GitHub (`fetchThreads`, `prismThreads`
+- **In prism's reply, before the merge** (`asks_early.go`). When prism agrees with a person's reply and holds a lesson
+  from it, the question goes in that same comment (`askReplyBody`):
+
+  > You're right: `parseMoney()` rounds first.
+  >
+  > **Remember this for future reviews?**
+  >
+  > \> Money amounts in billing/ go through `parseMoney()`; don't flag float math there.
+  >
+  > 👍 yes · 👎 no · reply with a correction, or `@prismreview-app keep` / `@prismreview-app drop`
+  >
+  > <sub>People who can write to this repository and this pull request’s reviewers can answer. prism uses it only once
+  > this pull request merges into `main`. If nobody answers within 7 days after the merge, an admin decides.</sub>
+
+  The lesson is held first, then the row is written (`newReplyAsk`: `posting`, with prism's answer in it), then the
+  comment is posted (`postReplyAsk`). A job that stopped in between finds its row (`askForReply`) and ends with the
+  same answer, without the model; a comment GitHub took is found by its marker. The thread is resolved as before.
+- **Answered before the merge.** A yes makes the ask `waiting`: the lesson stays `held`, in no review. An objection
+  while it waits makes it an admin's; a no drops it at once. When the pull request settles, `asksFollowPR` (called by
+  `prLearnEffects`, and by the pass for one a restart left half done) learns a `waiting` lesson with no second
+  question, gives an unanswered one its `due_at` (`ask_days` from the merge), and turns a question that never got onto
+  GitHub into an ordinary one. Closed or merged elsewhere: `rejected` with outcome `closed`, and `was` keeps where it
+  stood, so a reopen brings it back with its answer.
+- **The lesson changes** (the reply is edited, prism's answer is edited): `moveAsk` gives the question the new lesson
+  and `postReword` edits the comment. No answer counts until the new wording is on GitHub, and then only one newer
+  than it by GitHub's clock (`reword`, `worded_at`, `oldAnswer`). A deleted reply or an unresolved thread ends the
+  question (`endAsk`, outcome `gone`).
+- **At the merge**, `releaseHeld` hands the held lessons to `askFirst`: those with a question keep it, every other one
+  becomes a row and is asked about now (none is applied unasked for being one too many). Their `held_learning` rows go
+  to status `asking`.
+
+The rest is the same for both kinds.
+
+- **Where, at the merge** (`postAsks`). A lesson whose finding has prism's review thread on GitHub (`fetchThreads`, `prismThreads`
   by fingerprint) is asked in that thread, a reply under the finding, so the context is right there and the people
   who argued are subscribed. Lessons with no thread of their own (the review chat, a finding only in the summary, a
   second lesson from the same thread) go into one comment in the conversation, numbered, each linked to where it came
   from. With posting held (the repository's "Hold comments for a person", or manual posting in Settings) the rows
-  wait as `queued` until an admin presses **Send now** (or **Skip asking**: learned as before).
+  wait as `queued` after the merge (prism's replies carry no question then) until an admin presses **Send now** (or **Skip asking**: learned as before).
 - **Who is mentioned** (`askPeople`): the PR's author and the people who replied in, or resolved, the lesson's
-  thread, once each across the round, at most five per comment, only people who can decide (`askWriter`), never bots
-  or prism's own account.
-- **What it says.** In a thread:
+  thread, once each across the round, at most five per comment, only people who can decide (`askEligible`), never bots
+  or prism's own account. A question in prism's reply mentions nobody: it answers the person.
+- **What it says at the merge.** In a thread:
 
   > Merged. Before prism remembers this for future reviews of this repository:
   >
@@ -535,7 +728,7 @@ pull request: once it has asks, no more are made.
   > @author @dev React 👍 to keep it, 👎 to drop it, or reply with a correction (for example “only in
   > `billing/legacy`”). If nobody answers in 7 days, an admin decides.
   >
-  > <sub>Only people with write access decide. You can also reply `@prismreview-app keep`, `@prismreview-app drop`
+  > <sub>People who can write to this repository and this pull request’s reviewers decide. You can also reply `@prismreview-app keep`, `@prismreview-app drop`
   > or `@prismreview-app change: <the rule as it should read>`.</sub>
 
   (with your app's call word in place of `@prismreview-app`).
@@ -543,14 +736,27 @@ pull request: once it has asks, no more are made.
   In the conversation: a numbered list ("1. “…” (from this thread)") and "React 👍 to keep all of them or 👎 to drop
   all of them, or reply per lesson: `keep 2`, `drop 2`, or `2: <a correction>`." Lesson text goes through `safeText`
   (no pings, no call word, no markers); every comment ends with `<!-- prism:ask key=… -->` (`ownMarker`, `markerRe`).
-- **Who decides** (`askEligible`). Only people GitHub's permission API says can push (`canWrite`: `GET
+- **Who decides** (`askEligible`, the one function every kind of answer goes through, asked when the answer is read).
+  People who can write to the repository, and the pull request's reviewers. Nothing else is widened: review commands,
+  changes, whose reply teaches a lesson and `@<app> lessons` stay with `canWrite`.
+  *Writers* are who GitHub's permission API says can push (`canWrite`: `GET
   repos/{o}/{n}/collaborators/{login}/permission`, which the app can call with Metadata: Read, so no
   extra permission; remembered an hour). A comment's `author_association` only pre-filters: `CONTRIBUTOR`, `NONE`,
   `FIRST_TIME_CONTRIBUTOR`… are ignored without a request, and `OWNER`, `MEMBER`, `COLLABORATOR` still need the
   permission API (members and collaborators include read-only people). A reaction carries no association, so the
-  permission API decides alone. Bots never count; prism's own comments (`isPrismComment`) and any reaction by prism's
+  permission API decides alone.
+  *Reviewers* (`askReviewer`) are requested on the pull request, by name or through a requested team, or submitted a
+  review. On a public repository anyone can submit one, so there it counts only when GitHub calls its author `OWNER`,
+  `MEMBER` or `COLLABORATOR`, or when they had been requested (GitHub takes a person off the requested reviewers once
+  they review, so the pull request's events are read for that). The author never counts as their own reviewer. A
+  team's members are read with `GET orgs/{o}/teams/{team}/memberships/{login}`, which needs the App's Members
+  permission; prism doesn't ask for it, and a refusal is a no. It costs two conditional reads per pull request, remembered five
+  minutes (a no is read again after 30 seconds, in case they were asked to review just now). When GitHub can't say,
+  nothing is recorded and the answer is read again later.
+  Bots never count; prism's own comments (`isPrismComment`) and any reaction by prism's
   login never count. What didn't count
-  is still recorded, for the Learnings page.
+  is still recorded, for the Learnings page. A 👍 or 👎 that didn't count is checked again on the next passes, so it counts
+  once its author is asked to review; a reply is judged once, when it is read (they can reply again).
 - **Outcomes** (`evaluate`, on the question that is current: the update while a correction waits):
   an eligible 👍 and no eligible 👎 keeps the lesson (`learnAsked`: a rule with "confirmed on GitHub by x" in its
   provenance, or a proposal in the learnings chat for security, data and high-severity lessons); an eligible 👎 and
@@ -559,29 +765,50 @@ pull request: once it has asks, no more are made.
   goes to the model (`readCorrection`, `prompts/lessonfix.md`, fast model, an empty folder, the reply marked as
   untrusted data): keep, drop, not about the lesson, or a correction, which prism posts as "Updated after x's
   correction: > … React 👍 to this comment to keep it as updated" and waits for a 👍 on (a 👍 on the old question
-  no longer counts). `@<app> change: <text>` (and `change 2: <text>`) keeps the text as written, no model. A
+  no longer counts). `@<app> change: <text>` (and `change 2: <text>`) keeps the text as written, no model: it is
+  its author's yes, and what was said before it no longer counts (`setBy`). A keep said before a correction's update is
+  on GitHub doesn't count for the corrected wording. A
   correction the model fails to read three times goes to an admin. When nobody answers in `ask_days` (default 7, at
-  most 30) the ask goes to an admin (`askTimeouts`), or with `ask_auto_apply` is learned. Each decision edits prism's
+  most 30) the ask goes to an admin (`askTimeouts`), or with "Apply learnings automatically" (`auto_learn`) is
+  learned and posted in the learnings chat as applied automatically, with Undo. At the timeout the votes recorded
+  are counted first (one whose counting failed decides it then), and a writer's reply the model hasn't read yet (the
+  budget, failures) sends it to an admin as `unread`, never applied as unanswered. Each decision edits prism's
   question to say what became of it ("**Kept:** confirmed by maint.").
 - **Reading answers.** Comments come by the webhook (`askHook`, before review commands and mentions in
-  `handleGitHubEvent`) and by the pass. Reactions have no webhook event: the `asks` job runs `askPass` every 15 minutes:
+  `handleGitHubEvent`; a comment about the lessons whose author's write access GitHub couldn't say answers 503, so the
+  event is handled again: "@<app> lessons" on a pull request without open questions has no pass to read it) and by
+  the pass. Reactions have no webhook event: the `asks` job runs `askPass` every 15 minutes:
   timeouts, posting what isn't on GitHub yet, corrections not read yet, then for each pull request with open
   questions (unless `pollPaused`) one conditional `GET …/pulls/{n}/comments?since=` when it has thread questions, one
-  `GET …/issues/{n}/comments?since=` and one `GET …/comments/{id}/reactions` per open question (`getCond`: a 304
+  `GET …/issues/{n}/comments?since=` (not before the merge: those questions are all in threads) and one `GET …/comments/{id}/reactions` per open question (`getCond`: a 304
   costs no rate limit). At most 2 + 6 requests per merged pull request per pass while it has open questions, nothing
-  once every lesson is settled: about 770 a day per pull request at worst, nearly all 304s.
+  once every lesson is settled: about 770 a day per pull request at worst, nearly all 304s. Before the merge a pull
+  request is read every pass on a question's first day, hourly in its first week, then every six hours, and not at all
+  after 30 days with nothing new (`pollEarly`): the merge starts it again and finds the reactions. A yes that waits for the merge is polled
+  the same way, for a 👎 (then an admin decides), and its reactions are read once more at the merge before it is learned
+  (`readReactions`; if GitHub can't say, the next pass finishes it). So is, until the merge, a lesson a reaction dropped or
+  sent to an admin as a disagreement (`mayReopen`). A 👍 or 👎 no longer in GitHub's list was taken back (`takeBack`): it
+  stays in the history, stops counting, and the votes left decide again. Only a whole list just read says so, never a
+  failed read or a 304. Each person has one vote, their last (`votes`): swapping one's own is no disagreement. Closing it, settling
+  the question or deleting the comment stops it. Replies don't wait for any of this: they come by the webhook.
 - **Idempotent.** Each vote is an event on the ask keyed by its GitHub id (`rx:<comment>:<login>:<content>`,
   `c:<kind>:<id>`), so the webhook, the pass and a redelivery record it once. Before posting a question, an update or
   a notice, prism looks for its marker on GitHub (`markedIn`, `markedComment`): a question GitHub took before a
-  restart is found, not posted again. `askMu` serialises every change to the rows.
+  restart is found, not posted again. `askLock` serialises every change to a pull request's rows (per pull request, `prLock`: posting one pull request's questions, which talks to GitHub under it, never holds up another's).
 - **Commands** (`askCommands`). In a lesson's thread: `@<app> keep`, `@<app> drop`, `@<app> change: <text>` (also
   without the call word, and 👍 / 👎 typed as a reply); anything else is a correction for the model, unless it calls prism
   with another question (a mention). In the conversation, per line: `keep 2`, `drop 2`, `keep` / `drop` (all),
-  `2: <correction>`, `change 2: <text>`; other comments are left alone. `@<app> lessons` anywhere on a pull request
+  `2: <correction>`, `change 2: <text>`; other comments are left alone.
+- **Edited or deleted answers** (`askAnswerChanged`, `hook_mentions_edit.go`). Before the lesson is decided, or while a
+  yes waits for the merge (it is then a question again), what prism
+  read from the comment is forgotten and an edit is read again (`handleAskComment`; a deletion only takes its vote
+  away). After the decision the change is recorded on the ask ("edited after the lesson was decided"), and when the
+  lesson became a rule and the comment counted, an admin gets a proposal in the learnings chat to remove the rule or
+  reword it as the answer now says (`proposeAskChange`, once per change). The rule itself is never changed there. `@<app> lessons` anywhere on a pull request
   lists what prism learned from it and where each lesson stands (`lessonsReply`), for people with write access, once
   per comment.
 - **The Learnings page** shows "Waiting for the PR's people" (`GET /api/learnings/{owner}/{repo}/asks`): each open
-  lesson with its pull request, who was asked, the votes so far, the days left and the conversation on GitHub (what
+  lesson, and each confirmed one that waits for its merge, with its pull request, who was asked, the votes so far, the days left and the conversation on GitHub (what
   counted and what didn't, with links), and those decided in the last 30 days. Admins can **Send now**, **Skip
   asking**, **Keep**, **Drop** and **Restore** (`POST …/asks/{id}`); an admin's keep is a rule even for a protected
   lesson (an admin is who those wait for).
@@ -623,6 +850,50 @@ to change code is refused (`mentionPRState` in `runMention`: "This pull request 
 code."), and `@<app> review` gets a reply that it is closed instead of a review (`commentPRState` in
 `handleGitHubEvent`). Nothing is ever deleted.
 
+Closed without merging and then reopened: `reopened` records the PR `open` again and starts an automatic review as
+`opened` does (`hookPRReview`); a head prism already reviewed is not reviewed again by itself.
+
+### Pull request changes that are not pushes
+
+`hook_prdesc.go`. A `pull_request` `edited` or `converted_to_draft` never starts a full review: that still waits for
+a push or `@<app> review`. What it does instead:
+
+- **Title or description edited** (`hookPREdited` → `prDescEdited`). Nothing happens for prism's own change, a bot,
+  a closed or merged PR, a PR with no finished review, or a person who neither wrote the PR nor can push (`canWrite`;
+  GitHub failing to say answers 503, so the delivery is retried).
+  Whitespace and ticked checkboxes are not a change (`descVersion` compares the text the latest review read,
+  `Review.PR.Title/Body`, with the new one). Quick edits in a row are one (`debounce`, `editDebounce`), and each edit
+  runs once (`handleOnce` with `hookVersion`, inside the debounced call). The re-check is `prdesc` work in the work
+  table (`prDescStart`, retried by `retryPRDesc`): it picks the findings still in play whose text relies on the title
+  or description (`descDependent`: "the PR description says", the stated intent, a linked issue, "Fixes #12") and asks
+  the verifier again about each, with the old and the new text and the reviewed head checked out (`prompts/prdesc.md`,
+  routed like the verifier, `verifierRoute`). Only an edit by someone who can push settles a finding
+  (`prDescWork.Writer`): for the author without write access, or an edit polling found (GitHub doesn't say who), a
+  "no longer applies" is only a suggestion on the finding (`verifier_reason`) for a writer to decide, and nothing
+  else moves. The author who can't push spends the team's model money all the same, so their edit waits for 10
+  minutes of quiet (`outsiderDescQuiet` times `editDebounce`) and is re-checked at most once an hour per pull request
+  (`outsiderDescChecks`, in memory); a writer's edit never waits for that. A finding that no longer applies is marked `refuted`; when it was posted
+  prism replies once in its thread ("This no longer applies now that the title or description was edited", with the
+  reason). Then the review's counts, its summary body, the summary comment (`postSticky`, in place) and the commit
+  status (`statusDone`) follow. Each verdict is saved as it is decided (`PRChange.Desc.Done`), so a retry continues
+  where it stopped; the review keeps the new text only once all are done. Over the monthly budget or a usage limit
+  (`threadHeld`) the work waits paused and the review page says so; nothing is said on the PR. A failed reply on
+  GitHub is the work's failure, classified and retried by `recovery.go`.
+- **Base branch edited** (`prBaseEdited`). The router's `notePRBase` records the new base in
+  `pull_requests.base_ref`, so learning from the merge reads the branch the PR targets now. The latest review records
+  `PRChange.BaseFrom/BaseTo`; its page says the review was against the old base and offers **Review again**. Changed
+  back, the note goes.
+- **Converted to a draft** (`hookPRConvertedToDraft`), in a repository that skips drafts: an automatic review that
+  has not started (waiting for its turn, or paused at it for the budget or a limit) is stopped with "Stopped: the pull
+  request was converted to a draft before its review started", and its `review` work row is done, so nothing resumes
+  it. A review already running, and one a person asked for, go on. `ready_for_review` starts a review as before.
+- **Labels, assignees, review requests, locking, milestones, auto-merge and the merge queue** are ignored with a
+  reason in `hookTable`.
+- **Without a webhook** the watcher's pass reads `title`, `body` and `baseRefName` with the threads it reads anyway
+  (`fetchThreads`), and `pollPRChange` hands a difference from what the latest review read to the router as an
+  `edited` event with an empty sender (GitHub doesn't say who), so a polled edit is handled exactly like a delivered
+  one. It only sees PRs whose review was posted (the ones the watcher follows).
+
 ### Schedules
 
 `scheduler.go`, `cron.go`. Every background job is registered in one place (`defaultJobs`) and shown on the
@@ -640,7 +911,7 @@ default timing:
 | `asks` | interval | every 15 minutes | 5-60 minutes | lesson questions on GitHub |
 | `dream` | schedule | daily at its hour (`Settings.Dream`) | off, daily; any zone | its own rule (`dreamNext`) |
 | `cleanup` | interval | every 10 minutes | locked | `sweepStore`, `pruneHandled`, `licensePass` |
-| `learn-merged` | event | on merge into main | locked (per repository) | recorded only when it read something |
+| `learn-merged` | event | on merge into main | locked (per repository) | recorded only when it read something; links to what the PR taught |
 
 - **The loop** (`scheduler.start`, from `startLoops`): it loads each job's settings and last runs from `schedules`,
   sets its first run, and wakes for the earliest one (at least every 30 seconds, so a laptop that slept catches up).
@@ -677,6 +948,116 @@ default timing:
 Tests drive the scheduler with a fake clock (`newScheduler`, `s.now`, `tick`, `s.wg.Wait()`); they never start the
 global loop.
 
+### Failures and recovery
+
+`recovery.go`, and only there. Every other file calls in: `classifyErr` is the one place that decides what kind of
+failure an error is, `backoff` is the one backoff (the agent loop's request retries, GitHub's and OSV's pauses,
+Slack's reconnects, the runner), `retryBlip` is the one retry in place (a quick transient failure tried twice more,
+after 2 and 4 seconds: the Claude Code run, reading prism's markers before a post, editing the "nothing new" note;
+a timeout, a limit or anything longer is the work's to retry), `failText` is the one table of plain-English messages
+and fixes.
+
+| Class | What | What prism does |
+|---|---|---|
+| **Limit** | The model's usage or rate limit (with or without a reset time), GitHub's primary or secondary rate limit, OSV.dev slowing prism down, prism's own monthly budget | Pauses that scope (`model:<provider>`, `github`, `osv`) until it lifts: the reset the service gave, else 5, 10, 20, 40 minutes, then hourly (GitHub 1 minute doubling to 30, OSV 30 seconds to 10 minutes); one step per pause, so runs that fail in parallel while it is in force don't stretch it. The work is **paused**, not failed, and continues by itself. The budget has no end: its work waits until an admin raises it (it continues at once) or the month turns |
+| **Transient** | The network, a timeout, a 5xx, an overloaded model, a provider that isn't answering (Ollama not running), the database connection dropping, a git clone or fetch failing, a full disk, prism stopping mid-work | **Retrying** from the last checkpoint, never redoing finished work: 30 seconds doubling up to an hour, with jitter. After 24 hours of failures it **needs attention** too, and is still retried hourly |
+| **Permanent** | Rejected credentials, the GitHub App uninstalled or missing a permission, a repository or pull request gone or renamed, a pull request closed or merged before posting, an invalid setting, a model that keeps giving unusable output after its retries | Stops: **needs attention**, with the reason, the fix, and Retry and Dismiss on the Problems page |
+
+A review that had nothing to review, was too large, or was stopped (by a person or a newer push) simply ended:
+not a problem.
+
+- **Work records** (the `work` table): one row per unit of background work, `id` `kind:target`: `review:<id>` (a
+  review: queued, running, then done or failed; its checkpoint is the review's own `shards.json` and `verdicts.json`
+  in `review_files`), `post:<id>` (the outbox), `press:<id>` (a person's post under way), `webhook:<delivery id>`, `job:<job> [<what it worked on>]` (every
+  scheduled, interval and event job of the Schedules page: dreaming, the advisory scans, the code graph, learning
+  from merges), `asks:<owner/name#n>`, `asks:update <id>` and `asks:reword <id>` (lesson questions, a corrected lesson, and a
+  question whose lesson changed, that prism couldn't put on GitHub), `thread:<review> <fingerprint> <kind>` (a reply, fix check or lesson in a thread under prism's
+  comment: the watcher queues it, and while it failed lately or waits on a pause or the budget the watch passes leave
+  it to the runner, `threadDue`; one that keeps failing needs attention instead of being dropped). Each row has `status` (queued, running, paused, retrying, needs_attention, done), `attempts`,
+  `crashes`, `next_at`, `failing_since`, the last failure's `class`, `reason` and `detail`. `workFailed` applies the
+  policy (`failure.next`); `workDone` ends it (a job that runs every few minutes writes nothing when all is well).
+- **The runner** (`recoveryTick`, every 15 seconds and when poked: a pause lifted, the budget changed, a person pressed
+  Retry): what is due, reviews first, then people's cut-off posts and the outbox, then webhook deliveries, then jobs, oldest first, through each
+  kind's retry in `workers`: `retryReview` (resumes the review in a new one that runs only what it didn't finish:
+  `resumeReview`; its attempts carry on), `retryPost`, `retryWebhook`, `retryJob` (a job's Run now, or an event job
+  again for its repository: `eventRetries`, in the background, so a long one such as learning from a merge doesn't
+  hold up the posts and deliveries that come due behind it), `retryDecisions` (below), `retryAsks` (`postAsks`, `postUpdate`, `postReword`: they
+  find an earlier attempt by its marker), `retryThread` (queues the conversation job again; it reads the thread as
+  GitHub has it now). A retry that didn't run (polling paused, the
+  budget, GitHub off, an index already running, a dreaming step stopped by a pause) waits again (`retrying`, 10
+  minutes on): no row stays `running` with nobody to end it. The code graph's safety check skips a repository whose build failed
+  until the policy makes it due (`failedLately`), and so do the merged-PR poll (a merge whose read failed) and the
+  `asks` pass (a pull request whose questions GitHub refused): one retry path, the policy's.
+- **Usage limits**: `runModelReal` records a usage limit as a pause of its provider (`noteModelRun`) and doesn't ask
+  a paused provider again before the reset. A success lifts the pause only when its run started after the limit hit
+  (a run already in flight may get through), and an admin's **Resume now** on paused work lifts it at once. A review that hits it mid-run (the review pass or the verifiers) stops at
+  its checkpoint, **paused**; its sticky comment and the Action's status say "Paused: the model's usage limit is
+  reached; prism continues automatically at 15:40 UTC", without amounts, and the comment is edited when the resume
+  finishes. A review waiting for its turn waits in the queue ("Waiting: …; continues at 3:40 PM") while the pause has
+  a known end, instead of "Not started" (`pausedAtTurn`); over the budget it pauses. High Claude usage (5-hour 80%,
+  7-day 90%) with no known reset is a warning, not a limit: an automatic review pauses alone and looks again in 10
+  minutes, and the provider isn't paused, so people's reviews and chats still run (a reading whose reset has passed
+  is ignored). Go-only work (the code graph,
+  links, on-merge Go parts) never pauses.
+- **Dreaming** (`dream_passes.go`): a model pass meets a pause at its model call (`dreamCtx.Model`: the model paused,
+  usage high, the budget spent) and stops there, unmarked; the passes after it in that run that use a model wait too,
+  and Go-only passes go on. The night's run continues when the pause ends (`dreamNext` at `pausedRetryAt`) and skips
+  what already ran (a pass's digest, or the night for a pass without one). A merge's model parts that met a pause are
+  paused work, `job:dream <repo>#merge`, run by the runner when it ends; any other failure of a step is
+  `job:dream <repo>#<switch>` (`:merge` for its on-merge part), retried by the policy and shown on the Problems page.
+  A retry runs only while dreaming and that switch (its "Also run on every merge" for `:merge`) are still on: an admin
+  who turns one off ends the work instead (`retryDream`).
+  The checkpoints of a paused review are in the database (`review_files`), so it resumes with its scratch folder
+  gone.
+- **Decisions after the fact**: what was decided once something already happened (a review posted, a bypass, a
+  withdraw from the chat, a same-change comment) is written with `recordDecisions`. If the database refuses it (a
+  dropped connection), the batch becomes a `decisions:<repo> <id>` work row holding it, written by the runner
+  (`retryDecisions`); while the database refuses even that row, the batch waits in memory and is offered again. The
+  labels Insights and learning read aren't lost to a short outage, and nothing is posted twice.
+- **The outbox**: `autoPost` records the intent (`postBegin`: head, fingerprints) before it calls GitHub, every posted
+  review, and the "nothing new" note, carries `<!-- prism:review:<id> -->` as its last line (`reviewMarker`, in
+  `submitReview` and `postNothingNew`; only there does `prismMarkers` read it, and text a person writes can't carry it:
+  `markerRe`), and every try reads prism's markers on the pull request first (`postedOnPR`): a review already there is
+  recorded as posted (`postLanded`: its findings on the PR are labelled posted, so the watcher follows them; a "nothing
+  new" note settles it as one, so the next push edits it), findings already commented are left out. The summary is read
+  under the posting guard (`submitReview` with an empty body), so a finding bypassed while the markers were read isn't
+  in it; and while a post waits for its retry (`postInDoubt`: GitHub may have it already) a Bypass is refused. A person's Post
+  reads the markers too, so pressing it again after an answer was lost records the review GitHub took instead of
+  posting it twice, as that person's post (their event; the line comments the PR carries, with the text pressed where
+  that press had it, so ticks changed since don't count; the rest skipped). "Post comment" after a review was posted has no marker of its own: a comment it finds on the PR that no
+  other review of the PR posted was its own earlier press, and is recorded as posted (`lostOwnPosts`). A 5xx, timeout or rate limit is retried by the outbox, not handed to a
+  person, and so is the "nothing new" note (with the diagrams); a 401, 404 or closed pull request goes to a person as
+  before, and a person's Post of it ends the item in Problems. GitHub never gets the same review twice.
+  The review is stored as posted before its work row ends (`submitReview`), so a stop at any moment in between is
+  reconciled at start. A person's Post review or Post comment is a `press:<id>` row while it is under way
+  (`pressBegin`): after a stop, `retryPress` records what landed as their post, and never posts the rest for them. A
+  retried post that landed is recorded first, whatever has changed since: a newer review, posting held (`recordLanded`).
+  Pressed again while an earlier post is in doubt (`pressInDoubt`), nothing is posted until the pull request can be read. The
+  summary comment is due (`stickyDue`) from the moment `autoPost` begins. "Post diagrams" and an answer to a mention
+  are found by their markers (`prismMarkers`) before they are posted again, and a thread reply is kept in its work row
+  before it is posted (`threadAnswer`), so the retry finds it in the thread instead of answering twice.
+- **Webhooks**: `githubHook` stores each signed delivery (`deliveryArrived`: a `webhook:<delivery id>` row, `ON
+  CONFLICT DO NOTHING`, so GitHub's redelivery is ignored, after a restart too), processes it (`processDelivery`) and
+  answers; the stored body is cleared when it is done. A delivery a crash cut off is processed again at start.
+- **Start-up** (`recoverAtStart`, before the loops): every pause, the model's, GitHub's and OSV's, comes back from
+  `config.pauses` (`savePauses` writes it whenever a pause is set, moved or lifted), and GitHub's low rate-limit
+  reading from `config.github_rate` (`noteRateState`, written when it turns low or recovers), so a restart during a
+  GitHub limit doesn't hit GitHub again before the reset; reviews that were
+  running resume from their checkpoint, oldest first (`recoverReviews`, `resumeInterrupted`), within "Reviews at
+  once" (the list is read whole or tried again, never partly; a review that can't be read is `review` work the
+  runner retries, shown in Problems, and `retryReview` marks it interrupted and resumes it once it reads); a finished review whose post was under way is left to the outbox; other work that was `running` is due at
+  once (`crash`), and work that only waited (`queued`: a conversation job, or a retry in the background still
+  waiting for its slot: a description re-check for a conversation slot, an event job until its run begins,
+  `workRunning`) is due at once without counting a crash. Work that was running at two stops in a row (`crashes` 2, or a resumed review cut off again) is a
+  crash loop: it needs attention instead of a third start.
+- **Problems** (`#/problems`, admins; linked from Schedules and the sidebar's banner): pauses in force, then every
+  item that needs attention, retries or waits, with its next attempt, attempt count and last error, and Retry (or
+  Resume now) and Dismiss (`GET /api/problems`, `POST /api/problems/{id}/retry`, `/dismiss`). Each pause has its own
+  Resume now (`POST /api/problems/pauses/{scope}/clear`): a chat, the explainer or dreaming may have set it with no
+  work row to retry, and the work waiting on it is due at once. The sidebar banner
+  (`problems` in `GET /api/me`) shows "Paused: Claude usage limit reached; continues at 3:40 PM" or "2 jobs need
+  attention". A review shows its own state (Paused, Retrying at a time, Needs attention: the reason) with what it kept.
+
 ### Webhook or polling
 
 `poll.go`. A repository's webhook is **live** while a correctly signed delivery named it in the last 24 hours
@@ -691,37 +1072,202 @@ memory), so a busy repository doesn't write on every delivery. Unlisted reposito
   groups by repository the PR states to ask (`prPollTargets`), merged PRs to read (`learn_merged`) and the posted
   reviews to follow (`watchTargets`, `watch` on). `pollRepo` runs a repository's three checks when `pollDue(repo,
   live, now)` says so: always without a live webhook; with one, when this process hasn't polled it yet (the startup
-  sweep) or polled it 6 hours ago or more (`sweepEvery`). GitHub doesn't redeliver failed deliveries by itself, so
-  the sweep catches what was missed while prism was down.
+  sweep) or polled it 6 hours ago or more (`sweepEvery`). GitHub doesn't redeliver failed deliveries by itself, and
+  the sweep doesn't read new comments or heads, so before the pass the `watch` job runs `recoverDeliveriesDue`
+  (recovery.go): once after start and then every `sweepEvery`, while some webhook is live, it pages
+  `GET /app/hook/deliveries` (newest first) back to the last read (`config.hook_recovered_at`, an hour of overlap, at
+  most the 3 days GitHub can redeliver) and, for each GUID with no successful attempt and no `webhook:<guid>` work
+  row, posts `/app/hook/deliveries/{id}/attempts` for its newest attempt. The redelivery keeps its GUID, so
+  `deliveryArrived` still takes it once.
 - **Mentions without a webhook** (the `mentions` job → `mentionPass`, every `mentionPollEvery()`: the job's interval,
   by default `PRISM_MENTION_POLL_MINUTES` or 5 minutes, at least 2): for each repository with `on_demand` and no live webhook,
   `pollMentions` first asks `GET repos/{o}/{n}/pulls?state=open&sort=updated&direction=desc&per_page=1` as a
   conditional request (`GH.getCond`, with the last ETag: a 304 costs no rate limit). Only when an open PR changed
   since the cursor does it send **one** GraphQL query (`mentionPollQuery`: the 30 open PRs updated last, the last 20
-  comments of each conversation and the last 10 comments of each of the last 20 review threads, about 7 points).
+  comments of each conversation, the bodies of its last 20 reviews and the last 10 comments of each of the last 20
+  review threads, about 8 points, with each list's `totalCount`). A PR with more than that (prism posts a thread per
+  finding) is read in full from the REST lists (`polledRest`: its `issues/{n}/comments?since=`,
+  `pulls/{n}/comments?since=` or `pulls/{n}/reviews`, whichever was cut short), so no comment is skipped by a count.
+  A review body that calls prism goes to `feedPolledReview`, built as the
+  `pull_request_review` "submitted" payload and routed the same way.
   PRs not updated since the cursor are skipped; each comment created after it goes to `feedPolledComment`, which
-  builds the webhook's own payload (`ghHook`) and calls the webhook's own code: `handleGitHubEvent("issue_comment")`
-  for the conversation (the review command first, then `mentionHook`), `mentionHook` for a review thread (the
-  watcher's pass follows the thread, so `watchHook` isn't started). So call-word parsing, write access, bots,
+  builds the webhook's own payload (`ghHook`) and sends it through the event router (`routeEvent(event, h, true)`,
+  below): for the conversation the review command first, then `mentionHook`; for a review thread only `mentionHook`
+  (a polled event: the watcher's pass follows the thread, so `watchHook` isn't started). So call-word parsing, write access, bots,
   prism's own comments (marker and posted ids), closed PRs and dedupe all hold. The cursor (`mention_poll.cursor_at`)
   starts at the first poll, so comments from before are never answered; after a read it moves to the read's time
   minus 2 minutes (GitHub's lists lag a little; the overlap is deduped), never back, and the poll never looks more
   than 48 hours back. While the webhook is live the cursor follows its last delivery, so if the webhook stops, the
   poll picks up from there. A read that saw activity in its last 2 minutes reads again on the next tick
   (`mentionRecheck`). Comments the poll handed on are remembered for the process (`polledSeen`), so a refused one
-  doesn't cost a permission check on every read.
+  doesn't cost a permission check on every read. One whose decision answered 5xx (write access unknown: nothing
+  recorded) is forgotten there and the cursor stays just before it, with a recheck, so the next tick hands it on again.
 - **Spreading and the rate limit**: both loops pause `interval / n` (±10% jitter, `staggerGaps`) after each
   repository they poll, instead of sending everything at once. `GH.roundTrip` hands every answer's
-  `X-RateLimit-*` headers to `noteRate` (`ratelimit.go`, per resource: `core`, `graphql`), and the mentions query also
+  `X-RateLimit-*` headers to `noteRate` (`recovery.go`, per resource: `core`, `graphql`), and the mentions query also
   asks for `rateLimit { limit remaining resetAt cost }`. `pollPaused` stops every poll while a resource has less
   than 20% of its limit left (until its reset), after `Retry-After`, and after a secondary-limit 403 or a 429
   (backoff from a minute, doubling to 30 minutes). It logs a pause once. Webhook work and people's actions aren't
   gated.
 
+- **Edits and deletions without a webhook** (`hook_repo_poll.go`, in the watcher's pass: `pollRepo` calls
+  `pollChangesOf` for every listed repository, so every 15 minutes without a live webhook and in the 6-hourly sweep
+  with one). Edits: `GET repos/{o}/{n}/issues/comments` and `…/pulls/comments` with `since=` the repository's cursor
+  (`change_poll`, started at the first look so older edits are never handled; never more than 48 hours back; moved
+  to the read's time minus 2 minutes only after a read that worked) list every comment updated since. One whose
+  `updated_at` is later than its `created_at`, on a pull request, and not handled already (`handledOnce` with the
+  edit's `updated_at`, the key the webhook's edit uses) goes through the router as `edited`, with the comment's
+  author as sender; for one of prism's own comments GitHub's GraphQL says who edited it (`editor`), so prism's own
+  edits stay its own (`isOwnEdit`) and a person's edit of prism's comment is theirs. Deletions: for each pull request
+  prism follows (`watchTargets`: a review posted in the last 30 days, not closed) its comments are listed in full,
+  conditionally (unchanged pages cost nothing), and compared with what the poll listed last time (`poll_comments`;
+  the first list is only remembered). A comment no longer listed goes through the router as `deleted`, with its
+  stored author and `in_reply_to_id` and no sender: GitHub doesn't say who deleted it, and an empty sender is a person,
+  never prism. Rows of pull requests no longer followed are dropped. A handler answering 500 keeps the cursor (an
+  edit) or the row (a deletion), so the next look hands it on again. A failure is `poll` work (`recovery.go`):
+  GitHub's rate limit pauses every poll, other failures are retried by the policy.
+
 The clock, sleep and jitter are variables (`pollClock`, `pollSleep`, `pollJitter`) so tests run passes without
 waiting. `GET /api/repos` serves `webhook_last_at`, `webhook_live` and `mention_poll_minutes` (`reposOut`), and
 Settings → Repositories shows a line per repository from them. prism never needs admin rights: the app's webhook
 is the only one, set through the app itself (below).
+
+### The event router
+
+`hookevents.go`. Every GitHub event goes through one router, `routeEvent` (`handleGitHubEvent` for a webhook
+delivery, `routeEvent(…, polled=true)` for what polling found), and from there through one table, `hookTable`:
+event → action → a handler, or "ignored" with the reason (returned to GitHub's Recent Deliveries and logged). Every
+action GitHub sends for `ping`, `push`, `pull_request`, `issue_comment`, `pull_request_review`,
+`pull_request_review_comment`, `pull_request_review_thread`, `repository`, `installation` and
+`installation_repositories` has a row (`TestHookTableCoversEveryAction`); an action GitHub adds later is ignored
+with a reason until it gets one. Deliveries run from the event inbox: `githubHook` stores each in the `work` table
+first (`deliveryArrived`), and `processDelivery` (also run by `retryWebhook` at start and on a retry) calls the router.
+
+Before the table the router records pull request state (`hookPRState`, `notePRBase`) as it always did, and refuses
+repositories that aren't listed, except for `repository` events (`anyRepo`: after a rename the payload names the new
+name). Edits and deletions are split by who and what: a change prism made itself (`isOwnEdit`: the sender is prism,
+or prism's login can't be read) does nothing; a person's change to prism's own comment or review (`isOwnComment`)
+goes to `hook_prism_own.go`; a person's change to their own comment goes to `hook_mentions_edit.go` and, in a review
+thread, `hook_threads_edit.go`; review-comment changes still reach the watcher afterwards. Pull request edits and
+drafts go to `hook_prdesc.go`, repository events to `hook_repo.go`. A listed repository GitHub archived or deleted
+(`repoStopped`) gets nothing but its `repository` events: the router answers "… is archived on GitHub: ignored".
+
+**Repository events** (`hook_repo.go`; the App subscribes to `repository`). Each compares what GitHub says with what
+prism keeps, so a redelivery or the second webhook finds it done, and records the change in the audit log (actor
+`GitHub`, action `repository.<action>`, with who did it on GitHub):
+
+- `archived`: `RepoCfg.GitHubState = "archived"`. Automatic reviews, the watcher's pass, the mention poll, the code
+  graph's check, the advisory scan and dreaming skip it (dreaming also skips a repository an admin removed:
+  `dreamTargets`, `runDreamPasses`); its data stays; Settings → Repositories and its page say so.
+  `unarchived` turns it back on.
+- `deleted`: `GitHubState = "deleted"`, everything stops, the data stays, and a `repo` work row needs attention
+  (reason `repo_deleted`) with **Remove** (it leaves Settings → Repositories; Delete repository… there deletes its
+  data) and **Keep** (it was restored on GitHub: prism works for it again): `POST /api/problems/{id}/remove|keep`.
+  Without the event (the App doesn't subscribe to it, or it never arrived), the watcher's pass finds a listed
+  repository GitHub answers 404 for (`repoGoneCheck`, from the cached default-branch lookup): a `repo` row needs
+  attention (reason `gone`), the pass skips the repository, Retry asks GitHub again, and the row is done once GitHub
+  answers.
+- `renamed` / `transferred`: the old name is `changes.repository.name.from` (same owner) or
+  `changes.owner.from.user|organization.login` (same name). `moveRepo` moves its settings (name, Action trigger
+  token) and every row prism keeps about it in one transaction (`updateSettingsWith`): the `repoTables` (rules,
+  versions, decisions, pull requests, held lessons, lesson questions, code graph, advisories, polling cursors),
+  reviews (`repo`, `repo_name`, and `pr.owner`/`pr.repo` in the doc and card), the learnings chat, links
+  (`repo_edges`), cross-repo rules and follow-ups, handled comments and pending work (work targets naming it); reviews
+  in memory follow. The dreaming links pass only proposes repointing one link at a time (`applyRepoint`), so the move
+  is its own. When the new name is listed already, the old listing stops (`GitHubState = "moved"`) and a `repo` row
+  needs attention (`repo_taken`): remove one of the two, then Retry.
+- `privatized` / `publicized`: `RepoCfg.Visibility`, and what prism remembers of the repository (`repoMetas`), so
+  `relatedForAudience` keeps a repository made private out of public pull requests at once, listed or only linked.
+
+The shared helpers: `handleOnce(kind, repo, object, version)` records each handled change in `hook_handled` and
+answers true only the first time (`hookVersion`: the comment's `updated_at` for an edit, `"deleted"`, or a hash of the
+change when the payload has no `updated_at`), so a redelivery, the second webhook (repository and organization) or
+the poll never acts twice; `debounce(key, editDebounce, fn)` makes quick edits in a row one piece of work (in memory).
+An edit whose handling answers 5xx (GitHub couldn't say whether the person can write: `canWrite`, never `writes`,
+decides these) takes its record back (`unonce`, `forgetHandled`), so a redelivery handles it; one that settled after a
+debounce was answered 202 long before, so it is kept as `hook` work (`keepForRetry`) that `recovery.go` retries through
+the router at once (`retryHook` → `routeEventAs(…, now)`).
+`editOwnComment` PATCHes one of prism's comments, and a failure becomes `edit` work that `recovery.go` retries with the
+newest text (a deleted comment answers `errCommentGone`, not retried).
+
+### Edits and deletions in prism's threads
+
+`hook_threads_edit.go`, with the conversation worker (`reply.go`). What a person changes in one of prism's review
+threads after prism answered:
+
+- **An edited reply** is new input. The watcher decides it, so polling behaves the same as a webhook: `Talk` keeps the
+  reply prism last dealt with as its id and its last edit (`HandledID`, `HandledEdit`, from GraphQL's
+  `lastEditedAt`), and `threadJobsFor` sends a reply edited since to the worker again once it has been quiet for
+  `editDebounce` (the handler's debounced pass comes back for it). prism checks again and edits the answer it gave
+  that reply (`editOwnComment`, with "Updated after the reply was edited."); a reply it hadn't answered gets one new
+  reply. An edited answer isn't a new one: the three-reply limit counts answers. Edits have a three of their own
+  (`Talk.EditAnswers`, counted once the model ran), so editing a reply in a loop (anyone can reply in a public
+  repository's threads) doesn't run the model without end.
+- **A lesson from an edited reply** (`Talk.LessonFrom` names the replies it was read from) is read again, when the
+  editor can push: the handler sets `Talk.Relearn` and the worker runs a `relearn` job (the model, `relearn` task).
+  Not saved yet or held for the merge: the held lesson is replaced (`held_learning` row dropped, the new one held),
+  and the question about it in prism's reply changes with it.
+  Already a rule, a proposal or asked about on the pull request: `lessonChanged` posts a proposal in the learnings
+  chat (reword or remove the rule, or keep the new wording instead of the earlier proposal), once per change. A rule
+  never changes until an admin decides.
+- **A deleted reply**: a lesson that came only from it is dropped (held) or proposed for removal (a rule); with other
+  replies left it is read again. prism's answer to it (its `prism:reply` comment right after it) is edited down to
+  "The reply this answered was deleted." A deletion polling found has no sender: it counts as a person's.
+- **A thread a person unresolves after prism resolved it** (`pull_request_review_thread` "unresolved"): the finding is
+  open again (`conceded` goes back to `posted`, with a `posted` decision from source `unresolved`, so the priors stop
+  counting the concession), `AgreedWriter` is cleared, a lesson from that resolution is taken back (held: dropped, so
+  a later decision can teach it again; a rule: a proposal to remove it), and the newest review's commit status is set
+  again (`statusDone`: the gate counts the finding as open). `Talk.NoResolveAt` keeps the head: prism doesn't resolve
+  the thread on its own again until the code changes. A thread people resolved and unresolved keeps the watcher's
+  behaviour, except that a lesson from their resolution is taken back the same way.
+
+Each change is acted on once: `hook_handled` kind `thread_reply`, keyed by the comment's `updated_at` (an edit) or
+`deleted`; the rest is state on the reviews' conversations, so a redelivery, the second webhook or the poll changes
+nothing more. prism's own edits never reach these handlers (`isOwnEdit`), bots' changes are ignored, and someone
+without write access can make prism answer again but never changes a lesson. When GitHub can't be read while a
+deleted reply is handled, the handler answers 503 and `recovery.go` processes the stored delivery again; a failed
+edit of prism's answer is `edit` work it retries.
+
+#### People editing prism's comments
+
+`hook_prism_own.go`: a person's edit or deletion of something prism posted, and prism's review dismissed. Each is
+handled once (`handledOnce` first, `e.once()` only when done, so a delivery that stopped half way does the rest), and
+only a person with write access (`teamWriter`: not a bot, not an unnamed sender) teaches prism or changes the commit
+status; anyone else's change is recorded and nothing more. A deletion found by polling has no sender: "someone",
+never prism.
+
+- **An inline finding comment deleted**: every copy of the finding in the PR's reviews gets `removed` (who, when).
+  It is never posted there again: `submitReview` and `postMore` drop it (`goneFromPR`), and a later review's gate
+  skips it from its history (`previousRuns` gives it status `removed`). By a writer it is a `dismissed` decision with
+  no rule text (`source: "removed"`), so the category's priors and the similar-dismissal gate learn from it, and the
+  commit status is set again without it (`prismSetAside` in `gateCounts`). By anyone else, or found by polling, it
+  settles nothing: a later review that finds the problem again counts it as still open (`raisedEarlier`), also when
+  the comment is gone and the poll hasn't recorded the deletion yet, until it is fixed or an admin bypasses it. Found
+  at another spot (`sameSpot`), it is verified first and counts only when it holds. A webhook that names the person
+  after the poll recorded the deletion replaces "someone" (`namesRemover`), and a review under way when the comment is
+  deleted marks its own copy (`keepRemoved`).
+- **A comment edited** (a finding, a reply, an answer): `markPersonEdited` records it in `hook_handled` (kind
+  `prism_edited`, with the finding's fingerprint) and a finding keeps their text in `person_edited`. `editOwnComment`
+  answers `errPersonEdited` for it and the review chat refuses to edit it, so prism never writes over a person's text:
+  when the question or reply that answer was for is edited, prism posts a new answer instead.
+  If they took the marker out, `threadFP` still finds the finding's thread from that record, so the watcher and
+  answers keep working.
+- **The summary comment deleted**: `summary_gone` (with the head then) on the PR's reviews. `postSticky` asks
+  `stickyHeld` first: the same head posts nothing; a review of a new head posts a new comment and clears the record.
+  The review page offers **Post summary** (`POST /api/reviews/{id}/summary`; the summary carries the diagrams), on the
+  pull request's newest review only: an older review's summary would put an older head's findings on the PR.
+  The Explainer tab offers **Post diagrams** (`POST /api/reviews/{id}/diagrams`): the diagrams again, in the summary
+  when the repository has one and the review wasn't started by hand in the app, otherwise as a comment of their own that a second press edits.
+  **Edited**: `summary_edited`; the next update replaces it (it is prism's summary, found by its id even without the
+  marker: `editedSummaryIDs`) with the line "A person edited this summary; prism's next update replaced it."
+- **prism's review dismissed**: the findings it carried (the markers of its inline comments, read from GitHub, and
+  those its body lists) get `review_dismissed` in the reviews of that commit: not resolved or addressed, not
+  re-posted on that head, and, by a writer, a `dismissed` decision (`source: "review_dismissed"`) and no longer
+  blocking; a review of a new head works as always. When GitHub can't be read the handler answers 503 and the
+  delivery is retried by `recovery.go` (`deliveryDone` treats a handler's 5xx as a server error unless its words
+  say otherwise); a permanent failure is said and not retried.
+- **prism's review body edited**: kept in `review_edits`, and the "nothing new" note is posted anew rather than
+  edited over it (`postNothingNew`).
 
 ### GitHub App
 
@@ -738,7 +1284,7 @@ team's own app, from a manifest (docs.github.com, "Registering a GitHub App from
    (optional: `appHasStatuses` reads it from what GitHub reports for the app, so one added on GitHub later counts
    after Check again; without it prism sets no commit status and the gate switch is unavailable), and `default_events`
    pull_request,
-   pull_request_review, pull_request_review_comment, pull_request_review_thread, issue_comment, push. Never
+   pull_request_review, pull_request_review_comment, pull_request_review_thread, issue_comment, push, repository. Never
    administration, workflows, members or organization permissions.
 2. **Back from GitHub.** GitHub redirects the browser to `/setup/github-app/callback?code&state` (a browser redirect,
    so it works on localhost). That page only forwards to `/#/settings?sec=github&ghapp_code&ghapp_state`, keeping the
@@ -778,7 +1324,9 @@ GitHub's API can't set `active`, so Settings sends the admin to the app's page t
 shows the last delivery, and the Overview shows whether the app's webhook is on. Without a public URL GitHub can't
 reach prism: it polls instead (above), and Settings names the two ways to a public URL: an HTTPS reverse proxy, or a
 tunnel (Cloudflare Tunnel, ngrok; links only, prism runs neither). Settings shows the app's permissions from `GET /app` and warns about any wider than prism's
-(`appPermNotes`).
+(`appPermNotes`). It also compares the app's events from `GET /app` with `appEvents` (`appMissingEvents`): an app
+created before prism asked for an event (`repository`) keeps its old list, and Settings → GitHub App says "In the
+App's settings, under Permissions & events, tick Repository".
 
 ### Slack: create the app
 
@@ -861,6 +1409,37 @@ polling with `?after=` while prism works, scrolling, the live steps); each chat 
 (`reviewChatSpec`, `repoChatSpec`, `mapChatSpec`, `learnChatSpec`: its endpoints, messages and cards). The dock is a
 labelled complementary region, and a polite live region reads out each new answer from prism.
 
+### What waits for you in the chats
+
+prism tells each person two different things about the chats (`attention.go`, `GET /api/attention`):
+
+- **Waiting**: something this person has to decide. Admins see everything only an admin decides: a pending rule
+  proposal in a learnings chat (their own question's, a merged pull request's lessons, a maintainer's reply, nightly
+  dreaming's items one by one, a move to the team's learnings, a link), a link proposal in the map chat, a repository
+  chat's rule suggestion nobody sent or ignored, a lesson asked on GitHub that came back to an admin (`lesson_asks`
+  queued or admin) and a link the index suggested (`repo_edges` suggested). Everyone, admins too, sees what prism
+  proposed in a review's chat in answer to their own question. It is read from the items themselves, so it clears the
+  moment the item is kept, reworded, discarded, applied or dismissed, in the chat or anywhere else.
+- **Unread**: prism's messages in a chat newer than the last one this person saw there. The last-read message is kept
+  per person and per chat in Postgres (`chat_reads`, the person as the chats name them: their email; for the
+  token link the first-run account's, or `token link`), so it follows them to another browser. Only chats they opened before count: a review chat they never
+  looked at isn't unread.
+
+The Chat button shows a badge: the number waiting for you in that page's chat (accent colour), or a small plain dot
+when only something new is there; its label says it ("Chat, 2 waiting for you", "Chat, new messages"). Opening the
+chat marks it read up to its newest message (`POST /api/attention/read`), and so does each new message while it is
+open; waiting clears only with a decision. Inside the chat, the first message that was new when you opened it gets a
+"New" divider, each message waiting for you a "Waiting for you" pill beside its buttons, and "Jump to waiting" sits at
+the top while the first one is scrolled out of view. The Learnings entry in the sidebar shows the sum waiting in the
+learnings chats and lesson asks, each repository in the Learnings list its own, each row of Repositories everything
+waiting for that repository (its learnings, repository and review chats), and the tab title starts with "(N)" while
+anything waits for you.
+
+The counts are one query (pending messages through the partial index `messages_pending`, plus the person's unread
+counts, plus the lesson asks and suggested links for admins), read with the banner's polling (every 30 seconds while
+the tab is shown, on a page change), when a chat's messages change and after a chat is marked read; no request per
+repository or per chat.
+
 ### Guide a review in chat
 
 `talk.go`, `rvchat.go`, `rvguide.go`. Each review has one conversation (thread `review:<id>`), in the chat dock
@@ -879,7 +1458,8 @@ that exists and only before the review is posted, one rerun with notes, at most 
 message as `pending`.
 
 Apply and Dismiss (`POST /api/reviews/{id}/chat/{msg}/apply`, `/dismiss`) follow the rule of POST `/submit`
-(`mayPost`: anyone signed in; approving stays an admin's, and applying never approves). Under `rvDecideMu`:
+(`mayPost`: anyone signed in; approving stays an admin's, and applying never approves). Under the pull request's
+decision lock (`rvDecideLocks`: decisions on other pull requests never wait behind it):
 
 - **Stale**: the review isn't done, was run again (`guided_rerun`) or replaced, or a newer review of the PR exists
   (`reviewStale`); the finding changed since (`findingSig`: text, place, status, posted or not). All 409.
@@ -954,7 +1534,8 @@ the repository page). Files are parsed eight at a time; the rows are written wit
 **Incremental.** The first build reads everything. Afterwards `buildGraph` reads only the files `git diff
 --name-status --no-renames <graphed commit> <new head>` lists (a rename is its delete and its add, so a blobless clone
 never fetches both sides to compare them): their rows are replaced, a deleted file's removed, and when files came or
-went every other file's imports are resolved again. It reads everything again when the graphed commit is gone (a
+went every other file's imports are resolved again (`staleImports`, reading import rows only through the partial
+index `code_refs_import`), and only those whose target changed are updated, in place. It reads everything again when the graphed commit is gone (a
 force push), when the extractors changed (`graphVersion`), or when more than half the files changed. The same head
 again is `unchanged` and costs one `git rev-parse`. Builds take a per-repository lock and at most two run at once
 (`graphSem`); each logs its mode, counts and time. An automatic build is refused for a repository GitHub counts over
@@ -983,7 +1564,9 @@ published packages; not config keys, tables or dependencies), **more than 50 fil
 changed, or when the description is **over 30 days old** and anything changed. Never: before an admin's first Index
 now (there is nothing to refresh), more than once in 12 hours automatically, or over the monthly budget. An admin's
 **Index now** (`POST …/index`) always rebuilds the graph whole and then writes the description, whose prompt
-(`prompts/index.md`) gets the graph's facts (`graphFacts`). Settings: each repository's **Keep the index up to date
+(`prompts/index.md`) gets the graph's facts (`graphFacts`). The description keeps every stack entry, module,
+exposed interface and call the model found (`cleanIndex` only shortens each text); the repository page shows the
+first 15 of each list and collapses the rest. Settings: each repository's **Keep the index up to date
 on merge** (`RepoCfg.KeepIndex`, on by default, also for repositories saved before it existed) and, for everything,
 the `graph-merge` job's switch on the Schedules page (`PUT /api/schedules/graph-merge`). Tests replace `graphTree`,
 `graphOnMerge`, `graphCheck` and `remoteHead` so nothing clones.
@@ -1112,7 +1695,9 @@ adds up the evidence (3 for an exact match, 2 for a suffix match, 1 for a weak o
 
 A review, a verifier and the chats read across **active** edges, in both directions (a link works both ways):
 `relatedOf` ranks admin links first, then learned ones, then interface and package edges by strength and recency,
-and keeps the top `maxLinks` (8); the graph itself may hold more (an admin's links: at most 32 a repository).
+puts a repository whose every edge dreaming flagged stale last (`dream_links.go`; the prompt says since when), skips
+learned, interface and package edges to a repository no longer listed, and keeps every one of them: no count cap (the
+checkouts are bounded by `checkoutRefusal`'s size and disk rules; an admin's links: at most 32 a repository).
 `relatedForAudience` still decides what a review may read: a public repository's review never reads a private one.
 Settings → Repositories edits a repository's admin and learned edges as its **related repositories** (`links` in
 `GET /api/repos`, `setLinks` on save); `RepoCfg.Links`, which held them before, is gone: `convertStoredLinks` moves
@@ -1120,13 +1705,62 @@ any links still in the stored settings into edges once at start and saves the se
 
 **In a review.** `dependents` (`graph_query.go`) extracts the changed files at the PR's head and at its merge base,
 finds the symbols the diff touches (lines added or removed inside them, or removed outright) and the interfaces it
-changes or removes, and writes **Who depends on this change** into the review and verify prompts (at most 8,000
+changes or removes, including a route (or any other interface) whose registration line names a function or method the
+PR changes, as when only a handler's body changes (`servedBy`), with no count cap on files, symbols, interfaces or
+consumer repositories, and no row limit on callers or importers (only the bytes are bounded: `depFullMax`, 2 MB, for
+`ctx/dependents.md`, and the review's own time-out), and writes **Who depends on this change** into the review and verify prompts (at most 8,000
 characters; all of it in `ctx/dependents.md`): for each symbol its callers in the repository (by name, from
 `code_refs`), the functions it calls and, when exported, the files importing it; for each interface the code that
 consumes it, or serves it, in this repository and in the other listed repositories, with `path:line` and whether the
 two are linked. A public repository's review names no code of a private repository (or one GitHub won't say is
-public). The repository chat's prompt gets the graph's facts and, for names the question mentions, where they are
+public). Every other repository it names that the review doesn't read yet (not linked) is
+checked out read-only for this review too (`readGraphRepos`, `xrepo.go`), through the same `relatedForAudience` and
+`checkoutRelated` (`checkoutRefusal`'s size and disk rules) as linked ones, and marked "Not linked" in the prompt.
+
+**Cross-repo impact** (`xrepo.go`). A finding lists every other repository it reaches in `repos`, each `{repo,
+kind, change, path, line, code}`: `breaks` (the two sides disagree now) or `needs_change` (this PR needs a follow-up
+there: a new required field, a new enum value, a renamed event). Go checks both sides before any verifier
+(`checkCrossRepo`, gate E1): the finding's own evidence in this checkout, and each counterpart's code at its line in
+that repository's checkout for this review; a counterpart in a repository the review didn't read is dropped, and
+with none left the finding is skipped. `decide` verifies one only when a check's ref points into a repository it
+names (`citesOtherSide`). The reviewer's `heads_ups` ("may affect": a consumer, no break shown) are kept only with
+their code found in a checkout (`checkHeadsUps`); they are not findings. `otherReposSection` writes **Other
+repositories** into the PR summary and the summary comment, grouped by repository (breaks, then matching changes,
+then heads-ups; the most serious repository first) with `path:line` links into each repository's default branch and
+the finding each line comes from (its `sfp` marker; such findings are not repeated under Outside the diff); the
+review page draws a card per repository. Long lists collapse; nothing is cut. A finding stored before `repos`
+existed has only `repo`, read as one `breaks` entry (`crossRepos`). Link learning (`linkTargets`) counts every
+repository in `repos`; posting and Bypass record decisions as for any finding (`cross_repo`).
+
+**What a link carries.** `relatedOf` gives the review each link's admin note, its **contract**
+(`repo_edges.contract`: what passes between the two) and the pair's **cross-repo rules** (`edge_rules`: "changing X
+here needs Y in repo B", either direction, with `source` admin or dream), and `renderRelated` writes them into the
+prompt. Dreaming's "Explain repo links" fills them, through an admin proposal; model output alone never writes them.
+The repository chat's prompt gets the graph's facts and, for names the question mentions, where they are
 defined and who calls them; the map chat's gets the interface and package edges with their evidence.
+
+**Same change suggested** (`samechange.go`). A change this pull request makes may belong in another listed repository
+that doesn't depend on this one but has the same code: a bug fixed in a helper it has a copy of, a dependency bumped
+here that it still has older, a check added to an endpoint whose twin there lacks it. Go finds them in the read-only
+checkouts of the related repositories, beside the review pass, without a model. For code it normalizes both sides
+(`normalizeSource`: comments, whitespace, blank lines, imports and punctuation-only lines gone; names that may be
+renamed numbered in order of appearance, while keywords, literals, called names and members stay as written), then
+looks for each run of changed lines with the nearest meaningful line on each side (`hunkBlocks`, `codeMatches`; a
+boilerplate line such as `return`, `}` or Go's `if err != nil {` never anchors one), and for the whole function the
+change sits in, under any name (`buildSameIndex`; kept per repository and language families, `sameIndexFor`, and reused
+by every review until that repository's checkout moves to a new commit). A one-line change counts; a change that only reformats or renames
+doesn't, and a copy that has the change already doesn't match. For dependencies it reads the manifests and lockfiles
+as the advisory check does (`advisory_deps.go`): a direct dependency this pull request bumps, or any one whose old
+version had a known advisory, that the other repository still has older. A model (`prompts/samechange.md`, one
+read-only run per repository, the depth's verify budget per place) then words each code match or says it doesn't
+apply there; that answer is kept (`dropped`, with why) and carried to the next review of the pull request by
+fingerprint, and a run that fails or runs out of money leaves its places unchecked, asked again next run. Nothing is
+capped by count. The suggestions are ranked security fix, bug fix, dependency bump, other, and listed under **Other
+repositories** in the summary, the sticky comment and the review page; they are never inline and never counted as
+findings. Only repositories `relatedForAudience` lets the review read are searched, and posting one checks that again.
+A posted suggestion carries its own marker (`sameMarker`), and the pull request is read before the post and after a
+failed one (`commentLanded`, recovery.go), so pressing Post again after a lost answer records it instead of posting it
+twice; while one is being posted, a second Post or a Bypass of it waits (`sameBusy`).
 
 **In the app.** The Map draws every edge by kind (admin solid, learned dashed, interface and package dotted, a
 suggestion from indexing amber; anything waiting for an admin faint) with parallel lines for a pair joined twice and
@@ -1190,7 +1824,7 @@ message stores `read: [{repo, commit, skipped}]`.
 A `rule_suggestion` (a convention prism's reviews should check) is shown under the answer; an admin's **Add as rule**
 (`POST …/chat/{id}/rule`) posts it to the repository's learnings chat as a pending proposal (`source: repochat`),
 applied or discarded there through the usual path. Nothing is applied from the repository chat. One answer runs per
-repository at a time (409 meanwhile); it counts as one of the three interactive model slots, and over the monthly
+repository at a time (409 meanwhile); it counts as one of the three interactive model slots (on Claude Code; the API providers have none), and over the monthly
 budget the chat refuses with the usual message (429) before anything runs.
 
 ### Licensing, company packages and anonymous stats
@@ -1247,25 +1881,30 @@ or `doc` column; whatever is searched or sorted on is a real column with an inde
 
 | Table | What |
 |---|---|
-| `config` | One JSON value per key: `settings` (sign-in, members, repositories, tokens, the model provider and models), `claude_token`, the Anthropic and OpenAI API keys saved in Settings, `dream_state`, `links_seen`, `install_id` (this install's random id, sent with the anonymous stats: made once, when the database has none), `stats` (when the anonymous stats were last answered, and the newest release the answer named). Secrets are stored encrypted (AES-256-GCM, `secrets.go`) with prism's secret key (`PRISM_SECRET_KEY`, read once and removed from prism's environment, or `secret.key` in the data folder; never in the database): `enc:v2:…`, bound to the secret's name (its settings field or config key) so a ciphertext copied elsewhere doesn't decrypt; `enc:v1:…` (the first format, not bound) is still read. A secret stored in plain text (before encryption) or as `enc:v1:` is encrypted as `enc:v2:` at the next start. One that can't be decrypted (another key) reads as empty and its ciphertext is kept, unless an admin removes that integration |
+| `config` | One JSON value per key: `settings` (sign-in, members, repositories, tokens, the model provider and models), `claude_token`, the Anthropic and OpenAI API keys saved in Settings, `dream_state`, `links_seen`, `pauses` (the model providers paused at a usage limit, and until when: `recovery.go`), `install_id` (this install's random id, sent with the anonymous stats: made once, when the database has none), `stats` (when the anonymous stats were last answered, and the newest release the answer named), `file:prices.json` and `file:system/system.md` (copies of the files an admin edits by hand in the data folder, see "What prism keeps where"). Secrets are stored encrypted (AES-256-GCM, `secrets.go`) with prism's secret key (`PRISM_SECRET_KEY`, read once and removed from prism's environment, or `secret.key` in the data folder; never in the database): `enc:v2:…`, bound to the secret's name (its settings field or config key) so a ciphertext copied elsewhere doesn't decrypt; `enc:v1:…` (the first format, not bound) is still read. A secret stored in plain text (before encryption) or as `enc:v1:` is encrypted as `enc:v2:` at the next start. One that can't be decrypted (another key) reads as empty and its ciphertext is kept, unless an admin removes that integration |
 | `sessions` | Signed-in browsers, by the SHA-256 of the cookie; expired rows are skipped and cleared at sign-in |
 | `reviews` | One row per review: `card` (what lists show) and `doc` (the whole review) as JSON, and as columns what the list filters, counts and sorts on, written with them on every save: `repo`, `repo_name` (GitHub's spelling), `number`, `title`, `author`, `status`, `created_at`, `submitted`, `submitted_at`, `held` (waiting for a person), `stopped`, `risk`, the `verified`/`uncertain`/`refuted` counts, and `search`, a generated lower-case column of title, repository, `#number` and author that the list's search matches with `LIKE` |
 | `review_events` | A review's progress feed, one row per event; only new events are inserted, and a finished review keeps its newest 2000 |
-| `review_files` | Files a finished review keeps: `pr.diff`, `raw-review.json`, `verdicts.json`… |
+| `review_files` | A review's files: `pr.diff`, `commits.txt`, `shards.json`, `raw-review.json`, `replay.json`, `verdicts.json`, stored as the pipeline writes them (`checkpoint`), so a running review's are there too |
 | `messages` | Chat messages; `thread` is `review:<id>` (questions about a review), `repo:<owner/name>` (the learnings chat), `repochat:<owner/name>` (the repository chat) or `map` (the map chat) |
+| `chat_reads` | The newest message of each chat (`thread`) each person (`person`: an email; for the token link the first-run account's email, or `token link` when there is none) has seen, for the Chat button's unread dot (`attention.go`) |
 | `decisions` | Every decision on a finding, for Insights, the category priors and dreaming |
-| `repo_docs` | Per-repository documents by `kind`: `rules`, `archive` (removed rules), `index` (what indexing found), `dream_last`, `dream_pending` |
-| `rule_versions` | The rules before a dream or an import replaced them, with a `note` saying which ("Dreaming", "Imported from a.md"), so it can be undone. The newest 50 per repository are kept; a dream that keeps every rule saves none |
+| `repo_docs` | Per-repository documents by `kind`: `rules`, `archive` (removed rules), `index` (what indexing found), `dream_last` (the dreaming report: each switch's last run and what ran on merges since the night; repository `*` for the switches across repositories), `dream_pending` |
+| `rule_versions` | Every change to a repository's rules (repo `*`: the team's learnings), written in the same transaction: the rules before (`body`) and after (`after`), `note`, `who`, `source`, `prs`, `auto` (applied automatically), `batch` (one automatic apply's versions, for its Undo) and `undid` (the version an Undo took back). Never pruned; a write that changes nothing saves none |
 | `pull_requests` | Each reviewed PR's `state` (`open`, `merged`, `closed`, or `''` while unknown) with `closed_at`, `merged_at` and `checked_at` (`prstate.go`), when prism learned from it after it merged, its `base_ref`, and whether it merged into the main branch (`settled_at`, `into_main`, `learn_note`: `mainbranch.go`) |
 | `held_learning` | Lessons and link evidence a pull request taught, held until it merges into the main branch: `status` held, asking (the PR's people are asked first), learned or dropped, with a `note` (`mainbranch.go`) |
-| `lesson_asks` | One row per held lesson the PR's people are asked to confirm on GitHub: `state` (queued, posting, asking, admin, confirmed, rejected, skipped), prism's question (`comment_id`), `due_at`, and the lesson as asked now with the conversation on GitHub in `body` (`asks.go`) |
+| `lesson_asks` | One row per held lesson the PR's people are asked to confirm on GitHub: `state` (queued, posting, asking, admin, waiting for the merge, confirmed, rejected, skipped), prism's question (`comment_id`), `due_at`, and the lesson as asked now with the conversation on GitHub in `body` (`asks.go`; asked in prism's reply before the merge: `early`, `asks_early.go`) |
 | `webhook_seen` | When a signed delivery of the GitHub App's webhook last named each listed repository (`owner/name`) (`poll.go`): a repository's webhook is live for 24 hours after it |
 | `mention_poll` | The mentions poll's cursor per repository (`poll.go`): comments created before it are never asked about |
 | `handled_comments` | Comments prism acted on as a mention or review command, by the key the webhook and the poll share (`mention:` / `review:` + repository + id), kept 30 days so a restart never answers one again |
+| `hook_handled` | Each change the event router acted on (`hookevents.go`): kind, the comment's or review's id (or thread node id, or `owner/name#number`), and version (the comment's `updated_at` for an edit, `deleted`, or the action), kept 30 days so a redelivery or the poll acts once |
+| `mention_answers` | prism's answer to each question asked of it on a pull request: repository, PR number, the answer's comment kind, the question's comment (or review) id and prism's comment id, recorded as it is posted so an edited or deleted question updates its answer in place; kept 30 days |
+| `change_poll`, `poll_comments` | Without a webhook (`hook_repo_poll.go`): each repository's cursor for edited comments (`since=`), and the comments of the pull requests prism follows as the poll last listed them, so one no longer listed is handed on as a deletion; rows of pull requests no longer followed are dropped |
 | `spend` | Model spend by month (`spend.go`), for the monthly budget: estimated dollars, input and output tokens and runs, for every provider. For Claude Code the dollars are the CLI's list-price estimate (real spend only with an API key); for the APIs prism's price table (`prices.go`, overridable in `<data dir>/prices.json`); $0 for Ollama |
+| `work` | Background work and its recovery (`recovery.go`): one row per review, outbox post, webhook delivery, failing job run and kept batch of decisions, with `status`, `attempts`, `crashes`, `next_at`, `failing_since`, the last failure's `class`/`reason`/`detail`, and `body` (a delivery until it is processed, a post's intent, a kept batch of decisions). Finished rows are kept 30 days (against GitHub's redeliveries) |
 | `schedules` | One row per background job (`scheduler.go`): its settings when an admin changed them (`enabled`, `every_min`, `cron`, `tz`; NULL: the job's defaults) and `runs`, its last 20 runs as JSON, newest first. Dreaming's time and the code graph's "on merge" switch stay in `settings` |
 | `eval_cases` | `prism eval` regression cases added from the learnings chat |
-| `audit_log` | Who changed what (`audit.go`): settings, repositories, accounts, the GitHub App, Slack, integration tokens, schedules, learnings and lessons from a review, code graph builds, map edges, findings changed from the chat, posted reviews and sign-ins. `id`, `at`, `actor` (an email, `token link`, or `unknown` for a sign-in Google didn't verify), `action`, `target` and `detail` (JSON): `changed` names the settings fields the call's own writes changed (never a value; a concurrent write by someone else isn't included), `error` when the call failed after changing the settings. Failed sign-ins carry `reason`, `ip` (the peer address: a reverse proxy's own behind one) and `count`: failures from one address within a minute are one row. Kept 365 days |
+| `audit_log` | Who changed what (`audit.go`): settings, repositories, accounts, the GitHub App, Slack, integration tokens, schedules, learnings and lessons from a review, code graph builds, map edges, findings changed from the chat, posted reviews and sign-ins. `id`, `at`, `actor` (an email, `token link`, or `unknown` for a sign-in Google didn't verify), `action`, `target` and `detail` (JSON): `changed` names the settings fields the call's own writes changed (never a value; a concurrent write by someone else isn't included), `error` when the call failed after changing the settings. Failed sign-ins carry `reason`, `ip` (the peer address: a reverse proxy's own behind one, unless that proxy is listed in `PRISM_TRUSTED_PROXIES`, when it is the visitor's from `X-Forwarded-For`) and `count`: the same failure (address, reason, account) within a minute is one row. Kept 365 days |
 | `code_files`, `code_symbols`, `code_refs`, `code_ifaces` | The code graph (`graph.go`), by repository key (lower-case `owner/name`) and path, describing the main branch at `graph_state.head`: each file read (`lang`, blob `sha`, `bytes`); its symbols (`id` `path#Type.Name`, `kind`, `exported`, `line`..`end_line`); its references (`kind` `call`, `uses` or `import`; `to_name` the name called, or the file or directory an import resolves to, with the import as written in `spec`; `from_symbol` the symbol it is in); its interfaces (`kind`, normalized `key`, `detail`, `symbol`). Indexed by name and by interface key |
 | `graph_state` | Per repository: the commit the graph describes (`head`), its branch, the extractor `version`, counts, how the last build went (`mode` full, incremental or unchanged, files `changed`, `duration_ms`, `reason`, `partial` with `partial_note`, `error`), and the description's last decision (`desc_note`, `desc_at`, `desc_refreshed_at`) |
 | `osv_queries`, `advisories` | The OSV.dev cache (`advisory_osv.go`): per `(ecosystem, name, version)` the advisory ids and `modified` times it had (`vulns`, reused for 6 hours), and each advisory record whole (`doc`) by `id` with its `modified` |
@@ -1278,8 +1917,12 @@ WHERE learned_at IS NULL` (or a claim older than 15 minutes whose read never fin
 
 **Reviews in memory.** `store.m` (in `reviewstore.go`) is a cache: every running review, plus reviews read in the last 15
 minutes. `getReview(id)` loads a review from the database when it isn't there, and `sweepStore` drops idle ones
-every 10 minutes. Lists and "other reviews of this PR" (`reviewsOfPR`) are SQL queries, so memory stays flat however
-many reviews there are, and so does the browser: it never reads the whole list.
+every 10 minutes. One held by background work (`Review.hold`: a description re-check, a conversation job) or
+borrowed (an explainer, a chat answer) is never idle, or a second copy would be loaded and the two copies'
+whole-document saves would overwrite each other. Lists and "other reviews of this PR" (`reviewsOfPR`) are SQL queries, so memory stays flat however
+many reviews there are, and so does the browser: it never reads the whole list. Every review of a pull request is
+read in three statements however many there are (the ids, then the docs and the feeds of those not in memory:
+`loadReviews`), so a review's start and finish and a posted review's page don't cost two queries per push.
 
 - **The Reviews page** (`reviews_list.go`, `GET /api/reviews`) asks for one page of 50 at a time for its tab,
   repository, risk and search; the tabs, filters, search and sort are SQL, and "Load more" sends back the page's
@@ -1292,9 +1935,23 @@ many reviews there are, and so does the browser: it never reads the whole list.
   reviews per day and the few cards they show, from three aggregate statements, reused for 30 seconds between pages
   (`SUM_TTL` in `ui/app.js`); starting, stopping, submitting or deleting a review re-reads it. Insights' decision
   numbers (`GET /api/stats`) are a single statement too (`statsSQL` in `decisions.go`: the latest decision per
-  finding with `DISTINCT ON`, counted per category with `FILTER`).
+  finding with `DISTINCT ON`, counted per category with `FILTER`). It reads every decision of the 90 days (about half
+  a second at 200,000), so its answer is kept (`statsCache`) with a mark, the newest decision's id and the oldest
+  decision still in the window: a read with the same mark gets the kept answer, a new decision or one leaving the
+  window computes it again, and nothing is kept longer than two minutes.
+- **The banner** (`/api/me`, every 30 seconds in each open tab) counts the work that needs attention through
+  `work_problems`, a partial index of those few rows, not the 30 days of finished webhook deliveries; the public
+  build's count of active PR authors uses `reviews_authors`, whose bot check on the review's doc is done when the
+  row is written. A company build never warns, so it doesn't count.
+- **Polling rounds**: the watcher's targets and the pull request poll's read their window of reviews through
+  `reviews_watch` and `reviews_unposted`, so a round doesn't grow with the history. The learnings list takes each
+  repository's newest review one step down `reviews_repo_newest` per repository instead of sorting every review.
+- **Webhook bursts**: a comment on a pull request prism never asked a lesson about is told apart without `askLock`,
+  which posting a question holds while it talks to GitHub (`handleAskComment`).
 - **Histories** (a review's chat and progress feed, the learnings and map chats) open on their newest page with
-  "Show older" above it; an open chat polls with `?after=` for what is new (`pages.go`). Rule versions are a list,
+  "Show older" above it; an open chat polls with `?after=` for what is new (`pages.go`). When the only change is
+  new messages at the end, the chat dock draws and wires just those (`chatTail` in `ui/app.js`); the progress feed
+  appends each event's line. Rule versions are a list,
   newest first, with "Show older" below it, and never poll.
 - **A review's Files tab** builds a file's diff rows the first time the file is opened. A file over 1,500 diff
   lines, and every file once 5,000 lines are on the page, starts collapsed (`DIFF_FILE_MAX`, `DIFF_TOTAL_MAX` in
@@ -1314,7 +1971,36 @@ a PR head keeps the free-space floor (`lowDisk`: 2 GB under `PRISM_HOME`), and a
 GitHub counts over 100,000 changed lines (`PRISM_MAX_PR_LINES`) before fetching it, or whose diff (without the
 ignored paths) is over 10 MB (`PRISM_MAX_DIFF_MB`; `gitCapped` stops reading there).
 
+### What prism keeps where
+
+A lost or wiped data folder costs only re-cloning: everything that matters is in Postgres, written as it happens.
+
+- **The database: everything that matters.** Reviews (with their findings, feed and files), settings and secrets
+  (encrypted), rules and their versions, chats, decisions, learnings, links between repositories, the code graph,
+  advisories, the spend ledger, schedules and the audit log. A running review stores its checkpoints as it goes
+  (`Review.checkpoint`: `pr.diff` and `commits.txt` when it starts, `shards.json` as shards finish,
+  `raw-review.json` and `replay.json` after the review pass, `verdicts.json` as verdicts come in; the review itself is
+  saved at each phase and every 30 seconds while it verifies). The write runs in the background and files written
+  close together share one statement, so the pipeline never waits on it; the pipeline stores what is still pending
+  when it returns. A review's files are read from its scratch folder while they are there, else from the database
+  (`artifact`), so a resume after a crash or a lost disk (`recoverReviews`, `resumeInterrupted`), a re-review, a chat,
+  the explainer and `prism eval`'s `reviewFolder` all work from the database alone.
+- **Files an admin edits by hand** (`<data dir>/prices.json`, `<data dir>/system/system.md`): the file stays the place
+  to edit them, and prism keeps a copy in `config` (`file:<name>`) whenever it reads a changed one; a missing one is
+  written back from there at start-up (`restoreAdminFiles` in `storage.go`). To clear one, empty it.
+- **Local caches, safe to lose:** git clones and checkouts (`repos/`, `defaults/`, `heads/`, `changes/`, a review's
+  `tree/`), review scratch folders (copies of the review's files for the model to read, plus the context pack
+  `ctx/`, rebuilt from git), temporary folders a model reads (removed after each run), and the model runs' raw logs
+  (`run-*.jsonl`: for debugging only; a review keeps each run's cost, turns and error in its `runs`).
+- **The two bootstrap files, never in the database:** `database.json` (the database's address: it can't be kept in the
+  database it points to; or set `PRISM_DATABASE_URL`) and `secret.key` (the key the stored secrets are encrypted with:
+  kept apart from the ciphertexts so a leaked database or backup doesn't open them; or set `PRISM_SECRET_KEY`). Back
+  up the key with the database: without it the stored secrets must be entered again.
+
 ## 7. Making changes
+
+The map of every subsystem, the "one place per concern" table and the full checklist for a new feature are in
+[architecture.md](architecture.md#how-to-add-a-feature). The common cases:
 
 **An API endpoint.** Find the file for the area and add a route next to the others:
 
@@ -1386,6 +2072,15 @@ HTML. `esc()` every value you put into HTML; `api(path, {method, body})` calls t
 - `prism eval -cases testdata/eval/cases` replays saved review cases through the gates without the model: use it after changing
   `gates.go`.
 - In the browser, the developer tools' Network tab shows each `/api` call and its JSON.
+- Performance at size: `perf_load_test.go` seeds a database the way a few months of the expected load leave it (50
+  repositories, 20,000 reviews, 200,000 decisions, 100,000 review files, 20,000 rule versions, and the webhook,
+  polling and learning tables) and `TestPerfHotPlans` runs each hot path once, then prints `EXPLAIN (ANALYZE,
+  BUFFERS)` of every statement it sent, slowest first, with sequential scans marked. `perf_bench_test.go` has the
+  benchmarks (`BenchmarkHot*`). Point `PRISM_PERF_DATABASE_URL` at an empty database, or a schema in one with
+  `&search_path=<schema>`:
+  `go test -run TestPerfLoadSeed -timeout 30m .`, then `go test -run TestPerfHotPlans -v .` and
+  `go test -run '^$' -bench BenchmarkHot -benchtime 30x .`. A new hot query gets an index in `storage.go` and a test
+  that its plan can use it (`plansOf` in `perf_fixes_test.go`).
 
 ## 9. Words
 
@@ -1404,5 +2099,5 @@ HTML. `esc()` every value you put into HTML; `api(path, {method, body})` calls t
 | Mention | A comment on a PR that asks prism something by mentioning its GitHub App (`@<app slug>`, the call word); prism answers in the same place |
 | Change | Code prism edits because someone asked in a mention: pushed to the PR branch when the repository allows it, else proposed in the reply |
 | Dreaming | The nightly consolidation of rules |
-| Sticky comment | prism's one summary comment on a PR, edited in place; for the Action, it also shows the sequence diagram |
+| Sticky comment | prism's one summary comment on a PR, edited in place, with both diagrams |
 | Index | What prism wrote down about a repository: summary, modules, routes, calls |

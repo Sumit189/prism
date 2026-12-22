@@ -124,7 +124,20 @@ func startIndexWith(owner, name, by string, graph bool, done func(error)) bool {
 	}
 	indexing.m[k] = IndexState{State: "running", Started: time.Now().Format(time.RFC3339), Step: "checkout"}
 	indexing.Unlock()
-	go func() {
+	go noPanic("index "+k, func() error { // a panic ends this run as an error, never the process
+		finished := false
+		defer func() {
+			if finished {
+				return
+			}
+			perr := fmt.Errorf("indexing stopped with an internal error")
+			indexing.Lock()
+			indexing.m[k] = IndexState{State: "error", Error: perr.Error()}
+			indexing.Unlock()
+			if done != nil {
+				done(perr)
+			}
+		}()
 		st := IndexState{}
 		if graph {
 			noteIndex(owner+"/"+name, "graph", "")
@@ -146,20 +159,22 @@ func startIndexWith(owner, name, by string, graph bool, done func(error)) bool {
 					k, clipRunes("Refreshed: Index now by "+by+".", 600))
 			}
 		}
+		finished = true
 		indexing.Lock()
 		indexing.m[k] = st
 		indexing.Unlock()
 		if done != nil {
 			done(err)
 		}
-	}()
+		return nil
+	})
 	return true
 }
 
 var indexSem = make(chan struct{}, 2) // indexing reads a whole repository: at most two at a time
 
 // indexRepo checks out the main branch read-only (mainTree: the branch the graph and the repository chat read), asks Claude to describe it, cleans the answer and stores it. The
-// summary replaces the repository's role.
+// summary replaces the repository's role, unless a person wrote that role (setIndexRole).
 var indexRepo = func(owner, name, by string) (*RepoIndex, error) {
 	indexSem <- struct{}{}
 	defer func() { <-indexSem }()
@@ -170,6 +185,29 @@ var indexRepo = func(owner, name, by string) (*RepoIndex, error) {
 		return nil, fmt.Errorf("couldn't check out %s/%s: %w", owner, name, err)
 	}
 	noteIndex(full, "read", "")
+	var out RepoIndex
+	st := &RunStats{Pass: "index"}
+	err = runModel(context.Background(), ModelRun{
+		Prompt: indexPrompt(owner, name),
+		Schema: indexSchema, Dir: dir, MaxTurns: 60, Timeout: 15 * time.Minute, MaxBudgetUSD: 3, Effort: "medium",
+		Stats: st, Activity: func(a string) { noteIndex(full, "", a) },
+	}, &out)
+	noteIndex(full, "save", "")
+	if err != nil {
+		return nil, err
+	}
+	ix := cleanIndex(out, full)
+	ix.Head, ix.IndexedAt, ix.By, ix.Stats = head, time.Now().Format(time.RFC3339), by, st
+	if _, err := saveIndex(owner, name, ix); err != nil {
+		return nil, err
+	}
+	return ix, nil
+}
+
+// indexPrompt is prompts/index.md for owner/name: the other listed repositories with their roles, and what the code
+// graph found. Dreaming's refresh (dream_summaries.go) wraps the same prompt.
+func indexPrompt(owner, name string) string {
+	full := owner + "/" + name
 	var others strings.Builder
 	for _, c := range getSettings().Repos {
 		if strings.EqualFold(c.Repo, full) {
@@ -184,37 +222,24 @@ var indexRepo = func(owner, name, by string) (*RepoIndex, error) {
 	if others.Len() == 0 {
 		others.WriteString("(none yet)\n")
 	}
-	var out RepoIndex
-	st := &RunStats{Pass: "index"}
-	err = runModel(context.Background(), ModelRun{
-		Prompt: fill(prompt("index.md"), map[string]string{"repo": full, "repos": strings.TrimSpace(others.String()), "graph": graphFacts(owner, name, 25)}),
-		Schema: indexSchema, Dir: dir, MaxTurns: 60, Timeout: 15 * time.Minute, MaxBudgetUSD: 3, Effort: "medium",
-		Stats: st, Activity: func(a string) { noteIndex(full, "", a) },
-	}, &out)
-	noteIndex(full, "save", "")
-	if err != nil {
-		return nil, err
-	}
-	ix := cleanIndex(out, full)
-	ix.Head, ix.IndexedAt, ix.By, ix.Stats = head, time.Now().Format(time.RFC3339), by, st
-	if err := putRepoJSON(repoKey(owner, name), "index", ix); err != nil {
-		return nil, err
-	}
-	if ix.Summary != "" {
-		if err := updateSettings(func(s *Settings) {
-			for i := range s.Repos {
-				if strings.EqualFold(s.Repos[i].Repo, full) {
-					s.Repos[i].Role = ix.Summary
-				}
-			}
-		}); err != nil {
-			log.Printf("index %s: saving the repository's role: %v", full, err)
-		}
-	}
-	return ix, nil
+	return fill(prompt("index.md"), map[string]string{"repo": full, "repos": strings.TrimSpace(others.String()), "graph": graphFacts(owner, name, 25)})
 }
 
-// cleanIndex bounds every list and field, drops self references and matches calls only to listed repositories.
+// saveIndex stores a cleaned index and makes its summary the repository's role, unless a person wrote the role
+// (setIndexRole, dream_summaries_role.go). kept is that role, when it was kept.
+func saveIndex(owner, name string, ix *RepoIndex) (kept string, err error) {
+	prev := loadIndex(owner, name) // before it is replaced: a role unlike its summary was written by a person
+	if err := putRepoJSON(repoKey(owner, name), "index", ix); err != nil {
+		return "", err
+	}
+	if ix.Summary == "" {
+		return "", nil
+	}
+	return setIndexRole(owner+"/"+name, prev, ix.Summary), nil
+}
+
+// cleanIndex bounds every field's length (not how many items a list holds: every one the model found is kept), drops
+// self references and duplicates, and matches calls only to listed repositories.
 func cleanIndex(in RepoIndex, full string) *RepoIndex {
 	listed := map[string]string{}
 	for _, c := range getSettings().Repos {
@@ -223,13 +248,13 @@ func cleanIndex(in RepoIndex, full string) *RepoIndex {
 	t := func(s string, n int) string { return clipRunes(strings.TrimSpace(s), n) }
 	ix := &RepoIndex{Repo: full, Summary: t(in.Summary, 400), Stack: []string{}, Modules: []IndexModule{}, Exposes: []IndexIface{}, Calls: []IndexCall{}}
 	for _, s := range in.Stack {
-		if s = t(s, 40); s != "" && len(ix.Stack) < 8 && !slices.Contains(ix.Stack, s) {
+		if s = t(s, 40); s != "" && !slices.Contains(ix.Stack, s) {
 			ix.Stack = append(ix.Stack, s)
 		}
 	}
 	names := map[string]bool{}
 	for _, m := range in.Modules {
-		if m.Name = t(m.Name, 60); m.Name == "" || names[m.Name] || len(ix.Modules) >= 20 {
+		if m.Name = t(m.Name, 60); m.Name == "" || names[m.Name] {
 			continue
 		}
 		names[m.Name] = true
@@ -246,12 +271,12 @@ func cleanIndex(in RepoIndex, full string) *RepoIndex {
 		ix.Modules[i].Uses = append([]string{}, uses...)
 	}
 	for _, e := range in.Exposes {
-		if e.Name = t(e.Name, 160); e.Name != "" && len(ix.Exposes) < 30 {
+		if e.Name = t(e.Name, 160); e.Name != "" {
 			ix.Exposes = append(ix.Exposes, IndexIface{Kind: e.Kind, Name: e.Name, Path: t(e.Path, 200)})
 		}
 	}
 	for _, c := range in.Calls {
-		if c.Target = t(c.Target, 160); c.Target == "" || len(ix.Calls) >= 30 {
+		if c.Target = t(c.Target, 160); c.Target == "" {
 			continue
 		}
 		repo := listed[strings.ToLower(strings.TrimSpace(c.Repo))]
@@ -336,6 +361,9 @@ type MapEdge struct {
 	Count    int    `json:"count"` // pieces of evidence
 	Strength int    `json:"strength"`
 	Weak     bool   `json:"weak,omitempty"`
+	// dreaming flagged it (dream_links.go): the map shows "stale since"
+	StaleSince  *time.Time `json:"stale_since,omitempty"`
+	StaleReason string     `json:"stale_reason,omitempty"`
 }
 
 func repoMap() MapView {
@@ -349,7 +377,8 @@ func repoMap() MapView {
 		if !listed[strings.ToLower(e.From)] || !listed[strings.ToLower(e.To)] {
 			continue
 		}
-		v.Edges = append(v.Edges, MapEdge{ID: e.ID, From: e.From, To: e.To, Kind: e.Kind, Status: e.Status, Note: e.Note, Count: e.EvidenceCount, Strength: e.Strength, Weak: e.Weak})
+		v.Edges = append(v.Edges, MapEdge{ID: e.ID, From: e.From, To: e.To, Kind: e.Kind, Status: e.Status, Note: e.Note, Count: e.EvidenceCount, Strength: e.Strength, Weak: e.Weak,
+			StaleSince: e.StaleSince, StaleReason: e.StaleReason})
 	}
 	states := graphStates()
 	paused := !sched.on("graph-merge")

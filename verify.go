@@ -8,32 +8,52 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
+// verifyStop is what stopped verifyAll's verifiers early: class is "usage_limit" or "auth" (a verifier's run failed so)
+// or "budget" (the month's budget is used up), provider the model provider whose run failed. Zero: nothing stopped them.
+type verifyStop struct{ class, provider string }
+
 // verifyAll runs one independent verifier per finding (3 at a time). The first starts alone and the rest wait for its
 // first event, so they can read the shared prompt prefix from cache instead of each writing it. Every verdict is
-// checkpointed to review.json and verdicts.json.
-func (r *Review) verifyAll(ctx context.Context, fs []*Finding, env GateEnv, base map[string]string, verdicts map[string][]Verdict) {
+// checkpointed to verdicts.json (scratch folder and database) and, every verifySaveEvery, the review. It returns what
+// stopped the verifiers, if anything did: the review pauses or fails for that, on that provider.
+func (r *Review) verifyAll(ctx context.Context, fs []*Finding, env GateEnv, base map[string]string, verdicts map[string][]Verdict) verifyStop {
 	r.emit(Event{Phase: "verify", Message: fmt.Sprintf("Verifying %d %s", len(fs), plural(len(fs), "finding", "findings")), Progress: &Progress{0, len(fs)}})
 	saveVerdicts := func() {
 		b, _ := json.MarshalIndent(verdicts, "", " ")
-		os.WriteFile(filepath.Join(r.dir(), "verdicts.json"), b, privFile)
+		r.checkpoint("verdicts.json", b)
 	}
 	if len(fs) == 0 {
 		if len(verdicts) > 0 {
 			saveVerdicts()
 		}
-		return
+		return verifyStop{}
 	}
 	var vmu sync.Mutex
 	var savedAt time.Time                    // the review is checkpointed at most every verifySaveEvery, and once at the end
-	vctx, stopAll := context.WithCancel(ctx) // a usage limit stops the remaining verifiers instead of failing each one
+	vctx, stopAll := context.WithCancel(ctx) // a usage limit, rejected credentials or the budget stop the remaining verifiers instead of failing each one
 	defer stopAll()
+	var stopMu sync.Mutex
+	var stop verifyStop
+	stopFor := func(class, provider string) { // the first cause is the one the findings and the review report
+		stopMu.Lock()
+		if stop.class == "" {
+			stop = verifyStop{class, provider}
+		}
+		stopMu.Unlock()
+		stopAll()
+	}
+	note := func() string {
+		stopMu.Lock()
+		defer stopMu.Unlock()
+		return stopNote(stop.class)
+	}
 	done := 0
 	sem := make(chan struct{}, 3)
 	first := make(chan struct{})
@@ -48,9 +68,10 @@ func (r *Review) verifyAll(ctx context.Context, fs []*Finding, env GateEnv, base
 		}
 		if vctx.Err() != nil {
 			if ctx.Err() == nil { // stopped by a usage limit: say so on the findings that were never sent
+				note := note()
 				for _, rest := range fs[i:] {
 					r.mu.Lock()
-					rest.Status, rest.VerifierReason = "uncertain", usageLimitNote
+					rest.Status, rest.VerifierReason = "uncertain", note
 					r.mu.Unlock()
 				}
 			}
@@ -66,17 +87,22 @@ func (r *Review) verifyAll(ctx context.Context, fs []*Finding, env GateEnv, base
 			}
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if vctx.Err() == nil && overBudget() != "" {
+				stopFor("budget", "") // the month's budget is used up: no count caps the verifiers, money does, and the resume verifies the rest
+			}
 			if vctx.Err() != nil { // stopped while queued: no phantom run, no misleading "could not start claude"
 				if ctx.Err() == nil {
 					r.mu.Lock()
-					f.Status, f.VerifierReason = "uncertain", usageLimitNote
+					f.Status, f.VerifierReason = "uncertain", note()
 					r.mu.Unlock()
 				}
 				return
 			}
+			vp, _ := verifierRoute(env.Preset.verifyModel(f)) // the provider its verifier runs on (verifyOne)
+			prov := cmpOr(vp, activeProvider())
 			votes := []Verdict{r.verifyOne(vctx, f, env, base, "", started)}
 			if stopsEverything(votes[0].ErrorClass) {
-				stopAll()
+				stopFor(votes[0].ErrorClass, prov)
 			}
 			r.mu.Lock()
 			trial := *f
@@ -85,15 +111,31 @@ func (r *Review) verifyAll(ctx context.Context, fs []*Finding, env GateEnv, base
 			if env.Preset.secondVote(f.Severity) && votes[0].Error == "" && (trial.Status == "uncertain" || (trial.Confidence >= 0.4 && trial.Confidence <= 0.7)) {
 				votes = append(votes, r.verifyOne(vctx, f, env, base, "REACHABILITY", nil))
 				if stopsEverything(votes[1].ErrorClass) {
-					stopAll()
+					stopFor(votes[1].ErrorClass, prov)
 				}
 			}
+			// Its own verifier hit the usage limit or had its credentials rejected: it is unverified for that, not
+			// failed, so the review pauses (or fails for the admin) even when every other verifier finished, and the
+			// verdict isn't kept, so the resume verifies it again. So is one cut off by another verifier's stop.
+			why := ""
+			if i := slices.IndexFunc(votes, func(v Verdict) bool { return stopsEverything(v.ErrorClass) }); i >= 0 {
+				why = stopNote(votes[i].ErrorClass)
+			} else if vctx.Err() != nil && ctx.Err() == nil && slices.ContainsFunc(votes, func(v Verdict) bool { return v.Error != "" }) {
+				why = note() // cancelled by stopFor, not a verdict of its own
+			}
+			limited := why != ""
 			r.mu.Lock()
-			applyVerdict(f, votes, env)
+			if limited {
+				f.Status, f.VerifierReason = "uncertain", why
+			} else {
+				applyVerdict(f, votes, env)
+			}
 			status, title := f.Status, f.Title
 			r.mu.Unlock()
 			vmu.Lock()
-			verdicts[verdictKey(f)] = votes
+			if !limited {
+				verdicts[verdictKey(f)] = votes
+			}
 			done++
 			n := done
 			saveVerdicts() // every verdict: a resumed run skips what is in it
@@ -107,6 +149,7 @@ func (r *Review) verifyAll(ctx context.Context, fs []*Finding, env GateEnv, base
 	}
 	wg.Wait()
 	r.save()
+	return stop
 }
 
 // verifySaveEvery is how often verifyAll checkpoints the review while it verifies.
@@ -122,6 +165,7 @@ var reachRules = map[string]string{
 	"default":         "the changed line runs on a realistic path (a real caller, request or job reaches it).",
 	"confidentiality": "the sensitive value reaches the sink on a realistic path (a real caller, request or job), past every guard and redactor.",
 	"flow":            "untrusted input (a request, webhook, queue message, LLM output or file) reaches the line.",
+	"xrepo":           "the other side runs into it: the counterpart in the other repository (ref `<owner>/<name>:<path>:<line>`) reads, sends or handles what this PR changed in a way that now disagrees with it, or fails until that repository makes the matching change. Without a ref into the other repository it is not verified.",
 	"security":        "for a personal-data or secret leak: the sensitive value reaches the sink on a realistic path. For injection, auth or ownership: input an untrusted caller controls (request, webhook, queue message, LLM output, file) reaches the line.",
 }
 
@@ -136,8 +180,18 @@ func (r *Review) verifyOne(ctx context.Context, f *Finding, env GateEnv, base ma
 	// Plain text, not json.Marshal: HTML escaping turns `=>` into `=\u003e`, and the verifier judges suggestion_ok on it.
 	var fb strings.Builder
 	fmt.Fprintf(&fb, "title: %s\nlocation: %s:%s\nseverity: %s\ncategory: %s\n", f.Title, f.Path, lineRange(f), f.Severity, f.Category)
-	if f.Repo != "" {
-		fmt.Fprintf(&fb, "repo: %s\n", f.Repo)
+	if f.Repo != "" { // each other repository it reaches, with the counterpart Go found in that checkout (xrepo.go)
+		fb.WriteString("other repositories:\n")
+		for _, c := range crossRepos(f) {
+			fmt.Fprintf(&fb, "- repo: %s (%s)", c.Repo, impactLabel[c.Kind])
+			if c.Change != "" {
+				fmt.Fprintf(&fb, ": %s", c.Change)
+			}
+			if c.Path != "" {
+				fmt.Fprintf(&fb, "\n  counterpart: %s:%s:%d `%s`", c.Repo, c.Path, c.Line, strings.TrimSpace(c.Code))
+			}
+			fb.WriteString("\n")
+		}
 	}
 	fmt.Fprintf(&fb, "\n%s\n", strings.TrimSpace(f.Body))
 	if f.Suggestion != "" {
@@ -166,6 +220,8 @@ func (r *Review) verifyOne(ctx context.Context, f *Finding, env GateEnv, base ma
 	}
 	reach := reachRules["default"]
 	switch {
+	case f.Repo != "": // the proof is on the other side (decide checks for a ref there)
+		reach = reachRules["xrepo"]
 	case f.Flow != nil && f.Flow.Family == "confidentiality":
 		reach = reachRules["confidentiality"]
 	case f.Flow != nil:
@@ -198,6 +254,10 @@ func (r *Review) verifyOne(ctx context.Context, f *Finding, env GateEnv, base ma
 	r.addRun(st, err)
 	if err != nil {
 		v = Verdict{Error: err.Error(), ErrorClass: errClass(err)}
+	} else if v.Checks == nil {
+		// a live verdict always answers the checks: decide reads one without them as an old stored verdict (replay)
+		// and would take its "confirmed" on trust, so it is no more than uncertain
+		v.Verdict = "uncertain"
 	}
 	v.Lens = lens
 	return v

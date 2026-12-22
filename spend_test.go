@@ -128,7 +128,8 @@ func TestOverBudgetOnSubscription(t *testing.T) {
 	if why := overBudget(); !strings.Contains(why, "usage (estimated at $2.00 list price)") || !strings.Contains(why, "$1.00 usage limit") {
 		t.Fatalf("over the limit: %q", why)
 	}
-	if _, err := triggerReview(Trigger{Source: "webhook"}, "acme", "api", 12, ""); err == nil || !strings.Contains(err.Error(), "usage limit") {
-		t.Fatalf("an automatic review started over the limit: %v", err)
+	// queued, and paused at its turn with what overBudget says (TestMonthlyBudget)
+	if why, until := (&Review{Trigger: &Trigger{Source: "webhook"}}).pausedAtTurn(); !strings.Contains(why, "usage limit") || !until.IsZero() {
+		t.Fatalf("an automatic review over the limit doesn't wait for the budget: %q %v", why, until)
 	}
 }

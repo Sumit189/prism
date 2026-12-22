@@ -77,9 +77,12 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // stats' own daily loop.
 var startLoops = func() {
 	sched.start()
+	startRecovery()    // retries paused and failed work when it is due (recovery.go)
 	slackSocketStart() // Slack's Socket Mode connection, when Slack is set up that way (slack_socket.go)
 	// listed repositories whose visibility GitHub hasn't told yet: they count as private until it does (license.go)
 	go refreshVisibility(false)
+	// dreaming's on-merge runs a restart cut off (dream_passes.go)
+	go resumeDreamMerges()
 	go statsLoop(context.Background(), statsFirstDelay, statsEvery) // the daily anonymous stats, public build (stats.go)
 }
 
@@ -97,17 +100,27 @@ func (a *app) start() error {
 		loadClaudeToken()
 		loadProviderKeys()
 		logProviderStart()
-		recoverReviews()
+		restoreAdminFiles() // prices.json and the local seed, back from the database on a new disk (storage.go)
+		recoverAtStart()    // interrupted reviews, posts, webhook deliveries and jobs (recovery.go)
 		startLoops()
 		a.ready.Store(true)
 	})
 	return err
 }
 
-// tokenMatches: the request carries the startup token (X-Token, or ?t= on a link).
+// tokenMatches: the request carries the startup token in X-Token. ?t= counts only outside /api/ (the printed link,
+// which the UI reads, checks with X-Token and strips from the address bar): a full-admin token in an API URL would be
+// kept by every reverse proxy's and load balancer's access log. The UI reads the review event stream with fetch and
+// the header for the same reason (ui/app.js sseStream).
 func tokenMatches(r *http.Request, token string) bool {
 	eq := func(s string) bool { return s != "" && subtle.ConstantTimeCompare([]byte(s), []byte(token)) == 1 }
-	return token != "" && (eq(r.Header.Get("X-Token")) || eq(r.URL.Query().Get("t")))
+	if token == "" {
+		return false
+	}
+	if eq(r.Header.Get("X-Token")) {
+		return true
+	}
+	return !strings.HasPrefix(r.URL.Path, "/api/") && eq(r.URL.Query().Get("t"))
 }
 
 const noDatabaseYet = "prism has no database yet"
@@ -393,10 +406,8 @@ type setupRepo struct {
 	PushedAt    string `json:"pushed_at,omitempty"`
 }
 
-const setupRepoPages = 3 // 300 repositories, the most recently pushed first: enough to pick from
-
 // githubRepos lists the repositories prism's GitHub App is installed on, most recently pushed first, without archived
-// ones (appRepos). more: there are more than it read.
+// ones (appRepos: all of them, every page). more: there are more than it read (never, now that it reads them all).
 func githubRepos() ([]setupRepo, bool, error) {
 	if !getSettings().GitHubApp.ready() {
 		return nil, false, errNoGitHub

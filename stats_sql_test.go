@@ -83,7 +83,7 @@ func oldAllRepoStats() AllStats {
 // window.
 func seedDecisions(t testing.TB, n int) {
 	t.Helper()
-	outcomes := []string{"posted", "posted_edited", "skipped", "dismissed", "addressed", "resolved", "disputed", "conceded", "ignored", "skipped", "skipped", "posted"}
+	outcomes := []string{"posted", "posted_edited", "skipped", "dismissed", "addressed", "resolved", "disputed", "conceded", "ignored", "skipped", "skipped", "posted", "accepted"}
 	cats := []string{"bug", "security", "tests", "convention", "", "performance"}
 	now := time.Now()
 	var batch []Decision
@@ -170,7 +170,7 @@ func TestStatsSQLMatchesOldComputation(t *testing.T) {
 
 // The SQL list of posted outcomes is postedOutcome's, both ways.
 func TestPostedOutcomesMatch(t *testing.T) {
-	for _, o := range []string{"posted", "posted_edited", "addressed", "resolved", "disputed", "conceded", "ignored", "dismissed", "skipped", ""} {
+	for _, o := range []string{"posted", "posted_edited", "addressed", "resolved", "disputed", "conceded", "ignored", "dismissed", "accepted", "skipped", ""} {
 		if inSQL := strings.Contains(postedOutcomes, "'"+o+"'"); inSQL != postedOutcome(o) {
 			t.Errorf("%q: in postedOutcomes %v, postedOutcome %v", o, inSQL, postedOutcome(o))
 		}

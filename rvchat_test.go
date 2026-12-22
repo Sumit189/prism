@@ -258,7 +258,7 @@ func TestReviewChatWithdrawUnposted(t *testing.T) {
 	f := findingByID(rv, "f1")
 	st, sel, out, wd, verified, body := f.Status, f.Selected, f.Outcome, f.Withdrawn, rv.Stats.Verified, rv.SummaryBody
 	rv.mu.Unlock()
-	if st != "withdrawn" || sel || out != "dismissed" || wd == nil || wd.Status != "verified" || wd.By != "you" || verified != 0 {
+	if st != "withdrawn" || sel || out != "dismissed" || wd == nil || wd.Status != "verified" || wd.By != "token link" || verified != 0 {
 		t.Fatalf("finding: %s sel=%v %s %+v verified=%d", st, sel, out, wd, verified)
 	}
 	if strings.Contains(body, "Admin helpers have no authorization") {
@@ -272,7 +272,7 @@ func TestReviewChatWithdrawUnposted(t *testing.T) {
 		t.Errorf("stored counts: %v", c)
 	}
 	ds := loadDecisions("acme/api", time.Time{})
-	if len(ds) != 1 || ds[0].Outcome != "dismissed" || ds[0].Source != "chat" || ds[0].By != "you" || !strings.Contains(ds[0].Reason, "admin CLI") || ds[0].Status != "verified" {
+	if len(ds) != 1 || ds[0].Outcome != "dismissed" || ds[0].Source != "chat" || ds[0].By != "token link" || !strings.Contains(ds[0].Reason, "admin CLI") || ds[0].Status != "verified" {
 		t.Fatalf("decisions: %+v", ds)
 	}
 	if n := heldLessons("acme", "api", 7); n != 1 {
@@ -280,7 +280,7 @@ func TestReviewChatWithdrawUnposted(t *testing.T) {
 	}
 	m := &ChatMsg{}
 	getMessage(chatThread(rv), msg, m)
-	if p := m.Proposals[0]; p.Status != "applied" || p.By != "you" || p.Learned != "held" {
+	if p := m.Proposals[0]; p.Status != "applied" || p.By != "token link" || p.Learned != "held" {
 		t.Fatalf("proposal: %+v", p)
 	}
 	if w := apply(t, h, rv, msg, `{"index":0}`); w.Code != 409 {
@@ -360,6 +360,34 @@ func TestReviewChatWithdrawPosted(t *testing.T) {
 		t.Fatalf("finding: %+v talk %+v", f, f.Talk)
 	}
 	if ds := loadDecisions("acme/api", time.Time{}); len(ds) != 1 || ds[0].Outcome != "conceded" || ds[0].Source != "chat" {
+		t.Fatalf("decisions: %+v", ds)
+	}
+}
+
+// A chat proposal made before a teammate's Bypass isn't applied after it: prism would reply in the thread again and
+// record a second decision that contradicts the bypass.
+func TestReviewChatApplyAfterBypass(t *testing.T) {
+	h := authServer(t)
+	rv, _ := rvcReview(t, "acme-api-7-wbp")
+	pt := postedThread(rv, "f1")
+	var hits []string
+	t.Cleanup(stubGitHubWrites(t, func(k string) { hits = append(hits, k) }))
+	fetchThreads = func(string, string, int) (prThreads, error) { return pt, nil }
+	withdraw := chatProposal(t, rv, proposalFor(rv, "withdraw", "f1"))
+	edit := chatProposal(t, rv, proposalFor(rv, "edit", "f1"))
+	if _, _, _, _, err := bypassFinding(rv, "f1", "wrong", "", "ana", true); err != nil {
+		t.Fatal(err)
+	}
+	hits = nil
+	for _, msg := range []int64{withdraw, edit} {
+		if w := apply(t, h, rv, msg, `{"index":0}`); w.Code != 409 {
+			t.Fatalf("applied after a bypass: %d %s", w.Code, w.Body)
+		}
+	}
+	if len(hits) != 0 {
+		t.Fatalf("GitHub: %v", hits)
+	}
+	if ds := loadDecisions("acme/api", time.Time{}); len(ds) != 1 || ds[0].Source != "bypass" {
 		t.Fatalf("decisions: %+v", ds)
 	}
 }
@@ -494,7 +522,7 @@ func TestReviewChatStaleAndDismiss(t *testing.T) {
 	rv3.mu.Lock()
 	st := findingByID(rv3, "f1").Status
 	rv3.mu.Unlock()
-	if m.Proposals[0].Status != "dismissed" || m.Proposals[0].By != "you" || st != "verified" {
+	if m.Proposals[0].Status != "dismissed" || m.Proposals[0].By != "token link" || st != "verified" {
 		t.Fatalf("dismissed: %+v status %s", m.Proposals[0], st)
 	}
 }
@@ -530,10 +558,10 @@ func TestReviewChatRerunStartsGuidedReview(t *testing.T) {
 	rv.mu.Lock()
 	again := rv.GuidedRerun
 	rv.mu.Unlock()
-	if g == nil || g.Text != "Only the admin CLI calls the helpers; it checks the caller." || g.By != "you" || g.From != rv.ID || base != rv || again != nr.ID {
+	if g == nil || g.Text != "Only the admin CLI calls the helpers; it checks the caller." || g.By != "token link" || g.From != rv.ID || base != rv || again != nr.ID {
 		t.Fatalf("guided %+v base %v, old links %q", g, base, again)
 	}
-	if !strings.Contains(teamNotes(g), "## Notes from the team (from you)") || !strings.Contains(teamNotes(g), "<team_notes>\nOnly the admin CLI") || teamNotes(nil) != "" {
+	if !strings.Contains(teamNotes(g), "## Notes from the team (from token link)") || !strings.Contains(teamNotes(g), "<team_notes>\nOnly the admin CLI") || teamNotes(nil) != "" {
 		t.Errorf("notes block:\n%s", teamNotes(g))
 	}
 	if why := reviewStale(rv); !strings.Contains(why, "run again") {
@@ -542,7 +570,8 @@ func TestReviewChatRerunStartsGuidedReview(t *testing.T) {
 }
 
 // A guided re-run at the same head makes no review pass: every finding of the base is verified again, with the
-// team's notes in the verify prompt (after the rules), and the result follows the new verdicts.
+// team's notes in the verify prompt (after the rules), and the result follows the new verdicts. The base had no
+// explainer (an old quick review, or its explainer failed), so this one runs it: its post carries the diagrams.
 func TestGuidedRerunSameHeadReverifies(t *testing.T) {
 	testHome(t)
 	tree, mb := fixtureRepo(t, map[string]string{"lib/a.js": numbered(20, nil)}, map[string]string{"lib/a.js": numbered(20, map[int]string{15: "line 15 changed"})})
@@ -553,13 +582,14 @@ func TestGuidedRerunSameHeadReverifies(t *testing.T) {
 	base := prevReview(t, "o-r-1-base", head, diff, f)
 	old := runModel
 	t.Cleanup(func() { runModel = old })
-	verifies := 0
+	verifies, explains := 0, 0
 	runModel = func(_ context.Context, cr ModelRun, out any) error {
 		switch o := out.(type) {
 		case *rawReview:
 			t.Error("a same-head guided re-run made a review pass")
 		case *Explainer:
-			t.Error("a same-head guided re-run ran the explainer")
+			explains++
+			o.Story = "story"
 		case *Verdict:
 			verifies++
 			i := strings.Index(cr.Prompt, "## Notes from the team (from lead@acme.test)")
@@ -577,6 +607,9 @@ func TestGuidedRerunSameHeadReverifies(t *testing.T) {
 	}
 	if verifies != 1 || r.Status != "done" || len(r.Findings) != 1 || r.Findings[0].Status != "refuted" || r.Findings[0] == f || r.Stats.Refuted != 1 {
 		t.Fatalf("verifies %d status %s findings %+v", verifies, r.Status, r.Findings)
+	}
+	if explains != 1 || r.Explainer == nil {
+		t.Errorf("the explainer ran %d times for a base without one", explains)
 	}
 	if r.Preset == nil || !strings.Contains(r.Preset.Reason, "verified again with the team's notes") {
 		t.Errorf("preset: %+v", r.Preset)
@@ -674,5 +707,135 @@ func TestReviewChatGatedHighNeedsAdmin(t *testing.T) {
 	}
 	if err := try("withdraw", "f1", &who{Email: "admin@acme.test", Admin: true}); err != nil {
 		t.Fatalf("admin withdraws a gated high finding: %v", err)
+	}
+}
+
+// "Bypass" on a comment already on GitHub: prism replies in its thread with the reason and the note (text the server
+// writes from them: a page can't choose what is said, or credit anyone), resolves it, keeps the comment posted (no
+// longer watched) and records accepted, with who and why on the finding and the decision. A second bypass is refused,
+// with no second reply. "prism is wrong" on a posted comment records conceded and keeps it posted; the thread the
+// watcher saw is answered without reading every thread again. The comment of an earlier review is answered from a
+// later review that found it again, and both copies are set aside. On a merged pull request the bypass is recorded
+// without a reply. A finding not posted never reaches GitHub: it is discarded, with the reason.
+func TestBypass(t *testing.T) {
+	h := authServer(t)
+	rv, _ := rvcReview(t, "acme-api-7-bp")
+	pt := postedThread(rv, "f1")
+	var hits []string
+	var reply string
+	t.Cleanup(stubGitHubWrites(t, func(k string) { hits = append(hits, k) }))
+	fetchThreads = func(string, string, int) (prThreads, error) { hits = append(hits, "threads"); return pt, nil }
+	replyToThread = func(_, _ string, _ int, _ int64, body string) error {
+		reply = body
+		hits = append(hits, "reply")
+		return nil
+	}
+	tok := map[string]string{"X-Token": "tok"}
+	finding := func(r *Review) Finding {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return *findingByID(r, "f1")
+	}
+	reset := func(outcome string, th *ThreadInfo) {
+		hits = nil
+		rv.mu.Lock()
+		g := findingByID(rv, "f1")
+		g.Outcome, g.Accepted, g.Bypassed, g.Talk, g.Thread = outcome, false, nil, nil, th
+		rv.mu.Unlock()
+	}
+	body := `{"finding_id":"f1","kind":"accepted","note":"internal tool","reply":"Bypassed by alice"}`
+	if w := do(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", body, tok); w.Code != 200 || !strings.Contains(w.Body.String(), "resolved") {
+		t.Fatalf("bypass: %d %s", w.Code, w.Body)
+	}
+	f := finding(rv)
+	if strings.Join(hits, ",") != "threads,reply,resolve" || !strings.HasPrefix(reply, "**Bypassed: Accepted risk.** internal tool") || !strings.Contains(reply, "Bypassed in prism.") ||
+		strings.Contains(reply, "alice") || !strings.Contains(reply, "prism:reply fp=") {
+		t.Fatalf("GitHub: %v %q", hits, reply)
+	}
+	if !postedOutcome(f.Outcome) || !f.Accepted || watchable(&f) || f.Bypassed == nil || f.Bypassed.Reason != "Accepted risk: internal tool" || f.Talk == nil || !f.Talk.Resolved {
+		t.Fatalf("finding: %+v", f)
+	}
+	if ds := latestDecisions(loadDecisions("acme/api", time.Time{})); len(ds) != 1 || ds[0].Outcome != "accepted" || ds[0].Source != "bypass" || ds[0].By == "" || ds[0].Reason != "internal tool" {
+		t.Fatalf("decisions: %+v", ds)
+	}
+	hits = nil
+	if w := do(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", `{"finding_id":"f1","kind":"na"}`, tok); w.Code != 409 || len(hits) != 0 {
+		t.Fatalf("bypass twice: %d %v", w.Code, hits)
+	}
+
+	// "prism is wrong" on a posted comment, whose thread the watcher saw: conceded, still posted, a past dismissal
+	reset("posted", &ThreadInfo{State: "open", Comment: 555, Node: "T_1"})
+	w := do(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", `{"finding_id":"f1","kind":"wrong","note":"it is checked upstream"}`, tok)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"outcome":"conceded"`) {
+		t.Fatalf("wrong: %d %s", w.Code, w.Body)
+	}
+	f = finding(rv)
+	ds := latestDecisions(loadDecisions("acme/api", time.Time{}))
+	if strings.Join(hits, ",") != "reply,resolve" || f.Outcome != "conceded" || f.Accepted || f.Talk == nil || !f.Talk.AgreedWriter || len(ds) != 1 || ds[0].Outcome != "conceded" || !personSetAside(ds[0]) {
+		t.Fatalf("wrong on a posted comment: %v %+v %+v", hits, f, ds)
+	}
+	// a member's "prism is wrong" on this high-severity security comment: conceded and answered, but only an admin's
+	// settles it for the commit-status gate
+	reset("posted", &ThreadInfo{State: "open", Comment: 555, Node: "T_1"})
+	if _, g, _, _, err := bypassFinding(rv, "f1", "wrong", "", "ana", false); err != nil || g.Outcome != "conceded" || g.Talk == nil || g.Talk.AgreedWriter {
+		t.Fatalf("a member's bypass: %v %+v", err, g.Talk)
+	}
+	// the comment the watcher saw was deleted: prism finds its comment again and answers that one; with none left,
+	// the bypass is recorded without a reply
+	reply0, threads0 := replyToThread, fetchThreads
+	var tops []int64
+	replyToThread = func(_, _ string, _ int, top int64, _ string) error {
+		tops = append(tops, top)
+		if top == 999 {
+			return &APIError{404, "Not Found"}
+		}
+		return nil
+	}
+	reset("posted", &ThreadInfo{State: "open", Comment: 999, Node: "T_9"})
+	if _, _, _, _, err := bypassFinding(rv, "f1", "na", "", "ana", false); err != nil || fmt.Sprint(tops) != "[999 555]" {
+		t.Fatalf("a deleted comment: %v %v", err, tops)
+	}
+	reset("posted", &ThreadInfo{State: "open", Comment: 999, Node: "T_9"})
+	fetchThreads = func(string, string, int) (prThreads, error) { return prThreads{State: "OPEN"}, nil }
+	if _, g, _, _, err := bypassFinding(rv, "f1", "na", "", "ana", false); err != nil || g.Bypassed == nil || g.Bypassed.Said != "" {
+		t.Fatalf("no comment left: %v %+v", err, g.Bypassed)
+	}
+	replyToThread, fetchThreads = reply0, threads0
+
+	// found again by a later review: its Bypass answers the earlier review's comment and sets both copies aside
+	reset("posted", nil)
+	rv2 := &Review{ID: "acme-api-7-bp2", Status: "done", CreatedAt: time.Now().Format(time.RFC3339), PR: rv.PR,
+		Findings: []*Finding{{ID: "f1", Path: f.Path, Line: f.Line, Title: f.Title, Fingerprint: f.Fingerprint, Status: "skipped", InDiff: true,
+			VerifierReason: "Already raised on this PR by an earlier prism review."}}}
+	putReview(t, rv2)
+	if w := do(t, h, "POST", "/api/reviews/"+rv2.ID+"/learn", `{"finding_id":"f1","kind":"notours"}`, tok); w.Code != 200 {
+		t.Fatalf("later review: %d %s", w.Code, w.Body)
+	}
+	f, f2 := finding(rv), finding(rv2)
+	if !strings.Contains(strings.Join(hits, ","), "reply") || !f.Accepted || f.Bypassed == nil || f2.Outcome != "accepted" || f2.Bypassed == nil {
+		t.Fatalf("earlier comment: %v %+v %+v", hits, f, f2)
+	}
+	if ds := latestDecisions(loadDecisions("acme/api", time.Time{})); len(ds) != 1 || ds[0].ReviewID != rv.ID || ds[0].Outcome != "accepted" {
+		t.Fatalf("one decision, on the posted copy: %+v", ds)
+	}
+
+	// merged: recorded, and the page is told prism didn't reply
+	reset("posted", nil)
+	stubPRStates(t, map[string]string{"acme/api#7": "MERGED"})
+	w = do(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", `{"finding_id":"f1","kind":"accepted","note":"fine after all"}`, tok)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "merged") || strings.Contains(strings.Join(hits, ","), "reply") {
+		t.Fatalf("merged: %d %s %v", w.Code, w.Body, hits)
+	}
+	if f = finding(rv); !f.Accepted || f.Bypassed == nil || !strings.Contains(f.Bypassed.Said, "merged") || !strings.Contains(rulesOf("acme", "api"), "fine after all") {
+		t.Fatalf("merged: %+v", f)
+	}
+
+	// not posted: discarded, nothing on GitHub
+	reset("", nil)
+	if w := do(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", `{"finding_id":"f1","kind":"na"}`, tok); w.Code != 200 {
+		t.Fatalf("discard: %d %s", w.Code, w.Body)
+	}
+	if f = finding(rv); len(hits) != 0 || f.Outcome != "accepted" || f.Selected || f.Bypassed == nil || f.Bypassed.Reason != "Not applicable" {
+		t.Fatalf("discarded: hits %v finding %+v", hits, f)
 	}
 }

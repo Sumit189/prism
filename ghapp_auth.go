@@ -348,32 +348,75 @@ func appIdentity() (string, int64, error) {
 }
 
 // selfCache keeps what ghSelf answered for a minute: every page of the app asks /api/me, and each would otherwise
-// be a GitHub request (and a token mint) for the same answer. Keyed by the App and the API base; failures aren't kept.
+// be a GitHub request (and a token mint) for the same answer. Keyed by the App and the API base. A failure is kept
+// for selfFailKeep, so while GitHub is failing or hanging the pages don't each wait on a new token mint and user read;
+// one read at a time refreshes it (flight), and meanwhile the last good answer is served at once.
 var selfCache struct {
 	sync.Mutex
-	key  string
-	at   time.Time
-	body []byte
+	key    string
+	at     time.Time
+	body   []byte // the last good answer
+	err    error  // the last read's failure (nil after a success)
+	errAt  time.Time
+	flight chan struct{} // closed when the read under way ends
 }
+
+const selfFailKeep = 30 * time.Second
 
 func cachedSelf(out any) error {
 	a := getSettings().GitHubApp
 	key := fmt.Sprintf("%s|%d|%s|%d", ghAPIBase, a.ID, a.Slug, a.BotUserID)
-	selfCache.Lock()
-	if selfCache.key == key && time.Since(selfCache.at) < time.Minute {
-		b := selfCache.body
+	for {
+		selfCache.Lock()
+		if selfCache.key != key {
+			selfCache.key, selfCache.body, selfCache.err, selfCache.at, selfCache.errAt = key, nil, nil, time.Time{}, time.Time{}
+		}
+		body, cerr := selfCache.body, selfCache.err
+		if body != nil && cerr == nil && time.Since(selfCache.at) < time.Minute {
+			selfCache.Unlock()
+			return json.Unmarshal(body, out)
+		}
+		if cerr != nil && time.Since(selfCache.errAt) < selfFailKeep {
+			selfCache.Unlock()
+			if body != nil {
+				json.Unmarshal(body, out) // who prism was, with the failure: the page still names it
+			}
+			return cerr
+		}
+		if ch := selfCache.flight; ch != nil {
+			selfCache.Unlock()
+			if body != nil { // a read is under way: the last good answer, now
+				return json.Unmarshal(body, out)
+			}
+			<-ch
+			continue
+		}
+		ch := make(chan struct{})
+		selfCache.flight = ch
 		selfCache.Unlock()
-		return json.Unmarshal(b, out)
+		var raw json.RawMessage
+		err := ghSelf(newGH(), &raw)
+		selfCache.Lock()
+		if selfCache.key == key {
+			switch {
+			case err == nil:
+				selfCache.body, selfCache.at, selfCache.err = raw, time.Now(), nil
+			case errors.Is(err, errNoGitHub): // nothing asked of GitHub: nothing to spare it
+			default:
+				selfCache.err, selfCache.errAt = err, time.Now()
+			}
+		}
+		selfCache.flight = nil
+		close(ch)
+		selfCache.Unlock()
+		if err != nil {
+			if body != nil {
+				json.Unmarshal(body, out)
+			}
+			return err
+		}
+		return json.Unmarshal(raw, out)
 	}
-	selfCache.Unlock()
-	var raw json.RawMessage
-	if err := ghSelf(newGH(), &raw); err != nil {
-		return err
-	}
-	selfCache.Lock()
-	selfCache.key, selfCache.at, selfCache.body = key, time.Now(), raw
-	selfCache.Unlock()
-	return json.Unmarshal(raw, out)
 }
 
 // ghSelf reads the account prism posts as into out (login, id, name, avatar_url): the app's bot user, read with an

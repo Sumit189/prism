@@ -210,6 +210,7 @@ func TestRecheckOnlyRunsVerifyOnly(t *testing.T) {
 	tree, mb, head1, diff1, _, _ := forcePushFixture(t)
 	mustGit(t, tree, "checkout", "-q", head1)
 	prev, _ := forcePushBase(t, head1, diff1)
+	prev.Explainer = &Explainer{Story: "s"} // its diagrams are reused, not drawn again
 	var l claudeLog
 	l.stub(t, func(string) rawReview { t.Error("re-check only must not run the reviewer"); return rawReview{} })
 	r := &Review{ID: "o-r-1-recheck", Status: "running", PR: PRInfo{Owner: "o", Repo: "r", Number: 1, HeadSHA: head1}, opts: RunOptions{RecheckOnly: true}, base: prev, depth: "standard"}
@@ -578,7 +579,8 @@ func TestSameHeadTriggers(t *testing.T) {
 	}
 }
 
-// "@prism-bot review" that is refused for another reason (here the budget) says so on the PR too, without amounts.
+// "@prism-bot review" over the budget is queued (it waits, paused, for the budget); one refused at the door says so
+// on the PR, without amounts.
 func TestReviewCommandRefusalReplied(t *testing.T) {
 	h, secret, launched := hookEnv(t)
 	updateSettings(func(s *Settings) {
@@ -593,11 +595,12 @@ func TestReviewCommandRefusalReplied(t *testing.T) {
 	defer func() { postIssueComment = old }()
 	postIssueComment = func(_, _ string, _ int, body string) error { replies = append(replies, body); return nil }
 	comment := `{"action":"created","repository":{"full_name":"acme/api"},"issue":{"number":9,"state":"open","pull_request":{"url":"x"}},"comment":{"id":601,"body":"@prism-bot review","user":{"login":"maintainer","type":"User"}}}`
-	if code, body := ghEvent(t, h, secret, "issue_comment", comment); code != 200 || !strings.Contains(body, "not started") || len(*launched) != 0 {
-		t.Fatalf("over budget: %d %s", code, body)
+	if code, body := ghEvent(t, h, secret, "issue_comment", comment); code != 202 || len(*launched) != 1 || len(replies) != 0 {
+		t.Fatalf("over budget: %d %s %q", code, body, replies)
 	}
-	if len(replies) != 1 || !strings.Contains(replies[0], "Not started") || !strings.Contains(replies[0], "budget") || strings.Contains(replies[0], "$") {
-		t.Fatalf("replies: %q", replies)
+	if got := notStartedReply(codeErr{429, "not started: this month's model spend ($2.00) has reached the $1.00 budget"}); !strings.Contains(got, "Not started") ||
+		!strings.Contains(got, "budget") || strings.Contains(got, "$") {
+		t.Fatalf("a refusal on the PR: %q", got)
 	}
 	if got := notStartedReply(fmt.Errorf("git: /Users/x/.prism/repos: boom")); strings.Contains(got, "/Users") {
 		t.Fatalf("an internal error on the PR: %s", got)
@@ -711,7 +714,7 @@ func TestResumeClaimedOnce(t *testing.T) {
 		t.Fatalf("a failed start kept the claim: resuming=%v by=%q", bad.resuming, bad.ResumedBy)
 	}
 	stop := &Review{ID: "acme-api-6-stopped", Status: "error", Stopped: true, Error: stoppedMsg, CreatedAt: time.Now().Format(time.RFC3339),
-		PR: PRInfo{Owner: "acme", Repo: "api", Number: 6, HeadSHA: "h1", URL: "https://github.com/acme/api/pull/6"}, Preset: &PresetInfo{Name: "quick"}}
+		PR: PRInfo{Owner: "acme", Repo: "api", Number: 6, HeadSHA: "h1", URL: "https://github.com/acme/api/pull/6", Title: "Add login"}, Preset: &PresetInfo{Name: "quick"}}
 	putReview(t, stop)
 	oldG := githubConnected
 	t.Cleanup(func() { githubConnected = oldG })
@@ -734,5 +737,100 @@ func TestResumeClaimedOnce(t *testing.T) {
 	if len(started) != 1 || stop.ResumedBy != started[0].ID {
 		t.Fatalf("%d resumes started (resumed_by %q)", len(started), stop.ResumedBy)
 	}
+	// the resume shows the pull request's title from the start, before it reads the pull request (Problems, lists)
+	if w, _ := getWork("review:" + started[0].ID); !strings.Contains(w.Title, "Add login") {
+		t.Fatalf("the resume's work title: %q", w.Title)
+	}
 	waitEnded(t, started[0])
+}
+
+// The verdict of a finding in an unchanged file cited code in a file that changed (its guard, its caller): the finding
+// is carried and verified again, not dropped (nobody reviews its own file again, and it was not listed as dropped).
+func TestRereviewStaleCitedRefRechecks(t *testing.T) {
+	testHome(t)
+	tree, mb2, head1, diff1, head2, diff2 := forcePushFixture(t)
+	prev, fs := forcePushBase(t, head1, diff1)
+	cited := Check{"yes", "b.js:5"}
+	fs["a"].Checks = &Checks{cited, cited, cited, cited}
+	prev.save()
+	vs := map[string][]Verdict{}
+	for _, f := range fs {
+		vs[verdictKey(f)] = []Verdict{{Reason: "real", Checks: f.Checks, Verdict: "confirmed", Confidence: 0.9}}
+	}
+	vb, _ := json.Marshal(vs)
+	os.WriteFile(filepath.Join(prev.dir(), "verdicts.json"), vb, 0o644)
+	var l claudeLog
+	l.stub(t, func(string) rawReview { return rawReview{Summary: "b changed", Risk: "low"} })
+	r := &Review{ID: "o-r-1-new", Status: "running", PR: PRInfo{Owner: "o", Repo: "r", Number: 1, HeadSHA: head2}}
+	if err := r.review(context.Background(), prInput{Tree: tree, MergeBase: mb2, DiffArgs: []string{mb2, "HEAD"}, DiffText: diff2}); err != nil {
+		t.Fatal(err)
+	}
+	got := byPath(r.Findings)
+	if len(got["a.js"]) != 1 {
+		t.Fatalf("the finding whose cited code changed vanished: %v", got)
+	}
+	a := got["a.js"][0]
+	if a.CarriedFrom != "o-r-1-prev" || a.Line != 18 || a.Status != "verified" || strings.Contains(a.VerifierReason, "Carried over") {
+		t.Errorf("carried finding: %+v", a)
+	}
+	if !strings.Contains(strings.Join(l.verified, "|"), "Bug in a") {
+		t.Errorf("it must be verified again: %v", l.verified)
+	}
+}
+
+// An earlier refutation is stale when its code may have changed since its head, judged in the right numbering: a
+// file-by-file re-review compares by file (its diff is from the merge base, not from that head), an ancestor
+// continuation compares lines only for a refutation from its base, and another engine's refutation never holds.
+// The reviewer's previous-runs text then says to check it again.
+func TestRefutedStaleNumbering(t *testing.T) {
+	added := "diff --git a/api/h.go b/api/h.go\n--- a/api/h.go\n+++ b/api/h.go\n@@ -95,2 +95,152 @@\n x\n" + strings.Repeat("+y\n", 150) + " x\n"
+	focus := parseDiff(added)
+	p := prevFinding{Review: "A", Status: "refuted", Head: "h1", Path: "api/h.go", Line: 120, Engine: "e1"}
+	carry := &contPlan{mode: modeCarry, base: &Review{ID: "A"}, baseHead: "h1", removed: map[string]bool{}}
+	if !refutedStale(p, "h2", "e1", carry, focus) {
+		t.Error("modeCarry: a refutation inside a block re-reviewed in its file was kept")
+	}
+	if refutedStale(p, "h2", "e1", carry, parseDiff(strings.ReplaceAll(added, "api/h.go", "api/other.go"))) {
+		t.Error("modeCarry: a refutation in a file nobody touched went stale")
+	}
+	if !refutedStale(p, "h2", "e1", &contPlan{mode: modeCarry, removed: map[string]bool{"api/h.go": true}}, parseDiff(strings.ReplaceAll(added, "api/h.go", "api/other.go"))) {
+		t.Error("modeCarry: a refutation in a removed file was kept")
+	}
+	anc := &contPlan{mode: modeAncestor, base: &Review{ID: "B"}, baseHead: "h1b"}
+	if !refutedStale(p, "h2", "e1", anc, parseDiff(strings.ReplaceAll(added, "api/h.go", "api/other.go"))) {
+		t.Error("modeAncestor: a refutation older than the base was kept on a diff from another head")
+	}
+	anc.base.ID = "A"
+	if refutedStale(p, "h2", "e1", anc, parseDiff(strings.ReplaceAll(added, "api/h.go", "api/other.go"))) {
+		t.Error("modeAncestor: the base's own untouched refutation went stale")
+	}
+	if !refutedStale(p, "h1", "e2", anc, nil) {
+		t.Error("another engine's refutation was kept")
+	}
+	if refutedStale(p, "h1", "e1", nil, nil) {
+		t.Error("a refutation at the same head by the same engine went stale")
+	}
+	prevText := "- [refuted] api/h.go:120 Nil deref (fp aaaaaaaaaaaa, review A)\n- [refuted] b.go:3 Other (fp bbbbbbbbbbbb, review A)\n"
+	got := markRefutedStale(prevText, "aaaaaaaaaaaa")
+	if !strings.Contains(got, "- [refuted earlier, code changed since: check again] api/h.go:120") || !strings.Contains(got, "- [refuted] b.go:3") {
+		t.Fatalf("previous text: %q", got)
+	}
+}
+
+// A finding a description edit refuted is carried into the next review, but the risk that review judges read the new
+// text: only a risk taken from the base is still from before the edit.
+func TestRereviewRiskAfterDescriptionEdit(t *testing.T) {
+	base := &Review{Risk: "medium", RiskBeforeEdit: true, Findings: []*Finding{{ID: "f1", Status: "refuted"}}}
+	cp := &contPlan{mode: modeCarry, snap: base}
+	for _, c := range []struct {
+		risk string
+		ran  bool
+		want bool
+	}{{"high", true, false}, {"medium", true, false}, {"low", true, true}, {"", false, true}} {
+		r := &Review{}
+		r.overviewLocked(rawReview{Risk: c.risk}, c.ran, cp, nil, nil)
+		if r.RiskBeforeEdit != c.want {
+			t.Errorf("risk %q (ran %v): before the edit %v, want %v", c.risk, c.ran, r.RiskBeforeEdit, c.want)
+		}
+	}
 }

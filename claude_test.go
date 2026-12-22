@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -46,7 +48,7 @@ func TestParseRateLimitKeepsBothWindows(t *testing.T) {
 	stream := line + "\n" + `{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}` + "\n" + `{"type":"result","subtype":"success","structured_output":{"a":1}}`
 	started := 0
 	res, got, _, _ := scanStream(strings.NewReader(stream), nil, ModelRun{Started: func() { started++ }})
-	if res == nil || got == nil || lastRateLimit().SevenDay != 0.81 || started != 1 {
+	if res == nil || got == nil || lastRL.Load().SevenDay != 0.81 || started != 1 { // (lastRateLimit drops it once resetsAt has passed)
 		t.Fatalf("scanStream: res=%v rl=%v started=%d", res, got, started)
 	}
 	if usageWarning(got) == "" || needsConfirm("", got) != "" || needsConfirm("", &RateLimit{SevenDay: 0.91}) == "" || needsConfirm("deep", nil) == "" {
@@ -63,6 +65,9 @@ func TestClaudeArgs(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("args missing %q: %s", want, joined)
 		}
+	}
+	if i := slices.Index(args, "--append-system-prompt"); i < 0 || args[i+1] != untrustedDataRule {
+		t.Errorf("the untrusted-data rule isn't in the system prompt: %s", joined)
 	}
 	if len(env) != 0 {
 		t.Errorf("safe mode needs no env: %v", env)
@@ -151,5 +156,68 @@ func TestInteractiveRunsCapped(t *testing.T) {
 	}
 	if len(interactiveRuns) != 0 {
 		t.Fatalf("%d slots still held", len(interactiveRuns))
+	}
+}
+
+// A blip retried in place gets only what is left of the run's money cap: a try that spent and then failed spent it.
+func TestClaudeRetryKeepsBudget(t *testing.T) {
+	dir := t.TempDir()
+	args := filepath.Join(dir, "args")
+	script := "#!/bin/sh\n[ \"$1\" = --help ] && exit 0\necho \"$@\" >> " + args + "\n" +
+		`echo '{"type":"result","is_error":true,"subtype":"error_during_execution","api_error_status":529,"result":"Overloaded","total_cost_usd":0.6}'` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":/usr/bin:/bin")
+	st := &RunStats{}
+	err := runClaudeReal(context.Background(), ModelRun{Prompt: "p", Dir: dir, MaxBudgetUSD: 1, Stats: st}, &struct{}{})
+	b, _ := os.ReadFile(args)
+	runs := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if errClass(err) != "max_budget" || len(runs) != 2 || !strings.Contains(runs[0], "--max-budget-usd 1.00") || !strings.Contains(runs[1], "--max-budget-usd 0.40") {
+		t.Fatalf("retries: %v\n%s", err, b)
+	}
+}
+
+// A required field sent as null is no answer: "checks": null must not pass the verdict schema (decide would read it as
+// an old verdict and take "confirmed" on trust).
+func TestValidAnswerRejectsNullRequired(t *testing.T) {
+	verdictSchema, err := normalizeSchema(verdictSchema) // as the loop hands it over
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := `{"reason":"looks right","checks":null,"verdict":"confirmed","confidence":0.9}`
+	if _, err := validAnswer(json.RawMessage(bad), verdictSchema); err == nil || !strings.Contains(err.Error(), "must not be null") {
+		t.Fatalf("null checks accepted: %v", err)
+	}
+	ok := `{"reason":"r","checks":{"present":{"answer":"yes","ref":"a.go:1"},"introduced":{"answer":"yes","ref":"a.go:1"},"reachable":{"answer":"yes","ref":"a.go:1"},"impact":{"answer":"yes","ref":"a.go:1"}},"verdict":"confirmed","confidence":0.9,"corrected_line":null}`
+	if _, err := validAnswer(json.RawMessage(ok), verdictSchema); err != nil {
+		t.Fatalf("a full verdict refused: %v", err)
+	}
+	unproven := strings.Replace(ok, `"impact":{"answer":"yes"`, `"impact":{"answer":"unproven"`, 1)
+	if _, err := validAnswer(json.RawMessage(unproven), verdictSchema); err != nil {
+		t.Fatalf("impact unproven refused: %v", err)
+	}
+	if _, err := validAnswer(json.RawMessage(strings.Replace(ok, `"answer":"yes"`, `"answer":"unproven"`, 1)), verdictSchema); err == nil {
+		t.Fatal("only impact may be unproven, present was accepted")
+	}
+}
+
+// On an API provider a hand-started model run is a goroutine and an HTTP call: no interactive cap, a fourth person
+// isn't turned away.
+func TestInteractiveCapOnlyForClaudeCode(t *testing.T) {
+	testHome(t)
+	if err := updateSettings(func(s *Settings) { s.Provider.Name = provAnthropic }); err != nil {
+		t.Fatal(err)
+	}
+	var rel []func()
+	for i := range maxInteractiveRuns + 2 {
+		r, err := startInteractive()
+		if err != nil {
+			t.Fatalf("run %d refused: %v", i+1, err)
+		}
+		rel = append(rel, r)
+	}
+	for _, r := range rel {
+		r()
 	}
 }
