@@ -437,6 +437,8 @@ const ICON = {
   home: ic('<path d="M2.5 7 8 2.5 13.5 7v6.5h-3.5v-4h-4v4H2.5z"/>'),
   refresh: ic('<path d="M13 8a5 5 0 1 1-1.46-3.54M13 2.5v3h-3"/>'),
   send: ic('<path d="M8 13V3.5M3.75 7.5 8 3.25l4.25 4.25"/>'),
+  single: ic('<rect x="2.5" y="4" width="11" height="8" rx="1"/><path d="M5 7h6M5 9.5h3.5"/>'),
+  cards: ic('<rect x="2.5" y="2.5" width="11" height="3" rx=".75"/><rect x="2.5" y="6.75" width="11" height="3" rx=".75"/><rect x="2.5" y="11" width="11" height="3" rx=".75"/>'),
   list: ic('<path d="M6 4h7.5M6 8h7.5M6 12h7.5M2.5 4h.5M2.5 8h.5M2.5 12h.5"/>'),
   inbox: ic('<path d="M2.5 9.5 4 3.5h8l1.5 6v3a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/><path d="M2.5 9.5h3.2l.8 1.5h3l.8-1.5h3.2"/>'),
   repo: ic('<path d="M3.5 12.5v-9a1 1 0 0 1 1-1h8v9h-8a1 1 0 0 0-1 1 1 1 0 0 0 1 1h8"/>'),
@@ -958,8 +960,8 @@ function openNewReview({ url = '', depth } = {}) {
 const KEYS = [
   ['General', [[[`${MOD}K`], 'Command palette'], [['N'], 'New review'], [['/'], 'Filter the list'], ...PAGES.map(([, , , l, k]) => [['G', k], `Go to ${l}`]), [['['], 'Collapse or expand the sidebar'], [['?'], 'Keyboard shortcuts'], [['Esc'], 'Close a dialog, menu or the drawer']]],
   ['Chat', [[['C'], 'Open or close the chat (a review, a repository, the map, the learnings)'], [['Enter'], 'Send'], [['Shift', 'Enter'], 'New line'], [['Esc'], 'Close the chat, from inside it'], [['←', '→'], 'Resize, on its left edge']]],
-  ['Review', [[['1', '2', '3'], 'Switch tabs'], [['←', '→'], 'Previous or next finding'], [['P'], 'Post this finding'], [['S'], 'Skip it'], [['E'], 'Edit the comment'], [['D'], 'Bypass it']]],
-  ['Files changed and All on one page', [[['J', 'K'], 'Next or previous comment'], [['X'], 'Include or leave out'], [['E'], 'Edit'], [['A'], 'Ask about this in the chat'], [['D'], 'Bypass']]],
+  ['Review', [[['1', '2', '3', '4'], 'Switch tabs'], [['←', '→'], 'Previous or next finding'], [['P'], 'Post this finding'], [['S'], 'Skip it'], [['E'], 'Edit the comment'], [['D'], 'Bypass it']]],
+  ['Files changed and List', [[['J', 'K'], 'Next or previous comment'], [['X'], 'Include or leave out'], [['E'], 'Edit'], [['A'], 'Ask about this in the chat'], [['D'], 'Bypass']]],
   ['Explainer graph', [[['+', '−', '0'], 'Zoom in, zoom out, reset'], [['Enter'], 'Inspect the node'], [['Esc'], 'Deselect']]],
   ['Learnings', [[[`${MOD}S`], 'Save']]],
 ];
@@ -4280,15 +4282,14 @@ function convHTML(r, f) {
 }
 
 // Whether what this pull request taught is learned: only a merge into the repository's main branch teaches prism.
-function learnNote(r) {
-  if (r.learn_note) return `<div class="rv-learn">${banner('warning', esc(r.learn_note))}</div>`;
-  const n = r.held_lessons || 0;
-  if (!n || prClosed(r)) return '';
-  return `<div class="rv-learn">${banner('info', `${plural(n, 'lesson')} from this PR ${n === 1 ? 'waits' : 'wait'} until it merges into <span class="mono">${esc(r.main_branch || 'the main branch')}</span>: prism learns only from pull requests merged into the main branch.<div id="rv-held"></div>`)}</div>`;
+// The Learnings tab: why lessons were dropped, those waiting for the merge, and what the pull request taught.
+function learnedTab(r) {
+  const n = prClosed(r) ? 0 : r.held_lessons || 0;
+  return `${r.learn_note ? banner('warning', esc(r.learn_note)) : ''}${n ? `<section class="lrn"><h3>Waiting for the merge</h3><p class="help">${plural(n, 'lesson')} from this PR ${n === 1 ? 'waits' : 'wait'} until it merges into <span class="mono">${esc(r.main_branch || 'the main branch')}</span>: prism learns only from pull requests merged into the main branch.</p><div id="rv-held"></div></section>` : ''}<div id="rv-learned" aria-busy="true"><p class="muted">Loading…</p></div>`;
 }
 
-// What a pull request taught prism (hook_learned.go): the lessons waiting for its merge, listed in the banner above,
-// and the "Learned from this PR" panel with the others: where each came from, what happened, the rule and its Undo.
+// What a pull request taught prism (hook_learned.go): the lessons waiting for its merge, and
+// "Learned from this PR" with the others: where each came from, what happened, the rule and its Undo.
 const LEARNED_OUT = { rule: ['Added as a rule', 'green'], admin: ['Waiting for an admin', 'amber'], dropped: ['Dropped', ''], removed: ['Removed since', ''], changed: ['Changed a rule', 'green'], held: ['Waits for the merge', ''], asked: ['Asked on the PR', 'amber'], confirmed: ['Confirmed, waits for the merge', 'green'], asking: ['Asking the PR’s people', 'amber'], signal: ['Signal only', ''] };
 const learnedLink = (repo, num) => `#/learned/${repoPath(repo)}/${num}`;
 // "#12, #40" (another repository's as owner/name#12), each to what that pull request taught
@@ -4299,8 +4300,9 @@ function learnedItemHTML(it, d, admin) {
   const [label, cls] = LEARNED_OUT[it.outcome] || [it.outcome, ''];
   const acts = [it.rule_key && `<a href="#/learnings/${repoPath(d.repo)}?rule=${enc(it.rule_key)}">See the rule</a>`,
     it.rule_key && admin && `<button class="btn quiet sm" type="button" data-undo="${esc(it.rule_key)}">Undo</button>`].filter(Boolean).join('');
-  return `<li><div><span class="pill${cls ? ` ${cls}` : ''}">${esc(label)}</span> ${inline(esc(it.rule || it.lesson || it.finding || ''))}</div>
-    <div class="sub muted">${esc(it.from)}${it.why ? ` · ${esc(it.why)}` : ''}</div>${acts ? `<div class="lrn-a">${acts}</div>` : ''}</li>`;
+  const plain = it.outcome === 'held'; // listed under "Waiting for the merge", which says it
+  return `<li><div>${plain ? '' : `<span class="pill${cls ? ` ${cls}` : ''}">${esc(label)}</span> `}${inline(esc(it.rule || it.lesson || it.finding || ''))}</div>
+    <div class="sub muted">${esc(it.from)}${it.why && !plain ? ` · ${esc(it.why)}` : ''}</div>${acts ? `<div class="lrn-a">${acts}</div>` : ''}</li>`;
 }
 // learnedInto draws the panel into el; again() reads it again after an Undo
 function learnedInto(el, d, admin, again) {
@@ -4314,14 +4316,17 @@ function learnedInto(el, d, admin, again) {
 }
 function learnedPanel(r) {
   Promise.all([api(`/api/reviews/${enc(r.id)}/learned`, { quiet: true }), ME_P]).then(([d, me]) => {
-    const el = $('#rv-learned', app), heldEl = $('#rv-held', app);
-    if (!el) return;
+    const el = $('#rv-learned', app), heldEl = $('#rv-held', app), tab = $('.tabs a[data-tab="learned"]', app);
+    if (!el || current?.id !== r.id) return;
     const held = d.items.filter((it) => it.waits);
     if (heldEl) heldEl.innerHTML = held.length ? `<ul class="lrn-l">${held.map((it) => learnedItemHTML(it, d, false)).join('')}</ul>` : '';
     learnedInto(el, d, me.error ? true : !!me.admin, () => learnedPanel(r));
-    if (location.hash.endsWith('/learned') && el.innerHTML) el.scrollIntoView({ block: 'start' });
-  }, () => {});
+    el.removeAttribute('aria-busy');
+    if (!el.innerHTML && !heldEl && !r.learn_note) el.innerHTML = LEARNED_NONE();
+    if (tab) tab.innerHTML = `Learnings${d.items.length ? ` <span class="num cnt">${num(d.items.length)}</span>` : ''}`;
+  }, (e) => { const el = $('#rv-learned', app); if (el && current?.id === r.id) { el.removeAttribute('aria-busy'); el.innerHTML = loadError('what this pull request taught', e); } });
 }
+const LEARNED_NONE = () => emptyState({ icon: 'book', title: 'Nothing learned from this PR yet', text: 'Lessons from replies, Bypass notes and the team’s resolved discussions show here once they are decided.' });
 // A pull request's lessons on their own: its review page when it has one, else just the panel.
 async function viewLearned(repo, num) {
   const my = NAV, head = pageHeader({ title: `What #${num} taught prism`, meta: [`<span class="mono">${esc(repo)}</span>`] });
@@ -4331,7 +4336,7 @@ async function viewLearned(repo, num) {
   if (d.review_id) { location.replace(`#/reviews/${enc(d.review_id)}/learned`); return; }
   mount(head + '<div class="rv-learn" id="rv-learned"></div>');
   learnedInto($('#rv-learned', app), d, me.error ? true : !!me.admin, () => viewLearned(repo, num));
-  if (!$('#rv-learned', app).innerHTML) $('#rv-learned', app).innerHTML = emptyState({ icon: 'book', title: 'Nothing learned from this PR yet', text: 'Lessons from replies, Bypass notes and the team’s resolved discussions show here once they are decided.' });
+  if (!$('#rv-learned', app).innerHTML) $('#rv-learned', app).innerHTML = LEARNED_NONE();
 }
 
 // ----- Other repositories (xrepo.go): what a review says about each other repository a change reaches -----
@@ -4605,16 +4610,16 @@ function renderReview(r, tab, showAt = false) {
   const tabs = [['findings', 'Review', '']];
   if (!(failed && !r.files.length)) tabs.push(['files', 'Files changed', r.files.length]);
   if (!(failed && !r.explainer)) tabs.push(['explainer', 'Explainer', '']);
+  tabs.push(['learned', 'Learnings', prClosed(r) ? '' : r.held_lessons || '']); // learnedPanel counts them all once read
 
-  mount(reviewHeader(r) + continuedNote(r) + learnNote(r) + guidedNote(r) + prChangeNote(r) + '<div class="rv-learn" id="rv-fol"></div><div class="rv-learn" id="rv-learned"></div>' + `<div class="tabs">
+  mount(reviewHeader(r) + continuedNote(r) + guidedNote(r) + prChangeNote(r) + '<div class="rv-learn" id="rv-fol"></div>' + `<div class="tabs">
       <nav aria-label="Review sections">${tabs.map(([k, l, n]) => `<a href="${base}/${k}" data-tab="${k}">${l}${n !== '' ? ` <span class="num cnt">${n}</span>` : ''}</a>`).join('')}</nav>
-      <div class="tabs-r">${r.submitted ? '<button class="btn sm" type="button" id="gh-sync" title="Checks replies, resolved conversations and fixes. To review new code, use Review latest code.">Sync comments</button>' : ''}<button class="btn sm" type="button" id="rerun" title="Gets the newest commits and reviews them. Comments already posted are not posted again.">${ICON.refresh}Review latest code</button>${failed || !items.length ? '' : `<button class="prog" type="button" id="prog" title="Go to the submit step"><span id="prog-t"></span><span class="bar" aria-hidden="true"><i id="prog-f"></i></span></button>`}</div>
+      <div class="tabs-r">${r.submitted ? `<button class="btn sm" type="button" id="gh-sync" aria-label="Sync comments" title="Sync comments: checks replies, resolved conversations and fixes. To review new code, use Review latest code.">${ICON.chat}<span class="lb">Sync comments</span></button>` : ''}<button class="btn sm" type="button" id="rerun" aria-label="Review latest code" title="Review latest code: gets the newest commits and reviews them. Comments already posted are not posted again.">${ICON.refresh}<span class="lb">Review latest code</span></button>${failed || !items.length ? '' : `<button class="prog" type="button" id="prog" title="Go to the submit step"><span id="prog-t"></span><span class="bar" aria-hidden="true"><i id="prog-f"></i></span></button>`}</div>
     </div>
     <div id="panes"></div>`);
   const panesEl = $('#panes', app);
   wireReviewHeader(r);
   followNote(r);
-  learnedPanel(r);
   const rerun = () => openNewReview({ url: r.input_url || r.pr.url, depth: r.depth || r.preset?.name });
   $('#rerun', app).onclick = rerun;
   const again = $('#rv-base-again', app);
@@ -4872,7 +4877,7 @@ function renderReview(r, tab, showAt = false) {
     // what people did on the pull request to prism's summary comment and its reviews (hook_prism_own.go)
     const who = (n) => esc(n.by || 'Someone');
     const prOwn = `${r.summary_gone ? banner('info', `${who(r.summary_gone)} deleted prism’s summary comment on the pull request. prism posts a new one when it reviews a new push. ${r.stale ? `A newer review of this pull request posts it${r.newer ? `: <a href="#/reviews/${enc(r.newer)}">open the newer review</a>` : ''}.` : '<button class="btn sm" type="button" data-post-summary>Post summary</button>'}`) : ''}${r.summary_edited && !r.summary_gone ? banner('info', `${who(r.summary_edited)} edited prism’s summary comment. prism’s next update replaces it and says a person edited it.`) : ''}${(r.review_edits || []).map((e) => banner('info', `${who(e)} edited prism’s review on the pull request. prism keeps their text.<details><summary>Their text</summary><div class="md">${md(e.body || '')}</div></details>`)).join('')}`;
-    const viewSeg = N ? `<div class="tri-view"><div class="seg" role="radiogroup" aria-label="Show findings">${[['steps', 'One at a time'], ['list', 'All on one page']].map(([v, l]) => `<label><input type="radio" name="rvview" value="${v}"${(listView ? 'list' : 'steps') === v ? ' checked' : ''}><span>${l}</span></label>`).join('')}</div></div>` : '';
+    const viewSeg = N ? `<div class="tri-view"><div class="seg" role="radiogroup" aria-label="Show findings">${[['steps', 'One by one', ICON.single], ['list', 'List', ICON.cards]].map(([v, l, i]) => `<label title="${v === 'list' ? 'All findings on one page' : 'One finding at a time'}"><input type="radio" name="rvview" value="${v}"${(listView ? 'list' : 'steps') === v ? ' checked' : ''}><span>${i}${l}</span></label>`).join('')}</div></div>` : '';
     pane.innerHTML = `<div class="tri"><div class="tri-main">${held}${prOwn}${r.usage_warning ? banner('warning', esc(r.usage_warning)) : ''}${viewSeg}${about}${xrSection(r)}${listView ? '<div class="tri-all"></div>' : ''}<div id="tri-step"></div></div>${side}</div>`;
     wireSameChange(pane, r);
     const ps = $('[data-post-summary]', pane);
@@ -5206,7 +5211,7 @@ function renderReview(r, tab, showAt = false) {
     const ae = document.activeElement;
     if (/INPUT|TEXTAREA|SELECT/.test(ae?.tagName) || ae?.closest('.canvas, #menu') || $('#menu').matches(':popover-open') || e.metaKey || e.ctrlKey || e.altKey || $('dialog[open]')) return;
     if (curTab === 'findings' && triageKey && triageKey(e)) return;
-    const i = '123'.indexOf(e.key);
+    const i = '1234'.indexOf(e.key);
     if (e.key.length === 1 && i >= 0 && tabs[i]) { location.hash = `${base}/${tabs[i][0]}`; return; }
     if (e.key === 'j' || e.key === 'k') {
       const ts = $$('.cmt-title', panes[curTab]).filter((t) => t.offsetParent);
@@ -5227,6 +5232,11 @@ function renderReview(r, tab, showAt = false) {
   addEventListener('keydown', keys);
   current = { id: r.id, show };
   cleanup = () => { removeEventListener('keydown', keys); cleanupFiles(); };
+  // drawn before it is opened: its count shows on the tab
+  panes.learned = document.createElement('div');
+  panes.learned.className = 'pane pane-learned'; panes.learned.hidden = true; panes.learned.innerHTML = learnedTab(r);
+  panesEl.append(panes.learned);
+  learnedPanel(r);
   show(tab || 'findings');
   counts();
   return drawn;
@@ -5903,7 +5913,7 @@ function seqSVG(src) {
     else if ((m = l.match(/^(\w+)\s*(-->>|->>|--x|-x|-->|->|--\)|-\))\s*[+-]?(\w+)\s*:\s*(.*)$/))) { part(m[1]); part(m[3]); rows.push({ t: 'msg', from: m[1], to: m[3], dashed: m[2].startsWith('--'), text: m[4] }); }
     else if ((m = l.match(/^Note\s+(over|left of|right of)\s+(\w+)(?:,(\w+))?\s*:\s*(.+)$/i))) { part(m[2]); if (m[3]) part(m[3]); rows.push({ t: 'note', a: m[2], b: m[3] || m[2], side: m[1], text: m[4] }); }
     else if ((m = l.match(/^(alt|opt|loop|par|critical|break)\b\s*(.*)$/))) rows.push({ t: 'open', kind: m[1], text: m[2] });
-    else if ((m = l.match(/^(else|and)\b\s*(.*)$/))) rows.push({ t: 'else', text: m[2] });
+    else if ((m = l.match(/^(else|and|option)\b\s*(.*)$/))) rows.push({ t: 'else', text: m[2] });
     else if (l === 'end') rows.push({ t: 'end' });
   }
   if (!parts.length) return '<p class="muted">This diagram couldn’t be drawn.</p>';

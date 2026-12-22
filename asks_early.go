@@ -3,7 +3,8 @@ package main
 // Asking about a lesson in prism's own reply, before the merge (asks.go has the rules for the answers). When prism
 // agrees with a person's reply and has a lesson to hold, the question goes in that same comment, while the person is
 // still there (reply.go doThreadJob): prism's answer, "Remember this for future reviews?", the lesson and the ways to
-// answer. It is an ordinary ask (lesson_asks) with Early set, asked while its lesson is still held for the merge:
+// answer. When people replied and resolved the thread before prism answered, its comment is the question alone, under
+// one line (teamDecided), in the thread they resolved; nothing is posted when their reply has no lesson. It is an ordinary ask (lesson_asks) with Early set, asked while its lesson is still held for the merge:
 //
 //   - Order: the lesson is held, the ask's row is written (state posting, with prism's answer in it), then the comment
 //     is posted and the ask is "asking". A job that stopped in between finds its row again (askForReply): it posts
@@ -33,6 +34,9 @@ import (
 
 // askHeading opens the question in prism's reply. answerOnly reads the answer above it back.
 const askHeading = "**Remember this for future reviews?**"
+
+// teamDecided stands above the question when people resolved the thread themselves: prism has no answer to give there.
+const teamDecided = "Noted: the team decided this isn’t a problem here."
 
 // askBeforeMerge is waitsMerge in SQL: an ask made in prism's reply whose pull request hasn't merged yet.
 const askBeforeMerge = `(coalesce((body->>'early')::boolean, false) AND coalesce(body->>'merged_at', '') = '')`
@@ -218,6 +222,12 @@ func askForReply(o, n string, num int, fp string, h *ghThreadComment) *lessonAsk
 		repoKey(o, n), num, fp, h.DatabaseID, h.EditedAt)
 }
 
+// askForFinding is the question open before the merge about finding fp, whichever reply it came from: a finding a
+// re-review carried over, or a job run again after a stop, doesn't ask a second time.
+func askForFinding(o, n string, num int, fp string) *lessonAsk {
+	return askWhere(`repo = $1 AND number = $2 AND body->>'fp' = $3 AND state IN ('queued', 'posting', 'asking', 'admin', 'waiting') AND `+askBeforeMerge, repoKey(o, n), num, fp)
+}
+
 // askOnComment is the question still open in prism's comment id, before the merge.
 func askOnComment(o, n string, num int, id int64) *lessonAsk {
 	a := askWhere(`repo = $1 AND number = $2 AND comment_id = $3 AND `+askBeforeMerge, repoKey(o, n), num, id)
@@ -272,7 +282,8 @@ func newReplyAsk(j *threadJob, f *Finding, lesson, by, answer string, h *ghThrea
 	first := j.Thread.Comments.Nodes[0]
 	a.TopID, a.ThreadURL = first.DatabaseID, first.URL
 	// not the key a question at the merge would have: a comment a person took the question out of is never taken for it
-	a.Key = hashID(fmt.Sprintf("askreply|%s|%d|%d|%d|%s", repoKey(o, n), num, held, h.DatabaseID, h.EditedAt))[:12]
+	// (nor is one that ended when the thread was reopened, when the same reply teaches the lesson again: hence the time)
+	a.Key = hashID(fmt.Sprintf("askreply|%s|%d|%d|%d|%s|%d", repoKey(o, n), num, held, h.DatabaseID, h.EditedAt, time.Now().UnixNano()))[:12]
 	if on != 0 {
 		// people may have reacted to the answer it was before: nothing counts until the question is on it (postReword)
 		dbExec(`UPDATE lesson_asks SET comment_id = 0 WHERE repo = $1 AND number = $2 AND comment_id = $3`, repoKey(o, n), num, on)

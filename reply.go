@@ -432,6 +432,8 @@ func doThreadJob(j *threadJob) error {
 	var ask *lessonAsk
 	if j.Kind == "reply" && h != nil && !edited {
 		ask = askForReply(j.Owner, j.Name, j.Num, j.FP, h)
+	} else if j.Kind == "lesson" && h != nil { // whatever reply it came from: one open question per finding
+		ask = askForFinding(j.Owner, j.Name, j.Num, j.FP)
 	}
 	resumed := ask != nil
 	// a stop after the reply was posted and before the conversation was saved: that reply is in the thread, so the job
@@ -556,6 +558,19 @@ func doThreadJob(j *threadJob) error {
 		}
 		if learn(); strings.TrimSpace(out.Lesson) != "" {
 			question(answerText(out.Reply), 0)
+		}
+	}
+	// People replied and resolved the thread themselves: prism says nothing about the finding, but a lesson in their reply
+	// is asked about right here (asks_early.go), while they are still there. The thread stays resolved.
+	if j.Kind == "lesson" && h != nil && top != 0 && pt.State == "OPEN" {
+		if !resumed {
+			learn()
+			question(teamDecided, 0)
+		}
+		if ask != nil {
+			if _, err = postReplyAsk(ask.ID, raw, me); err != nil {
+				return fmt.Errorf("asking about the lesson: %w", err)
+			}
 		}
 	}
 	if post {

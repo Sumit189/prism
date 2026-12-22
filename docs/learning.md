@@ -13,8 +13,10 @@ branch on GitHub. prism still reviews pull requests into any branch, but what it
   and applied when it merges into the main branch (a rule, or a proposal in the learnings chat, as below).
 - **The PR's people confirm them on GitHub, in the same thread.** When prism agrees with a reply and learns
   something from it, its answer ends with the question: "**Remember this for future reviews?** > … 👍 yes · 👎 no ·
-  reply with a correction, or `@<your app> keep` / `@<your app> drop`". One comment, not two. People can answer from
-  then on, before or after the merge, also when prism has resolved the thread. A 👍 keeps the lesson, a 👎 drops it, a
+  reply with a correction, or `@<your app> keep` / `@<your app> drop`". One comment, not two. When people reply
+  and resolve the thread themselves before prism answers, it asks there too, if their reply has a lesson in it: the
+  thread stays resolved, and a thread resolved without a reply gets nothing. People can answer from
+  then on, before or after the merge, also in a resolved thread. A 👍 keeps the lesson, a 👎 drops it, a
   reply corrects it (prism posts the update and waits for a 👍), and people who disagree leave it to an admin.
 - **Who can answer:** people who can write to the repository, and the pull request's reviewers: anyone requested as a
   reviewer, and anyone who submitted a review. On a public repository, where any stranger can submit a review, a
@@ -27,17 +29,17 @@ branch on GitHub. prism still reviews pull requests into any branch, but what it
   into the main branch; then it is applied with no second question. A 👎 drops it at once (an admin can restore it). A 👎 after
   someone's yes still counts until the merge: an admin decides.
   If the reply it came from is edited, the question changes with it and earlier answers stop counting.
-- **At the merge**, prism asks only about lessons it hasn't asked about (a thread people resolved without prism
-  answering, a lesson from the review chat): in the lesson's thread, or one numbered comment for the rest. A question
+- **At the merge**, prism asks only about lessons it hasn't asked about (a lesson from the review chat, one
+  learned while asking was off): in the lesson's thread, or one numbered comment for the rest. A question
   nobody has answered waits 7 days from the merge, then goes to an admin on the Learnings page (or is applied, with
   "Apply learnings automatically"). Lessons about security, data or high-severity bugs still need an admin after a 👍.
 - "Ask the PR's people to confirm lessons on GitHub" is on by default per repository. With posting held for a person,
   prism's answers carry no question: after the merge the questions wait on the Learnings page for you to send.
-- When it closes without merging, or merges into another branch, the held lessons are dropped and the review page
-  says why ("Lessons from this PR weren't learned: it was merged into release/1.2, not main."). Reopening a closed
+- When it closes without merging, or merges into another branch, the held lessons are dropped and the Learnings
+  tab says why ("Lessons from this PR weren't learned: it was merged into release/1.2, not main."). Reopening a closed
   pull request holds them again.
-- **See what a pull request taught.** Its review page lists the lessons waiting for the merge under the banner, and
-  "Learned from this PR" lists the rest: where each came from (a reply on prism's finding, a Bypass note, the
+- **See what a pull request taught.** Its review page has a **Learnings** tab: the lessons waiting for the merge, and
+  "Learned from this PR" with the rest: where each came from (a reply on prism's finding, a Bypass note, the
   learnings chat, the team's resolved discussions read at merge, an answer to prism's question on the PR, or a
   dismissal counted as a signal only), what happened (added as a rule, waiting for an admin, dropped and why), a link
   to the rule, and **Undo** for an admin (the version history on the Learnings page can bring it back). On the

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,6 +25,8 @@ type earlyEnv struct {
 	edited   map[int64]string // comment id -> lastEditedAt
 	gone     map[int64]bool
 	isRes    bool
+	resBy    string // who resolved it; "" for prism
+	state    string // the pull request's state on GitHub; "" for OPEN
 }
 
 const (
@@ -59,7 +62,7 @@ func newEarly(t *testing.T) *earlyEnv {
 		if e.isRes { // by prism
 			th.ResolvedBy = &struct {
 				Login string `json:"login"`
-			}{"prism-bot"}
+			}{cmp.Or(e.resBy, "prism-bot")}
 		}
 		first := ghThreadComment{DatabaseID: topA, URL: "https://github.com/acme/api/pull/7#discussion_r100", Body: "A finding.\n\n<!-- prism:fp=" + fpA + " sev=low cat=bug conf=0.90 -->"}
 		first.Author.Login = "prism-bot"
@@ -72,7 +75,7 @@ func newEarly(t *testing.T) *earlyEnv {
 			x.Author.Login = c.User.Login
 			th.Comments.Nodes = append(th.Comments.Nodes, x)
 		}
-		return prThreads{State: "OPEN", HeadSHA: "h1", Base: "main", Threads: []ghThread{th}}, nil
+		return prThreads{State: cmp.Or(e.state, "OPEN"), HeadSHA: "h1", Base: "main", Threads: []ghThread{th}}, nil
 	}
 	e.rv = &Review{ID: "early1", Status: "done", Submitted: &Submitted{URL: "u"}, CreatedAt: time.Now().Format(time.RFC3339),
 		PR: PRInfo{Owner: "acme", Repo: "api", Number: 7, Author: "author", Title: "Billing fixes", HeadSHA: "h1"},
@@ -1418,4 +1421,129 @@ func TestEarlySaysWhatHappens(t *testing.T) {
 	if !viewAsk(e.one()).NeverMerged {
 		t.Fatal("Restore is offered where it can only fail")
 	}
+}
+
+// settle has dev reply and resolve the thread before prism answers, and runs the job the watcher queues for it.
+func (e *earlyEnv) settle(reply string) error {
+	e.t.Helper()
+	if reply != "" {
+		e.gh.say(topA, "dev", "MEMBER", reply)
+	}
+	e.isRes, e.resBy = true, "dev"
+	return e.lessonJob()
+}
+
+func (e *earlyEnv) lessonJob() error {
+	return runThreadJob(threadJob{Me: "prism-bot", Review: "early1", FP: fpA, Kind: "lesson", Owner: "acme", Name: "api", Num: 7, Head: "h1"})
+}
+
+const teamLesson = `{"verdict":"none","reply":"","lesson":"` + lessonA + `"}`
+
+// People reply and resolve the thread themselves, before prism answers: the question goes there at once, the thread
+// stays as they left it, a yes is used at the merge, and the merge doesn't ask again.
+func TestEarlyResolvedByTheTeam(t *testing.T) {
+	e := newEarly(t)
+	e.answer = teamLesson
+	if err := e.settle("parseMoney rounds before this."); err != nil {
+		t.Fatal(err)
+	}
+	a := e.one()
+	if p := e.gh.posted(); strings.Join(p, ",") != "reply:100" || a.State != askAsking || !a.Early || e.learned() != "asked" || len(e.resolved) != 0 || !e.isRes {
+		t.Fatalf("%v %+v learned %s, resolved %v", p, a, e.learned(), e.resolved)
+	}
+	b := e.gh.body(a.CommentID)
+	wantIn(t, "the question", b, teamDecided+"\n\n"+askHeading+"\n\n> Money in billing/", "👍 yes · 👎 no")
+	if e.rv.Findings[0].Outcome != "disputed" {
+		t.Fatalf("the question settled the finding: %s", e.rv.Findings[0].Outcome)
+	}
+	// queued again (another check, or a re-review that carried the finding over and doesn't know of it): nothing more
+	e.lessonJob()
+	e.rv.mu.Lock()
+	e.rv.Findings[0].Talk = nil
+	e.rv.mu.Unlock()
+	if err := e.lessonJob(); err != nil || len(e.gh.posted()) != 1 || e.runs != 1 || e.learned() != "asked" {
+		t.Fatalf("again: %v %v, %d runs, %s", err, e.gh.posted(), e.runs, e.learned())
+	}
+	e.gh.react(a.CommentID, "maint", "+1")
+	askPass()
+	if e.one().State != askWaiting || rulesOf("acme", "api") != "" {
+		t.Fatalf("confirmed: %+v %q", e.one(), rulesOf("acme", "api"))
+	}
+	e.merge("main")
+	askPass()
+	if e.one().State != askConfirmed || len(e.gh.posted()) != 1 || !strings.Contains(rulesOf("acme", "api"), "parseMoney()") {
+		t.Fatalf("merged: %+v %v %q", e.one(), e.gh.posted(), rulesOf("acme", "api"))
+	}
+}
+
+// Nothing is posted without a reply, without a lesson, for someone who can't write, when asking is off or posting is
+// held, or once the pull request is no longer open.
+func TestEarlyResolvedByTheTeamQuiet(t *testing.T) {
+	for name, c := range map[string]struct {
+		reply, answer, by, state, learned string
+		set                               func(*Settings)
+	}{
+		"no reply":     {answer: teamLesson},
+		"no lesson":    {reply: "ok", answer: `{"verdict":"none","reply":"","lesson":""}`, learned: "none"},
+		"can't write":  {reply: "It's fine.", answer: teamLesson, by: "stranger", learned: "none"},
+		"asking off":   {reply: "It's fine.", answer: teamLesson, learned: "held", set: func(s *Settings) { s.Repos[0].AskLessons = false }},
+		"posting held": {reply: "It's fine.", answer: teamLesson, learned: "held", set: func(s *Settings) { s.Repos[0].Hold = true }},
+		"closed":       {reply: "It's fine.", answer: teamLesson, state: "CLOSED", learned: "held"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEarly(t)
+			e.answer, e.state = c.answer, c.state
+			if c.set != nil {
+				updateSettings(c.set)
+			}
+			if c.reply != "" {
+				e.gh.say(topA, "dev", "MEMBER", c.reply)
+			}
+			e.isRes, e.resBy = true, cmp.Or(c.by, "dev")
+			if err := e.lessonJob(); err != nil {
+				t.Fatal(err)
+			}
+			got := ""
+			if e.rv.Findings[0].Talk != nil {
+				got = e.learned()
+			}
+			if len(e.gh.posted()) != 0 || len(asksOf(t)) != 0 || got != c.learned {
+				t.Fatalf("posted %v, asks %v, learned %q", e.gh.posted(), asksOf(t), got)
+			}
+		})
+	}
+}
+
+// Restarts and reopening: a failed or lost post never asks twice; a thread reopened ends the question, and resolved
+// again with the same reply asks anew, not with the comment that says it ended.
+func TestEarlyResolvedByTheTeamAgain(t *testing.T) {
+	e := newEarly(t)
+	e.answer = teamLesson
+	e.gh.postErr = 502
+	if e.settle("parseMoney rounds before this.") == nil {
+		t.Fatal("a failed post wasn't a failure")
+	}
+	e.gh.postErr, e.gh.lost = 0, true
+	if err := e.lessonJob(); err != nil {
+		t.Fatal(err)
+	}
+	askPass()
+	a := e.one()
+	if len(e.gh.posted()) != 1 || e.runs != 1 || a.State != askAsking || a.CommentID == 0 {
+		t.Fatalf("retried: %v, %d runs, %+v", e.gh.posted(), e.runs, a)
+	}
+	b, _ := json.Marshal(map[string]any{"action": "unresolved", "repository": map[string]any{"full_name": "acme/api"},
+		"pull_request": map[string]any{"number": 7, "state": "open", "head": map[string]any{"sha": "h1"}},
+		"thread":       map[string]any{"node_id": "TA", "comments": []map[string]any{{"id": topA}}}, "sender": map[string]any{"login": "dev", "type": "User"}})
+	ghEvent(t, e.h, e.secret, "pull_request_review_thread", string(b))
+	wantIn(t, "the comment", e.gh.body(a.CommentID), "**Not learned:** the thread was unresolved.")
+	e.gh.lost = false
+	if err := e.settle(""); err != nil {
+		t.Fatal(err)
+	}
+	again := e.one()
+	if len(e.gh.posted()) != 2 || again.CommentID == a.CommentID || again.State != askAsking || e.learned() != "asked" {
+		t.Fatalf("resolved again: %v %+v %s", e.gh.posted(), again, e.learned())
+	}
+	wantIn(t, "the new question", e.gh.body(again.CommentID), "👍 yes")
 }
