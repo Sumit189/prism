@@ -245,29 +245,85 @@ func keepAsked(rv *Review, j threadJob, a *lessonAsk, h *ghThreadComment, from [
 	if a.ReviewID != rv.ID {
 		from = nil
 	}
+	keepLesson(rv, j.FP, h, a.Lesson, a.By, learned, from)
+	if a.State != askPosting || !a.waitsMerge() {
+		return
+	}
+	if !a.Team { // prism's own answer never got onto GitHub, and people settled the thread without it
+		if x, lk := lockAsk(a.ID); x != nil {
+			if x.State == askPosting && x.CommentID == 0 && x.waitsMerge() {
+				x.Team = true
+				saveAskLogged(x)
+			}
+			lk.Unlock()
+		}
+	}
+	postAsks(j.Owner, j.Name, j.Num)
+}
+
+// keepLesson writes what became of the lesson in a thread people resolved, h their last reply, onto rv's finding fp.
+func keepLesson(rv *Review, fp string, h *ghThreadComment, lesson, by, learned string, from []int64) {
+	editTalk(rv, fp, func(t *Talk) {
+		t.Lesson, t.LessonBy, t.LessonFrom, t.Learned = lesson, by, from, learned
+		t.HandledAt, t.HandledID, t.HandledEdit, t.At = h.CreatedAt, h.DatabaseID, h.EditedAt, time.Now().Format(time.RFC3339)
+	})
+}
+
+// lessonOfCopy is what another review's copy of the finding already took from the same reply (a lesson held without a
+// question, while posting is held or asking is off): it isn't read, held or learned a second time in other words.
+func lessonOfCopy(rv *Review, j threadJob, h *ghThreadComment) (Talk, bool) {
+	for _, x := range doneRunsOf(j.Owner, j.Name, j.Num, rv.ID) {
+		if _, tk, ok := threadTalk(x, j.FP); ok && tk.Learned != "" && tk.HandledID == h.DatabaseID && tk.HandledEdit == h.EditedAt {
+			return tk, true
+		}
+	}
+	return Talk{}, false
+}
+
+// reopenedAt notes that a person reopened the thread at head: prism may answer it, but doesn't resolve it again on its
+// own until the code changes.
+func reopenedAt(rv *Review, fp, head string) {
+	editTalk(rv, fp, func(t *Talk) { t.Resolved, t.AgreedWriter, t.NoResolveAt = false, false, head })
+}
+
+// editTalk changes the conversation of rv's finding fp, and saves the review.
+func editTalk(rv *Review, fp string, change func(*Talk)) {
 	rv.mu.Lock()
 	for _, x := range rv.Findings {
-		if x.Fingerprint == j.FP {
+		if x.Fingerprint == fp {
 			t := Talk{}
 			if x.Talk != nil {
 				t = *x.Talk
 			}
-			t.Lesson, t.LessonBy, t.LessonFrom, t.Learned = a.Lesson, a.By, from, learned
-			t.HandledAt, t.HandledID, t.HandledEdit, t.At = h.CreatedAt, h.DatabaseID, h.EditedAt, time.Now().Format(time.RFC3339)
+			change(&t)
 			x.Talk = &t
 		}
 	}
 	rv.mu.Unlock()
 	rv.save()
-	if a.Team && a.State == askPosting {
-		postAsks(j.Owner, j.Name, j.Num)
+}
+
+// unmakeAsk drops a question that never got onto GitHub, and its lesson.
+func unmakeAsk(id int64, why string) {
+	a, lk := lockAsk(id)
+	if a == nil {
+		return
 	}
+	defer lk.Unlock()
+	if a.CommentID == 0 && a.waitsMerge() {
+		a.unmake(why)
+	}
+}
+
+func (a *lessonAsk) unmake(why string) {
+	dropHeldLesson(a.owner(), a.name(), a.Number, a.FP, a.Lesson, why)
+	deleteAsk(a)
 }
 
 // mayPostTeam says whether the question under a thread people resolved may be posted now, the thread being t on GitHub.
 // Reopened meanwhile, its lesson is taken back and prism answers the thread again. Called with askLock held.
-func (a *lessonAsk) mayPostTeam(prState string, t ghThread, me string) bool {
-	if prState != "OPEN" { // the merge asks
+func (a *lessonAsk) mayPostTeam(pt prThreads, t ghThread, me string) bool {
+	if pt.State != "OPEN" { // the merge asks
 		return false
 	}
 	if !asksInReplies(a.owner(), a.name()) {
@@ -279,20 +335,14 @@ func (a *lessonAsk) mayPostTeam(prState string, t ghThread, me string) bool {
 		return false
 	}
 	if f, _, ok := threadTalk(rv, a.FP); ok && teamResolved(t, &f, me) {
+		a.Answer = teamDecided
 		return true
 	}
-	dropHeldLesson(a.owner(), a.name(), a.Number, a.FP, a.Lesson, "the thread was unresolved")
-	deleteAsk(a)
-	rv.mu.Lock()
-	for _, x := range rv.Findings {
-		if x.Fingerprint == a.FP && x.Talk != nil {
-			k := *x.Talk
-			k.Lesson, k.LessonBy, k.Learned, k.LessonFrom, k.HandledAt, k.HandledID, k.HandledEdit = "", "", "", nil, "", 0, ""
-			x.Talk = &k
-		}
-	}
-	rv.mu.Unlock()
-	rv.save()
+	a.unmake(heldChanged[2])
+	editTalk(rv, a.FP, func(t *Talk) {
+		t.Lesson, t.LessonBy, t.Learned, t.LessonFrom, t.HandledAt, t.HandledID, t.HandledEdit = "", "", "", nil, "", 0, ""
+	})
+	reopenedAt(rv, a.FP, pt.HeadSHA)
 	return false
 }
 

@@ -304,7 +304,7 @@ func postAsksErr(o, n string, num int) (failed error) {
 			if a.Answer != "" && !a.Early { // prism's own reply had carried it after all: it stays that comment
 				a.Early, a.MergedAt = true, now.Format(time.RFC3339)
 			}
-		} else if a.waitsMerge() && !(a.Team && a.mayPostTeam(pt.State, t, me)) { // the job that answers posts it, or the merge asks: only looked for here
+		} else if a.waitsMerge() && !(a.Team && a.mayPostTeam(pt, t, me)) { // the job that answers posts it, or the merge asks: only looked for here
 			continue
 		} else {
 			var people []string

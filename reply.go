@@ -439,8 +439,17 @@ func doThreadJob(j *threadJob) error {
 		ask = askForReply(j.Owner, j.Name, j.Num, j.FP, h)
 	} else if j.Kind == "lesson" {
 		// asked about already (another review's copy of the finding, a stop before this was saved): once is enough
-		if a := askForFinding(j.Owner, j.Name, j.Num, j.FP, h); a != nil {
+		a := askForFinding(j.Owner, j.Name, j.Num, j.FP, h)
+		if a != nil && a.ReviewID == rv.ID && a.State == askPosting && a.From == h.DatabaseID && a.FromEdit != h.EditedAt && markedIn(raw.Comments.Nodes, a.Key, me) == nil {
+			unmakeAsk(a.ID, heldChanged[0]) // never posted, and the reply reads otherwise now: read it again
+			a = nil
+		}
+		if a != nil {
 			keepAsked(rv, *j, a, h, replyIDs(fresh, me))
+			return nil
+		}
+		if tk, ok := lessonOfCopy(rv, *j, h); ok {
+			keepLesson(rv, j.FP, h, tk.Lesson, tk.LessonBy, tk.Learned, nil)
 			return nil
 		}
 	}
@@ -477,6 +486,9 @@ func doThreadJob(j *threadJob) error {
 				fresh = threadForReplies(raw, j.Owner, j.Name, me, writers)
 			}
 			if now := lastHuman(fresh, me); !due(fresh) || now.DatabaseID != h.DatabaseID || now.EditedAt != h.EditedAt {
+				if found && !fresh.IsResolved {
+					reopenedAt(rv, j.FP, pt.HeadSHA)
+				}
 				return nil // the next check decides, from the thread as it is now
 			}
 			j.Thread = fresh

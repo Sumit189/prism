@@ -1655,7 +1655,7 @@ func TestEarlyResolvedByTheTeamReopenedMeanwhile(t *testing.T) {
 	was := runModel
 	runModel = func(c context.Context, r ModelRun, out any) error { e.unresolve(); return was(c, r, out) }
 	e.settle("parseMoney rounds before this.")
-	if len(e.gh.posted()) != 0 || len(asksOf(t)) != 0 || e.rv.Findings[0].Talk != nil {
+	if len(e.gh.posted()) != 0 || len(asksOf(t)) != 0 || e.learned() != "" {
 		t.Fatalf("during the model: %v %+v", e.gh.posted(), e.rv.Findings[0].Talk)
 	}
 
@@ -1693,5 +1693,90 @@ func TestEarlyAnswerIsNoDispute(t *testing.T) {
 	json.Unmarshal(b, &h)
 	if _, msg := routeEvent("pull_request_review_comment", h, true); e.one().State != askRejected || len(e.gh.posted()) != 1 {
 		t.Fatalf("polled: %s %s %v", msg, e.one().State, e.gh.posted())
+	}
+}
+
+// A person reopened the thread: prism may answer it, even agree, but never resolves it again on its own, whichever
+// moment the reopening came at and whichever review's copy answers.
+func TestEarlyReopenedStaysOpen(t *testing.T) {
+	for name, reopen := range map[string]func(e *earlyEnv) string{
+		"while the model read": func(e *earlyEnv) string {
+			was := runModel
+			runModel = func(c context.Context, r ModelRun, out any) error { e.unresolve(); return was(c, r, out) }
+			e.settle("parseMoney rounds before this.")
+			runModel = was
+			return "early1"
+		},
+		"before the post, no webhook": func(e *earlyEnv) string {
+			e.gh.postErr = 502
+			e.settle("parseMoney rounds before this.")
+			e.gh.postErr, e.isRes = 0, false
+			postAsks("acme", "api", 7)
+			return "early1"
+		},
+		"another review's copy": func(e *earlyEnv) string {
+			e.settle("parseMoney rounds before this.")
+			e.copyReview()
+			e.unresolve()
+			return "early2"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEarly(t)
+			e.answer = teamLesson
+			on := reopen(e)
+			e.answer = agreeA
+			if err := e.jobOn(on, "reply"); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.resolved) != 0 || e.isRes {
+				t.Fatalf("resolved again: %v", e.resolved)
+			}
+		})
+	}
+}
+
+// prism's own answer failed to post and people then resolved the thread; a reply edited before its question was ever
+// posted; and a lesson held without a question that a second review's copy meets again.
+func TestEarlyResolvedByTheTeamCorners(t *testing.T) {
+	e := newEarly(t)
+	e.gh.say(topA, "dev", "MEMBER", "parseMoney rounds before this.")
+	e.gh.postErr = 502
+	e.job()
+	e.gh.postErr = 0
+	e.settle("")
+	postAsks("acme", "api", 7)
+	if a := e.one(); a.State != askAsking || len(e.gh.posted()) != 1 || e.runs != 1 || !strings.HasPrefix(e.gh.body(a.CommentID), teamDecided) {
+		t.Fatalf("after prism's failed answer: %+v %v", a, e.gh.posted())
+	}
+
+	e = newEarly(t)
+	e.answer = teamLesson
+	e.gh.postErr = 502
+	e.settle("parseMoney rounds before this.")
+	e.gh.postErr = 0
+	e.rv.mu.Lock()
+	e.rv.Findings[0].Talk = nil // stopped before it was saved
+	e.rv.mu.Unlock()
+	e.edit(e.gh.review[0], "Sorry, wrong: only the tests round.")
+	e.answer = `{"verdict":"none","reply":"","lesson":"Only tests in billing/ round."}`
+	e.lessonJob()
+	postAsks("acme", "api", 7)
+	if a := e.one(); a.Lesson != "Only tests in billing/ round." || a.State != askAsking || len(e.gh.posted()) != 1 {
+		t.Fatalf("the edited reply wasn't read: %+v %v", a, e.gh.posted())
+	}
+
+	e = newEarly(t)
+	e.answer = teamLesson
+	updateSettings(func(s *Settings) { s.Repos[0].Hold = true })
+	e.settle("parseMoney rounds before this.")
+	e.copyReview()
+	e.answer = `{"verdict":"none","reply":"","lesson":"Other words for it."}`
+	e.jobOn("early2", "lesson")
+	updateSettings(func(s *Settings) { s.Repos[0].Hold = false })
+	e.merge("main")
+	postAsks("acme", "api", 7)
+	if e.runs != 1 || len(asksOf(t)) != 1 || len(e.gh.posted()) != 1 {
+		t.Fatalf("held twice: %d runs, %v, %v", e.runs, asksOf(t), e.gh.posted())
 	}
 }
