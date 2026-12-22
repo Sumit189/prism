@@ -4314,6 +4314,13 @@ function learnedInto(el, d, admin, again) {
     catch (x) { toast(x.message, true); }
   }));
 }
+// On a phone the review's tabs scroll sideways: the open one stays in view, also once its count is drawn.
+function tabInView() {
+  const nav = $('.tabs nav', app), on = nav && $('[aria-current]', nav);
+  if (!on) return;
+  const n = nav.getBoundingClientRect(), a = on.getBoundingClientRect();
+  if (a.right > n.right) nav.scrollLeft += a.right - n.right; else if (a.left < n.left) nav.scrollLeft -= n.left - a.left;
+}
 function learnedPanel(r) {
   Promise.all([api(`/api/reviews/${enc(r.id)}/learned`, { quiet: true }), ME_P]).then(([d, me]) => {
     const el = $('#rv-learned', app), heldEl = $('#rv-held', app), tab = $('.tabs a[data-tab="learned"]', app);
@@ -4325,6 +4332,7 @@ function learnedPanel(r) {
     if (!heldEl && held.length) el.insertAdjacentHTML('beforeend', `<section class="lrn"><h3>Not settled yet</h3><ul class="lrn-l">${held.map((it) => learnedItemHTML(it, d, false)).join('')}</ul></section>`); // merged a moment ago
     if (!el.innerHTML && !heldEl && !r.learn_note) el.innerHTML = LEARNED_NONE();
     if (tab) tab.innerHTML = `Learnings${d.items.length ? ` <span class="num cnt">${num(d.items.length)}</span>` : ''}`;
+    tabInView();
   }, (e) => { const el = $('#rv-learned', app); if (el && current?.id === r.id) { el.removeAttribute('aria-busy'); el.innerHTML = loadError('what this pull request taught', e); } });
 }
 const LEARNED_NONE = () => emptyState({ icon: 'book', title: 'Nothing learned from this PR yet', text: 'Lessons from replies, Bypass notes and the team’s resolved discussions show here once they are decided.' });
@@ -5194,8 +5202,7 @@ function renderReview(r, tab, showAt = false) {
     if (t === curTab) return;
     curTab = t;
     $$('.tabs nav a').forEach((a) => (a.dataset.tab === t ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
-    const nav = $('.tabs nav'), on = nav && $('[aria-current]', nav); // on a phone the tabs scroll: keep the open one in view
-    if (on) nav.scrollLeft = Math.max(Math.min(nav.scrollLeft, on.offsetLeft - nav.offsetLeft), on.offsetLeft - nav.offsetLeft + on.offsetWidth - nav.clientWidth);
+    tabInView();
     Object.values(panes).forEach((p) => (p.hidden = true));
     if (!panes[t]) { panes[t] = document.createElement('div'); panes[t].className = `pane pane-${t}`; $('#panes').append(panes[t]); build[t](panes[t]); }
     panes[t].hidden = false;
