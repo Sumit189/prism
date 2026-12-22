@@ -4,6 +4,7 @@ package main
 // on a finished review that has none (a quick review skips it, or the run failed). Both go through explainRun.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -15,11 +16,11 @@ import (
 
 // explainRun asks Claude for the explainer of a review whose diff is at vars["out"]/pr.diff and whose code is
 // checked out at tree. A sequence diagram that wouldn't draw is dropped.
-func explainRun(ctx context.Context, r *Review, vars map[string]string, tree string, dirs []string, model, effort string, budget float64) (*Explainer, error) {
+func explainRun(ctx context.Context, r *Review, vars map[string]string, tree string, dirs []string, model, effort string, budget float64, turns int) (*Explainer, error) {
 	var ex Explainer
 	st := &RunStats{Pass: "explain", Model: resolveModel(model)}
 	err := runModel(ctx, ModelRun{Prompt: fill(prompt("explain.md"), vars), Schema: explainSchema, Dir: tree, AddDirs: dirs,
-		Model: model, Effort: effort, MaxTurns: 25, MaxBudgetUSD: budget, Timeout: 20 * time.Minute,
+		Model: model, Effort: effort, MaxTurns: cmp.Or(turns, 25), MaxBudgetUSD: budget, Timeout: 20 * time.Minute,
 		Log: filepath.Join(r.dir(), "run-explain.jsonl"), Stats: st,
 		Activity: func(a string) { r.emit(Event{Phase: "explain", Agent: "explain", Activity: a}) }}, &ex)
 	r.addRun(st, err)
@@ -115,7 +116,7 @@ var generateExplainer = func(rv *Review) {
 	rv.mu.Unlock()
 	p := presets["standard"]
 	rv.emit(Event{Phase: "explain", Message: "Generating the visual explainer"})
-	ex, err := explainRun(context.Background(), rv, vars, tree, append([]string{rv.dir()}, chatRelatedDirs(rv, related)...), p.ExplainModel, p.ExplainEffort, p.ExplainBudget)
+	ex, err := explainRun(context.Background(), rv, vars, tree, append([]string{rv.dir()}, chatRelatedDirs(rv, related)...), p.ExplainModel, p.ExplainEffort, p.ExplainBudget, p.ExplainTurns)
 	if err != nil {
 		fail(err)
 		return

@@ -152,10 +152,14 @@ func flowMermaid(l Lens) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// diagramsSection is the summary's collapsed Diagrams block, or nil when there is nothing to draw.
-func diagramsSection(ex *Explainer) []string {
+// diagramsSection is the summary's Diagrams block, shown open, or one line saying why there are none: the explainer
+// failed (explainErr), or drew nothing GitHub can show. nil when the explainer never ran (an eval replay).
+func diagramsSection(ex *Explainer, explainErr string) []string {
 	if ex == nil {
-		return nil
+		if explainErr == "" {
+			return nil
+		}
+		return []string{"", "<sub>No diagrams: " + explainerFailure(explainErr) + ".</sub>"}
 	}
 	var L []string
 	if len(ex.Lenses) > 0 {
@@ -167,7 +171,22 @@ func diagramsSection(ex *Explainer) []string {
 		L = append(L, "", "**How it runs after this change**", "", "```mermaid", s, "```")
 	}
 	if len(L) == 0 {
-		return nil
+		return []string{"", "<sub>No diagrams: the explainer did not produce one that GitHub can draw.</sub>"}
 	}
-	return append(append([]string{"", "<details>\n<summary><strong>Diagrams</strong></summary>"}, L...), "", "</details>")
+	// open: the diagrams are the quickest way into a change, so they show without a click
+	return append(append([]string{"", "<details open>\n<summary><strong>Diagrams</strong></summary>"}, L...), "", "</details>")
+}
+
+// explainerFailure says why the explainer failed, in words fit for a public comment: no paths or command lines.
+func explainerFailure(err string) string {
+	e := strings.ToLower(err)
+	switch {
+	case strings.Contains(e, "usage limit") || strings.Contains(e, "rate limit"):
+		return "the explainer hit the model's usage limit"
+	case strings.Contains(e, "budget"):
+		return "the explainer ran out of its budget"
+	case strings.Contains(e, "deadline exceeded") || strings.Contains(e, "timed out") || strings.Contains(e, "timeout"):
+		return "the explainer ran out of time"
+	}
+	return "the explainer failed (the details are in prism)"
 }

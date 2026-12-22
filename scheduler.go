@@ -11,13 +11,14 @@ package main
 // One process, one loop (scheduler.start): it wakes for the earliest next run (at least every 30 seconds, so a laptop
 // that slept catches up), and starts each job that is due in a goroutine of its own. A job never overlaps itself:
 // one still running is not started again, and "Run now" refuses (409). Before a run, a job that needs GitHub is
-// skipped while it isn't connected, one that polls it while the rate-limit guard pauses polling (ratelimit.go), and
+// skipped while it isn't connected, one that polls it while the rate-limit guard pauses polling (recovery.go), and
 // one that spends model usage over the monthly budget: the run is recorded as skipped, with why.
 //
 // At start: interval jobs first run StartDelay after it (a minute, as before); a schedule job with CatchUp (the
 // advisory scan) whose last run is older than its latest scheduled time (prism was down then) runs once,
 // StartDelay after start; dreaming keeps its own rule (dreamNext): tonight's run is due from its time until it has
-// run, retried every 10 minutes while usage is high.
+// run, retried every 10 minutes while usage is high. A run that fails is retried by the recovery policy
+// (recovery.go: jobEnded), and shows on the Problems page.
 //
 // Settings and the last 20 runs of each job are kept in the schedules table (NULL settings: the job's defaults).
 // Jobs whose switch already lives in Settings (dreaming's time, the code graph's "on merge") read and write it
@@ -385,6 +386,9 @@ func (s *scheduler) dispatch(j *Job, st *jobState, now time.Time, by string) *Jo
 		if run.Outcome == "error" {
 			log.Printf("%s: %s", j.Title, run.Message)
 		}
+		if s.loaded {
+			jobEnded(j.ID, "", err) // a failure is retried by the recovery policy (recovery.go)
+		}
 		s.poke()
 	}()
 	return run
@@ -474,15 +478,20 @@ func (s *scheduler) runNow(id, by string) error {
 
 // ---- event jobs ----
 
-// runHandle is an event job's run in progress.
+// runHandle is an event job's run in progress. target is what it works on ("owner/name", "owner/name#7"): a failed
+// run is retried for it (recovery.go).
 type runHandle struct {
-	s   *scheduler
-	id  string
-	run *JobRun
+	s      *scheduler
+	id     string
+	target string
+	run    *JobRun
 }
 
 // begin records the start of an event job's run (nil for a job that isn't registered).
-func (s *scheduler) begin(id, by string) *runHandle {
+func (s *scheduler) begin(id, by, target string) *runHandle {
+	if target != "" && id != "learn-merged" { // a retry of it waited "queued" until now (retryJob); learn-merged after its slot
+		workRunning("job", id+" "+target)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.st[id]
@@ -490,7 +499,7 @@ func (s *scheduler) begin(id, by string) *runHandle {
 		return nil
 	}
 	st.inflight++
-	return &runHandle{s: s, id: id, run: &JobRun{Start: s.now(), Outcome: "running", By: clipRunes(by, 200)}}
+	return &runHandle{s: s, id: id, target: target, run: &JobRun{Start: s.now(), Outcome: "running", By: clipRunes(by, 200)}}
 }
 
 // done records its end.
@@ -508,6 +517,9 @@ func (h *runHandle) done(out RunOut, err error) {
 	// written under the lock: two runs of an event job ending together write in the order they were recorded, so
 	// the older history never lands last
 	s.persistRuns(h.id, st.runs)
+	if s.loaded {
+		jobEnded(h.id, h.target, err)
+	}
 }
 
 // drop forgets a run that turned out to be nothing.
@@ -521,8 +533,8 @@ func (h *runHandle) drop() {
 }
 
 // record runs f as one run of an event job.
-func (s *scheduler) record(id, by string, f func() (RunOut, error)) {
-	h := s.begin(id, by)
+func (s *scheduler) record(id, by, target string, f func() (RunOut, error)) {
+	h := s.begin(id, by, target)
 	out, err := f()
 	h.done(out, err)
 }
@@ -890,16 +902,16 @@ func defaultJobs() []*Job {
 			Desc:       "Compares each main branch's head with the commit its graph describes, for merges whose webhook never came. A repository with a live webhook is checked every 6 hours.",
 			StartDelay: pollStartDelay, GitHub: true, Polls: true, Run: graphCheckPass},
 		{ID: "watch", Title: "Pull request watcher", Kind: kindInterval, Every: watchEvery, MinEvery: 5 * time.Minute, MaxEvery: time.Hour,
-			Desc:       "For repositories without a live webhook: pull requests that closed or merged, and what happened to prism's posted comments, spread across the interval. One with a live webhook gets a safety sweep every 6 hours.",
+			Desc:       "For repositories without a live webhook: pull requests that closed or merged, and what happened to prism's posted comments, spread across the interval. One with a live webhook gets a safety sweep every 6 hours, and deliveries GitHub couldn't make are asked for again.",
 			StartDelay: pollStartDelay, GitHub: true, Polls: true, Run: watchJob},
 		{ID: "mentions", Title: "Mentions without a webhook", Kind: kindInterval, Every: mentionEnvEvery(), MinEvery: minMentionEvery * time.Minute, MaxEvery: time.Hour,
 			Desc:       "Answers mentions of prism’s GitHub App in pull request comments for repositories with on-demand reviews and no live webhook. A webhook answers at once.",
 			StartDelay: pollStartDelay, GitHub: true, Polls: true, Run: mentionsJob},
 		{ID: "asks", Title: "Lesson questions on GitHub", Kind: kindInterval, Every: watchEvery, MinEvery: 5 * time.Minute, MaxEvery: time.Hour,
-			Desc:       "Asks a merged pull request's people to confirm what prism learned from it, reads their 👍 and 👎, and hands unanswered ones to an admin when they time out.",
+			Desc:       "Reads the 👍 and 👎 on the questions prism asked about what it learned: in its replies on open pull requests, less often as they age, and on merged ones. At the merge it asks about lessons not asked about yet, and it hands unanswered ones to an admin when they time out.",
 			StartDelay: pollStartDelay, GitHub: true, Run: askJob},
-		{ID: "dream", Title: "Nightly dreaming", Kind: kindSchedule, Cron: "0 0 * * *", Presets: []string{"daily"}, Budget: true, StartDelay: dreamRetry,
-			Desc: "Consolidates each repository's learnings from what the team did with its findings. Repositories with nothing new are skipped; it waits for running reviews and stops while model usage is high, trying again every 10 minutes until tonight's run is done.",
+		{ID: "dream", Title: "Nightly dreaming", Kind: kindSchedule, Cron: "0 0 * * *", Presets: []string{"daily"}, Budget: true, StartDelay: pausedRecheck,
+			Desc: "Runs the dreaming switches that are on (Settings → Dreaming) for each repository: cleaning up learnings, checking links, retiring outdated learnings and more. Passes with nothing new are skipped; it waits for running reviews, stops while model usage is high and tries again every 10 minutes until tonight's run is done. Money caps carry the rest over to the next night.",
 			load: dreamJobCfg, save: saveDreamJobCfg, next: dreamNext, runBy: dreamJob},
 		{ID: "cleanup", Title: "Cleanup", Kind: kindInterval, Every: 10 * time.Minute, MinEvery: 10 * time.Minute, MaxEvery: 10 * time.Minute, StartDelay: 10 * time.Minute,
 			Desc:   "Removes the scratch folders and worktrees of reviews that are gone, commit trees no review uses, and handled-comment records older than 30 days. Keeps each listed repository's visibility on GitHub current, for the license page's usage count.",
@@ -921,6 +933,9 @@ func advisoryScheduled() (RunOut, error) {
 }
 
 func watchJob() (RunOut, error) {
+	if !githubOff() {
+		recoverDeliveriesDue() // deliveries GitHub couldn't make while prism was down (recovery.go)
+	}
 	n := watchPass()
 	return RunOut{Msg: fmt.Sprintf("Checked %d %s", n, plural(n, "repository", "repositories"))}, nil
 }
@@ -944,12 +959,11 @@ func cleanupJob() (RunOut, error) {
 	pruneOSVQueries()
 	pruneAudit()
 	licensePass() // repositories' visibility, for counting usage (license.go)
+	pruneWork()   // finished work older than 30 days (recovery.go)
 	return RunOut{}, nil
 }
 
 // ---- dreaming: its time lives in Settings.Dream ----
-
-const dreamRetry = 10 * time.Minute
 
 func dreamJobCfg() JobCfg {
 	d := getSettings().Dream
@@ -962,7 +976,8 @@ func saveDreamJobCfg(c JobCfg) error {
 		return err
 	}
 	return updateSettings(func(s *Settings) {
-		s.Dream = DreamCfg{Enabled: c.Enabled, Hour: cronOne(spec.hour, 0, 23), Minute: cronOne(spec.min, 0, 59), TZ: c.TZ}
+		// only the schedule: the switches and money caps (Settings → Dreaming) stay as they are
+		s.Dream.Enabled, s.Dream.Hour, s.Dream.Minute, s.Dream.TZ = c.Enabled, cronOne(spec.hour, 0, 23), cronOne(spec.min, 0, 59), c.TZ
 	})
 }
 
@@ -989,7 +1004,7 @@ func dreamSlots(now time.Time) (last, next time.Time) {
 func scheduledBy(by string) bool { return by == "schedule" || by == "start (overdue)" }
 
 // dreamNext keeps dreaming's rule: a night's run is due from its time until it has run; while it can't finish
-// (usage high), it is tried again every 10 minutes, past midnight too. Only a scheduled run completes a night: an
+// (usage high), it is tried again every 10 minutes, or when the model's pause ends (pausedRetryAt), past midnight too. Only a scheduled run completes a night: an
 // admin's "Run now" doesn't.
 func dreamNext(now time.Time, st *jobState) time.Time {
 	c := dreamJobCfg()
@@ -1015,7 +1030,7 @@ func dreamNext(now time.Time, st *jobState) time.Time {
 		}
 	}
 	if len(st.runs) > 0 && st.runs[0].End != nil {
-		return latest(now, st.runs[0].End.Add(dreamRetry))
+		return latest(now, pausedRetryAt(*st.runs[0].End))
 	}
 	return now
 }

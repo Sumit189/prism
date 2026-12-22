@@ -4,11 +4,13 @@ package main
 // postProcess chains them so a saved raw review plus saved verdicts can be replayed without Claude.
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -151,10 +153,15 @@ func toFindings(raw rawReview, tree string, env GateEnv) []*Finding {
 			e.Path = normPath(tree, e.Path)
 			ev = append(ev, e)
 		}
+		repos := rawCrossRepos(f)
+		ev = thisSideEvidence(ev, repos)
 		nf := &Finding{ID: fmt.Sprintf("f%d", i+1), Path: path, Line: f.Line, StartLine: start, Severity: f.Severity, Category: f.Category,
 			Title: f.Title, Body: f.Body, Suggestion: f.Suggestion, Confidence: f.Confidence, Status: "pending",
-			InDiff: f.Repo == "" && canComment(env.Diff, path, f.Line, start), Fingerprint: fingerprint(path, f.Title),
-			Evidence: ev, Repo: f.Repo, Flow: f.Flow, Reports: 1}
+			Fingerprint: fingerprint(path, f.Title), Evidence: ev, Repos: repos, Flow: f.Flow, Reports: 1}
+		if len(repos) > 0 {
+			nf.Repo = repos[0].Repo
+		}
+		nf.InDiff = nf.Repo == "" && canComment(env.Diff, path, f.Line, start)
 		if len(nf.Evidence) == 0 {
 			nf.Evidence = nil
 		}
@@ -232,7 +239,7 @@ func mergeFindings(fs []*Finding) ([]*Finding, map[string]string) {
 		if into.Flow == nil {
 			into.Flow = f.Flow
 		}
-		if into.Suggestion == "" {
+		if into.Suggestion == "" && into.Line == f.Line && into.StartLine == f.StartLine { // it replaces exactly its own range
 			into.Suggestion = f.Suggestion
 		}
 		if !strings.EqualFold(strings.TrimSpace(f.Title), strings.TrimSpace(into.Title)) {
@@ -250,13 +257,22 @@ func mergeFindings(fs []*Finding) ([]*Finding, map[string]string) {
 var (
 	testPath   = regexp.MustCompile(`(?i)(^|/)(test|tests|__tests__|spec|specs)/|\.(test|spec)\.[a-z]+$|_test\.(go|py)$`)
 	securityEx = []struct {
-		re     *regexp.Regexp
-		reason string
+		title    *regexp.Regexp // the finding is about it (a missing rate limit, not a bug in a rate limiter)
+		body     *regexp.Regexp // or, below high and with no data flow shown, its harm is only guessed at or its fix is a wish
+		concrete *regexp.Regexp // a failure it names: with a changed line and untrusted input, the verifier decides
+		reason   string
 	}{
-		{regexp.MustCompile(`(?i)denial[ -]of[ -]service|\bdos\b|resource exhaustion`), "denial of service / resource exhaustion"},
-		{regexp.MustCompile(`(?i)rate[ -]?limit`), "generic rate limiting"},
-		{regexp.MustCompile(`(?i)\bredos\b|catastrophic backtracking|regular expression denial`), "ReDoS"},
+		{regexp.MustCompile(`(?i)\bredos\b|catastrophic backtracking|regular expression denial`), nil, failureRe, "ReDoS"},
+		{regexp.MustCompile(`(?i)denial[ -]of[ -]service|\bdos\b|resource exhaustion`),
+			regexp.MustCompile(`(?i)\b(could|may|might|possibl[ey]|potential(ly)?|risks?)\b[^.\n]{0,80}(denial[ -]of[ -]service|\bdos\b|resource exhaustion)`),
+			failureRe, "denial of service / resource exhaustion"},
+		{regexp.MustCompile(`(?i)\b(no|missing|lacks?|lacking|without|add|needs?|unlimited)\b[^.\n]{0,60}rate[ -]?limit|rate[ -]?limit\w*[^.\n]{0,40}\b(missing|absent|needed)\b|^rate[ -]?limiting\b`),
+			regexp.MustCompile(`(?im)(^\W*|[.:]\s+|\b(consider|should)\s+)(add|apply|enforce|implement|introduce|adding)\b[^.\n]{0,40}rate[ -]?limit`),
+			regexp.MustCompile(`(?i)\b(bypass|evad|spoof|forg|circumvent|remov|disabl|no longer)[^.\n]{0,60}rate[ -]?limit|rate[ -]?limit[^.\n]{0,60}\b(bypass|evad|spoof|forg|circumvent|remov|disabl|no longer)`),
+			"generic rate limiting"},
 	}
+	failureRe    = regexp.MustCompile(`(?i)\b(crash|panic|uncaught|unhandled|throws?\b|infinite (loop|recursion)|backtrack|quadratic|exponential)|\bO\(n|(block|stall)\w* the (event loop|process|server)`)
+	untrustedRe  = regexp.MustCompile(`(?i)\b(attacker|untrusted|unauthenticated|malicious|crafted|remote client|(user|client|caller)[- ](controlled|supplied|provided)|request (header|body|param\w*|path|url)|req(uest)?\.(query|body|params|headers))`)
 	openRedirect = regexp.MustCompile(`(?i)open redirect`)
 	userTarget   = regexp.MustCompile(`(?i)user[- ]controlled|req\.(query|body|params)|query param|attacker`)
 	keepCatRe    = regexp.MustCompile(`(?i)\b(report|flag|raise)\b[^\n]*?\b(tests?|conventions?|over-?engineering|maintainability)\b`)
@@ -264,9 +280,25 @@ var (
 	noiseCats    = set("tests", "convention", "overengineering", "maintainability")
 )
 
+// citesChange: the finding cites code this PR added or removed, or its anchor is on an added line (which counts even
+// when the quotes are context lines).
+func citesChange(f *Finding, env GateEnv) bool {
+	if slices.ContainsFunc(f.Evidence, env.changedLine) {
+		return true
+	}
+	for n := max(cmp.Or(f.StartLine, f.Line), 1); n <= f.Line; n++ {
+		if env.Added[f.Path][n] {
+			return true
+		}
+	}
+	return false
+}
+
 // excluded is E2. The regex classes come from claude-code-security-review and apply to security findings only:
-// an infinite loop in a single-threaded Node server is a real reliability bug, not "DoS".
-func excluded(f *Finding) string {
+// an infinite loop in a single-threaded Node server is a real reliability bug, not "DoS". They stop hardening wishes
+// and guesses, never a finding for a word it mentions in passing, nor one that shows a concrete failure untrusted
+// input reaches through code this PR changed: the verifier judges those.
+func excluded(f *Finding, env GateEnv) string {
 	p := strings.ToLower(f.Path)
 	switch {
 	case strings.HasSuffix(p, ".md"):
@@ -277,8 +309,10 @@ func excluded(f *Finding) string {
 		return ""
 	}
 	text := f.Title + " " + f.Body
+	grounded := citesChange(f, env) && (f.Flow != nil && f.Flow.Family == "integrity" || untrustedRe.MatchString(text))
 	for _, x := range securityEx {
-		if x.re.MatchString(text) {
+		about := x.title.MatchString(f.Title) || x.body != nil && f.Severity != "high" && f.Flow == nil && x.body.MatchString(f.Body)
+		if about && !(grounded && x.concrete.MatchString(text)) {
 			return x.reason
 		}
 	}
@@ -286,6 +320,22 @@ func excluded(f *Finding) string {
 		return "open redirect without a user-controlled target"
 	}
 	return ""
+}
+
+// keptFromDecisions: the low-value kinds of finding a person posted against prism's judgement (one it didn't verify;
+// prism posts only verified ones by itself). The team wants them in this repository, so they are verified and can be
+// posted like any other. Only a post that still stands counts: posted, edited and posted, or fixed since. prism's own
+// posts don't (they would keep the category kept by themselves), nor do comments prism conceded, a person bypassed,
+// or that were resolved unfixed, disputed or merged untouched.
+func keptFromDecisions(ds []Decision) map[string]bool {
+	out := map[string]bool{}
+	for _, d := range ds {
+		person := d.Status != "verified" && (d.Outcome == "posted" || d.Outcome == "posted_edited" || d.Outcome == "addressed")
+		if person && d.Severity == "low" && noiseCats[d.Category] {
+			out[d.Category] = true
+		}
+	}
+	return out
 }
 
 // keptCategories: a repo instruction or learning that asks to report a noise category turns E3 off for it.
@@ -331,6 +381,31 @@ func (env GateEnv) changedLine(ev Evidence) bool {
 // alreadyRaised: found again at this head, and prism's comment about it is already on the PR (still a problem).
 const alreadyRaised = "Already raised on this PR by an earlier prism review."
 
+// sameSpotLines is how far apart (in lines) a finding may be from an earlier one and still be taken for it.
+const sameSpotLines = 3
+
+// sameSpot: f, at this head, is the earlier finding p: the same category, and within sameSpotLines of p's line, or
+// one of f's anchor lines reads as code p cited (the code moved since p's head). An earlier entry with no category
+// (an old stored run) is matched on the spot alone.
+func sameSpot(f *Finding, p prevFinding, env GateEnv) bool {
+	if p.Category != "" && f.Category != p.Category {
+		return false
+	}
+	if d := f.Line - p.Line; d >= -sameSpotLines && d <= sameSpotLines {
+		return true
+	}
+	if len(p.Codes) == 0 || env.Read == nil {
+		return false
+	}
+	lines := env.Read(f.Path)
+	for l := max(1, cmp.Or(f.StartLine, f.Line)); l <= f.Line && l <= len(lines); l++ {
+		if c := strings.TrimSpace(lines[l-1]); c != "" && slices.Contains(p.Codes, c) {
+			return true
+		}
+	}
+	return false
+}
+
 // gate runs [D]-against-history and E1-E7 in order (each one saves verifier calls) and returns what to verify,
 // highest severity first, capped by the preset. Gated findings get a status and a reason, and are never dropped.
 func gate(fs []*Finding, env GateEnv, st *Stats) []*Finding {
@@ -340,15 +415,26 @@ func gate(fs []*Finding, env GateEnv, st *Stats) []*Finding {
 	}
 	var verify []*Finding
 	for _, f := range fs {
-		if env.PostedFPs[f.Fingerprint] {
+		if p, ok := env.Previous[f.Fingerprint]; env.PostedFPs[f.Fingerprint] && (!ok || sameSpot(f, p, env)) {
 			stop(f, "skipped", alreadyRaised)
 			continue
 		}
-		if p, ok := env.Previous[f.Fingerprint]; ok && (p.Status == "refuted" || p.Status == "posted" || p.Status == "dismissed") {
-			stop(f, "skipped", fmt.Sprintf("Already %s in review %s.", p.Status, p.Review))
+		if p, ok := env.Previous[f.Fingerprint]; ok && p.Status == "removed" { // a person deleted prism's comment for it: never posted again here
+			stop(f, "skipped", fmt.Sprintf("Removed on the pull request by %s (review %s).", p.Removed.who(), p.Review))
+			f.Removed, f.Selected = p.Removed, false
 			continue
 		}
-		// E1: the cited file and code must exist (head, else the merge base for removed code).
+		// a fingerprint is a path and a title: the same title elsewhere in the file, or in another category, is a new
+		// finding, verified like any other
+		if p, ok := env.Previous[f.Fingerprint]; ok && (p.Status == "refuted" || p.Status == "posted" || setAsideOutcome(p.Status)) && sameSpot(f, p, env) {
+			stop(f, "skipped", fmt.Sprintf("Already %s in review %s.", p.Status, p.Review))
+			if setAsideOutcome(p.Status) { // a person set it aside: this copy carries their decision, so nothing offers or posts it
+				f.Outcome, f.Bypassed, f.Selected = p.Status, p.Bypassed, false
+			}
+			continue
+		}
+		// E1: the cited file and code must exist (head, else the merge base for removed code). A cross-repo finding
+		// shows both sides: its own lines here, and each counterpart in the other repository's checkout (xrepo.go).
 		if f.Repo == "" {
 			if env.Read(f.Path) == nil && env.ReadBase(f.Path) == nil {
 				stop(f, "uncertain", "Cited file not found in the checkout.")
@@ -358,8 +444,11 @@ func gate(fs []*Finding, env GateEnv, st *Stats) []*Finding {
 				stop(f, "uncertain", "Cited code not found at the given lines: not verified.")
 				continue
 			}
+		} else if why := checkCrossRepo(f, env); why != "" {
+			stop(f, "skipped", why)
+			continue
 		}
-		if why := excluded(f); why != "" { // E2
+		if why := excluded(f, env); why != "" { // E2
 			stop(f, "skipped", "Excluded: "+why+".")
 			continue
 		}
@@ -367,7 +456,7 @@ func gate(fs []*Finding, env GateEnv, st *Stats) []*Finding {
 			stop(f, "skipped", "Low-value category (not verified).")
 			continue
 		}
-		if n := similarDismissals(f, env.Dismissed); n >= 2 && !neverDemoted(f) { // saves verifier spend on repeat noise; a high security/bug/data finding is always verified
+		if n := similarDismissals(f, env.Dismissed); n >= 2 && !protectedLesson(f) { // saves verifier spend on repeat noise; security and data findings and high bugs are always verified (a member can't teach them away)
 			stop(f, "skipped", fmt.Sprintf("Matches %d past dismissals in this repo (not verified).", n))
 			continue
 		}
@@ -386,16 +475,7 @@ func gate(fs []*Finding, env GateEnv, st *Stats) []*Finding {
 			f.gateNote = strings.Join(c.Notes, "\n")
 			changed = c.Changed
 		}
-		for _, ev := range f.Evidence {
-			changed = changed || env.changedLine(ev)
-		}
-		lo := f.StartLine // the anchor itself on an added line counts, even when the quotes are context lines
-		if lo == 0 {
-			lo = f.Line
-		}
-		for n := max(lo, 1); n <= f.Line && !changed; n++ {
-			changed = env.Added[f.Path][n]
-		}
+		changed = changed || citesChange(f, env)
 		if f.Repo == "" && !changed && (f.Flow != nil || len(f.Evidence) > 0) { // E6
 			f.Bucket = "pre_existing"
 			if f.Severity == "high" {
@@ -418,13 +498,6 @@ func gate(fs []*Finding, env GateEnv, st *Stats) []*Finding {
 		}
 		return verify[i].Confidence > verify[j].Confidence
 	})
-	if n := env.Preset.MaxVerify; n > 0 && len(verify) > n {
-		for _, f := range verify[n:] {
-			f.Status, f.VerifierReason = "skipped", fmt.Sprintf("Not verified: over the %d-finding verification cap.", n)
-			st.OverCap++
-		}
-		verify = verify[:n]
-	}
 	return verify
 }
 
@@ -441,7 +514,7 @@ func checkEvidence(f *Finding, env GateEnv) bool {
 				if f.StartLine > 0 {
 					f.StartLine += d
 				}
-				f.InDiff = canComment(env.Diff, f.Path, f.Line, f.StartLine)
+				f.InDiff = f.Repo == "" && canComment(env.Diff, f.Path, f.Line, f.StartLine)
 			}
 			ev.Line, ev.Side = n, ""
 			matched++
@@ -501,8 +574,65 @@ func refOK(ref string, env GateEnv) bool {
 	return n <= len(lines)
 }
 
+// addedRef: ref names only head-side lines this PR added (env.Added), so it can't show that code predates the PR. A
+// ref into a file the head no longer has (read on the base side) or into a linked repository is not one.
+func addedRef(ref string, env GateEnv) bool {
+	ref = strings.Trim(strings.TrimSpace(ref), "`")
+	i := strings.LastIndexByte(ref, ':')
+	if i <= 0 || strings.Contains(ref[:i], ":") {
+		return false
+	}
+	p := normPath(env.Tree, ref[:i])
+	lines := env.Read(p)
+	if lines == nil || env.Added[p] == nil {
+		return false
+	}
+	a, b, _ := strings.Cut(ref[i+1:], "-")
+	var lo, hi int
+	if _, err := fmt.Sscan(a, &lo); err != nil || lo < 1 {
+		return false
+	}
+	hi = lo
+	if b != "" {
+		if _, err := fmt.Sscan(b, &hi); err != nil || hi < lo {
+			hi = lo
+		}
+	}
+	for n := lo; n <= min(hi, len(lines)); n++ {
+		if !env.Added[p][n] {
+			return false
+		}
+	}
+	return true
+}
+
+// checkRefs is the code in this repository a verifier's answers cite (Checks' path:line refs). A verdict rests on
+// those lines as much as on the finding's own (a guard in another file the refutation named), so a change to any of
+// them makes the verdict stale: touched and refsPaths count them. A linked repository's refs are left out.
+func checkRefs(c *Checks) []Evidence {
+	if c == nil {
+		return nil
+	}
+	var out []Evidence
+	for _, x := range []Check{c.Present, c.Introduced, c.Reachable, c.Impact} {
+		ref := strings.Trim(strings.TrimSpace(x.Ref), "`")
+		i := strings.LastIndexByte(ref, ':')
+		if i <= 0 || strings.Contains(ref[:i], ":") {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscan(strings.SplitN(ref[i+1:], "-", 2)[0], &n); err != nil || n < 1 {
+			continue
+		}
+		out = append(out, Evidence{Path: strings.TrimPrefix(ref[:i], "./"), Line: n})
+	}
+	return out
+}
+
 // decide turns one verdict into a status. Go, not the model, decides: present=no refutes; introduced=no is
 // pre-existing; present, introduced and reachable all yes with resolving refs verifies; anything else is uncertain.
+// So is an impact the verifier calls "unproven" (it rests on something outside the repository) without confirming the
+// finding.
 func decide(f *Finding, v Verdict, env GateEnv) (status, bucket string) {
 	switch {
 	case v.Error != "":
@@ -520,14 +650,20 @@ func decide(f *Finding, v Verdict, env GateEnv) (status, bucket string) {
 	// 7k-line file) must not refute a real finding, and refuted findings are hidden.
 	no := func(x Check) bool { return x.Answer == "no" && refOK(x.Ref, env) }
 	switch {
-	case no(c.Present) || (c.Present.Answer == "no" && v.Verdict == "refuted"):
+	case no(c.Present): // the model's own "refuted" without a ref that resolves is not enough: uncertain, for a person
 		return "refuted", ""
-	case no(c.Introduced):
+	case no(c.Introduced) && !addedRef(c.Introduced.Ref, env): // a line this PR added can't show the code predates it
 		if f.Severity == "high" {
 			return "uncertain", "pre_existing"
 		}
 		return "skipped", "pre_existing"
 	case yes(c.Present) && yes(c.Introduced) && yes(c.Reachable):
+		if f.Repo != "" && !citesOtherSide(f, c) { // a cross-repo finding is verified only from code read on the other side
+			return "uncertain", ""
+		}
+		if c.Impact.Answer == "unproven" && v.Verdict != "confirmed" {
+			return "uncertain", ""
+		}
 		return "verified", ""
 	}
 	return "uncertain", ""
@@ -595,7 +731,9 @@ func applyVerdict(f *Finding, votes []Verdict, env GateEnv) {
 		f.Suggestion = "" // a wrong suggestion loses the suggestion, not the finding
 	}
 	// A small, in-file move only: a far jump could land in another hunk that nobody checked and preselect it there.
-	if d := v.CorrectedLine - f.Line; v.CorrectedLine > 0 && d != 0 && d >= -20 && d <= 20 && v.CorrectedLine <= len(env.Read(f.Path)) {
+	// A line inside the finding's range is no move: the range covers it, and its suggestion replaces exactly that range.
+	inside := f.StartLine > 0 && v.CorrectedLine >= f.StartLine && v.CorrectedLine <= f.Line
+	if d := v.CorrectedLine - f.Line; v.CorrectedLine > 0 && !inside && d != 0 && d >= -20 && d <= 20 && v.CorrectedLine <= len(env.Read(f.Path)) {
 		f.Line = v.CorrectedLine
 		if f.StartLine > 0 {
 			f.StartLine += d
@@ -629,7 +767,23 @@ func rank(f *Finding, categoryPrior float64) float64 {
 	return sev * v * (0.5 + 0.5*f.Confidence) * (1 + 0.2*float64(reports-1)) * sugg * categoryPrior
 }
 
-// finalize ranks, sets the default selection (verified, in the diff, not pre-existing; at most 5 inline) and counts.
+// anchorInDiff puts a finding whose range GitHub refuses (it takes a range within one hunk only), but whose last line it
+// accepts, on the part of the range that ends there. The suggestion goes: it replaces the whole range. It runs after the
+// gates and the verifier, which judge the range the reviewer gave.
+func anchorInDiff(fs []*Finding, diff map[string]map[int]int) {
+	for _, f := range fs {
+		if f.InDiff || f.Repo != "" || f.StartLine <= 0 || !canComment(diff, f.Path, f.Line, 0) {
+			continue
+		}
+		start := f.Line
+		for start > f.StartLine && canComment(diff, f.Path, f.Line, start-1) {
+			start--
+		}
+		f.StartLine, f.Suggestion, f.InDiff = start, "", true
+	}
+}
+
+// finalize ranks, sets the default selection (every verified finding in the diff that isn't pre-existing) and counts.
 // priors come from the user's decisions: a category they rarely post is no longer preselected (except high
 // security/bug/data), and one they usually post ranks higher.
 func finalize(fs []*Finding, st *Stats, priors map[string]CategoryStat) {
@@ -637,7 +791,6 @@ func finalize(fs []*Finding, st *Stats, priors map[string]CategoryStat) {
 		return rank(fs[i], priors[fs[i].Category].Prior) > rank(fs[j], priors[fs[j].Category].Prior)
 	})
 	st.Verified, st.Refuted, st.Uncertain = 0, 0, 0
-	selected := 0
 	for _, f := range fs {
 		switch f.Status {
 		case "verified":
@@ -647,15 +800,12 @@ func finalize(fs []*Finding, st *Stats, priors map[string]CategoryStat) {
 		case "uncertain":
 			st.Uncertain++
 		}
-		f.Selected = f.Status == "verified" && f.InDiff && f.Bucket != "pre_existing" && selected < 5 &&
-			(f.Checks == nil || f.Checks.Impact.Answer != "no") && // impact "no" = taste or a learning: keep it, don't preselect it
-			!postedOutcome(f.Outcome) && f.Outcome != "dismissed" // carried over from a review where it was posted or dismissed
+		f.Selected = f.Status == "verified" && f.InDiff && f.Bucket != "pre_existing" &&
+			(f.Checks == nil || f.Checks.Impact.Answer != "no") && // impact "no" = taste or a learning: keep it, don't preselect it ("unproven" is not a no)
+			!postedOutcome(f.Outcome) && !setAsideOutcome(f.Outcome) // carried over from a review where it was posted or set aside
 		if why := priors[f.Category].Demote; f.Selected && why != "" && !neverDemoted(f) {
 			f.Selected = false
 			f.VerifierReason = strings.TrimSpace(f.VerifierReason + "\n\nNot preselected: " + why + ".")
-		}
-		if f.Selected {
-			selected++
 		}
 		f.Comment = renderComment(f)
 	}
@@ -673,6 +823,7 @@ func postProcess(raw rawReview, verdicts map[string][]Verdict, env GateEnv) ([]*
 			f.Status, f.VerifierReason = "uncertain", "No saved verdict."
 		}
 	}
+	anchorInDiff(fs, env.Diff)
 	finalize(fs, &st, env.Priors)
 	return fs, st
 }

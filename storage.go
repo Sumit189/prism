@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -84,6 +85,13 @@ CREATE INDEX IF NOT EXISTS reviews_pr ON reviews (repo, number, created_at DESC)
 CREATE INDEX IF NOT EXISTS reviews_held ON reviews (created_at DESC, id DESC) WHERE status = 'done' AND NOT submitted AND held;
 CREATE INDEX IF NOT EXISTS reviews_running ON reviews (created_at DESC, id DESC) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS reviews_failed ON reviews (created_at DESC, id DESC) WHERE status = 'error';
+-- What the watcher follows (submitted, watch.go) and the pull request poll checks (unposted or running, prstate.go),
+-- newest first, so a round reads only the window it asks for; and the active PR authors the license counts
+-- (license.go), with the bot check on the review's doc done when the row is written rather than on every count.
+CREATE INDEX IF NOT EXISTS reviews_watch ON reviews (created_at) WHERE submitted AND NOT replay;
+CREATE INDEX IF NOT EXISTS reviews_unposted ON reviews (created_at) WHERE NOT replay AND (status = 'running' OR (status = 'done' AND NOT submitted));
+CREATE INDEX IF NOT EXISTS reviews_authors ON reviews (created_at) INCLUDE (repo, author)
+  WHERE author <> '' AND NOT coalesce((doc->'pr'->>'author_bot')::boolean, false);
 
 -- A review's progress feed, appended as it runs.
 CREATE TABLE IF NOT EXISTS review_events (
@@ -93,7 +101,8 @@ CREATE TABLE IF NOT EXISTS review_events (
 );
 CREATE INDEX IF NOT EXISTS review_events_review ON review_events (review_id, id);
 
--- Files a finished review keeps for answering questions and for eval: pr.diff, raw-review.json, verdicts.json…
+-- A review's files (pr.diff, shards.json, raw-review.json, verdicts.json…), stored as the pipeline writes them (checkpoint),
+-- for resuming, answering questions and eval.
 CREATE TABLE IF NOT EXISTS review_files (
   review_id text NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
   name      text NOT NULL,
@@ -109,6 +118,22 @@ CREATE TABLE IF NOT EXISTS messages (
   body   jsonb NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread, id);
+-- The few messages that wait for a person (attention.go attentionPending, the same text): a pending proposal, or a
+-- repository chat's rule suggestion nobody sent or ignored yet. Keeps GET /api/attention cheap however long the chats.
+-- A pull request's proposals in a learnings chat (the review page's "Learned from this PR", hook_learned.go, the same
+-- expressions): without it every view decodes the repository's whole chat.
+CREATE INDEX IF NOT EXISTS messages_pr ON messages (thread, ((body->>'pr'))) WHERE body ? 'proposal';
+CREATE INDEX IF NOT EXISTS messages_pending ON messages (thread, id) WHERE (body->'proposal'->>'status' = 'pending' OR body @> '{"proposals":[{"status":"pending"}]}' OR (body ? 'rule_suggestion' AND NOT body ?| array['rule_sent','rule_ignored']));
+
+-- The newest message of a chat (a messages thread) each person has seen, so the Chat button can say what's new to
+-- them on any browser (attention.go). person is the email the chats name people by (for the token link the first-run account's, or "token link": requester).
+CREATE TABLE IF NOT EXISTS chat_reads (
+  person  text NOT NULL,
+  thread  text NOT NULL,
+  last_id bigint NOT NULL,
+  at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (person, thread)
+);
 
 -- What happened to each finding: posted, edited, skipped, dismissed, addressed, disputed… Insights, category
 -- priors and dreaming read a repository's recent rows.
@@ -120,6 +145,9 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 CREATE INDEX IF NOT EXISTS decisions_repo ON decisions (repo, at);
 CREATE INDEX IF NOT EXISTS decisions_at ON decisions (at);
+-- A pull request's decisions ("Learned from this PR", hook_learned.go, the same expression): decisions are never
+-- pruned, so without it every review page view reads and decodes all of a repository's.
+CREATE INDEX IF NOT EXISTS decisions_pr ON decisions (repo, ((body->>'pr')));
 
 -- A repository's documents: rules (markdown, one rule per "- " line), archive (retired rules), index (what
 -- indexing found), dream_last and dream_pending (dream reports).
@@ -131,16 +159,38 @@ CREATE TABLE IF NOT EXISTS repo_docs (
   PRIMARY KEY (repo, kind)
 );
 
--- Earlier versions of a repository's rules, kept before dreaming or an import rewrites them so it can be undone.
--- note says what replaced this version ("Dreaming", "Imported from a.md").
+-- Every change to a repository's rules (repo "*": the team's learnings), one row per change, written in the same
+-- transaction as the change (learnversions.go): body is the rules before it, after the rules after it (NULL on rows
+-- from before after was kept). note is a short summary ("Dreaming", "Imported from a.md"); who is a person or
+-- "prism"; source what made it (manual, chat, lesson, bypass, merge, ask, dream:<switch>, import, shared, restore);
+-- prs the pull requests it came from; auto: applied automatically ("Apply learnings automatically"); batch groups the
+-- versions one automatic apply made, so its Undo finds them; undid is the version an Undo took back. Never pruned.
 CREATE TABLE IF NOT EXISTS rule_versions (
-  id   bigserial PRIMARY KEY,
-  repo text NOT NULL,
-  at   timestamptz NOT NULL DEFAULT now(),
-  body text NOT NULL,
-  note text NOT NULL DEFAULT ''
+  id     bigserial PRIMARY KEY,
+  repo   text NOT NULL,
+  at     timestamptz NOT NULL DEFAULT now(),
+  body   text NOT NULL,
+  after  text,
+  note   text NOT NULL DEFAULT '',
+  who    text NOT NULL DEFAULT '',
+  source text NOT NULL DEFAULT '',
+  prs    integer[] NOT NULL DEFAULT '{}',
+  auto   boolean NOT NULL DEFAULT false,
+  batch  text NOT NULL DEFAULT '',
+  undid  bigint
 );
+-- A database from 1.0 has rule_versions with only (id, repo, at, body, note): the columns since are added here, before
+-- the index below reads batch.
+ALTER TABLE rule_versions
+  ADD COLUMN IF NOT EXISTS after  text,
+  ADD COLUMN IF NOT EXISTS who    text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS prs    integer[] NOT NULL DEFAULT '{}',
+  ADD COLUMN IF NOT EXISTS auto   boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS batch  text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS undid  bigint;
 CREATE INDEX IF NOT EXISTS rule_versions_repo ON rule_versions (repo, id);
+CREATE INDEX IF NOT EXISTS rule_versions_batch ON rule_versions (batch) WHERE batch <> '';
 
 -- Pull requests prism reviewed: whether each is open, merged or closed (prstate.go), and when its merge was learned
 -- from. state is '' until prism learns it; closed_at is set while it is merged or closed (the watcher stops there),
@@ -183,9 +233,9 @@ CREATE TABLE IF NOT EXISTS held_learning (
   UNIQUE (repo, number, key)
 );
 
--- Lessons the PR's people are asked to confirm on GitHub after the merge (asks.go): one row per held lesson asked
+-- Lessons the PR's people are asked to confirm on GitHub, in prism's reply or at the merge (asks.go): one row per held lesson asked
 -- about (held_id, its held_learning row). state is queued (posting is held: an admin sends it), posting, asking,
--- admin (an admin decides), confirmed, rejected or skipped. comment_id is prism's question on GitHub (0 until it is
+-- admin (an admin decides), waiting (confirmed, learned at the merge), confirmed, rejected or skipped. comment_id is prism's question on GitHub (0 until it is
 -- posted); due_at is when an unanswered question goes to an admin. body is the rest (askState): the lesson as asked
 -- now, who was asked, and the conversation on GitHub (votes, replies, corrections) for the Learnings page.
 CREATE TABLE IF NOT EXISTS lesson_asks (
@@ -219,12 +269,63 @@ CREATE TABLE IF NOT EXISTS mention_poll (
 
 -- Comments prism already acted on as a request (a @<app> mention, a review command), by the key the webhook and the
 -- poll share ("mention:owner/name:<id>", "review:owner/name:<id>"), so a restart never answers one again. Pruned
--- after 30 days.
+-- after 30 days, except review commands (one is never started again however late it is edited).
 CREATE TABLE IF NOT EXISTS handled_comments (
   key text PRIMARY KEY,
   at  timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS handled_comments_at ON handled_comments (at);
+
+-- Each change to a comment, review, thread or pull request the event router (hookevents.go) acted on, so a redelivery,
+-- the second webhook (repository and organization) or the poll finding the same change acts once. kind is a comment
+-- kind (issue_comment, review_comment, review), "thread", "pull_request" or "repository"; object is the comment's or
+-- review's id, the thread's node id, or "owner/name#number"; version is the comment's updated_at for an edit,
+-- "deleted", or another word for the action (hookVersion). repo is only for reading. Pruned after 30 days, except
+-- prism_edited and summary_edited: a person's edit of prism's comment holds for as long as the pull request is open.
+CREATE TABLE IF NOT EXISTS hook_handled (
+  kind    text NOT NULL,
+  object  text NOT NULL,
+  version text NOT NULL,
+  repo    text NOT NULL DEFAULT '',
+  at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (kind, object, version)
+);
+CREATE INDEX IF NOT EXISTS hook_handled_at ON hook_handled (at);
+
+-- prism's answer to each question asked of it on a pull request (mention.go), recorded as it is posted, so an edited
+-- or deleted question updates its answer in place (hook_mentions_edit.go). kind is the answer's comment kind
+-- (issue_comment in the conversation, review_comment in a review thread); question is the id of the comment that
+-- asked, or of the review whose body asked; answer is prism's comment. Pruned after 30 days with handled_comments.
+CREATE TABLE IF NOT EXISTS mention_answers (
+  repo     text NOT NULL,
+  number   integer NOT NULL,
+  kind     text NOT NULL,
+  question bigint NOT NULL,
+  answer   bigint NOT NULL,
+  at       timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (repo, number, kind, question)
+);
+CREATE INDEX IF NOT EXISTS mention_answers_at ON mention_answers (at);
+
+-- Without a webhook, the poll finds edited and deleted comments itself (hook_repo_poll.go). change_poll is each
+-- repository's cursor: comments updated after cursor_at are read again (GitHub's since=) and edits go through the
+-- event router. poll_comments are the comments of the pull requests prism follows, as the poll last listed them: one
+-- no longer listed was deleted. kind is issue_comment or review_comment; author and reply_to are what a deletion's
+-- event carries (GitHub can't say any more once it is gone).
+CREATE TABLE IF NOT EXISTS change_poll (
+  repo      text PRIMARY KEY,
+  cursor_at timestamptz NOT NULL
+);
+CREATE TABLE IF NOT EXISTS poll_comments (
+  repo     text NOT NULL,
+  number   integer NOT NULL,
+  kind     text NOT NULL,
+  id       bigint NOT NULL,
+  author   text NOT NULL DEFAULT '',
+  reply_to bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (kind, id)
+);
+CREATE INDEX IF NOT EXISTS poll_comments_pr ON poll_comments (repo, number);
 
 -- Model spend per month, for the monthly budget: USD estimated at list price (the Claude CLI's figure, or prism's
 -- price table for the APIs; 0 on Ollama), tokens in and out, and the number of runs.
@@ -277,6 +378,7 @@ CREATE TABLE IF NOT EXISTS code_refs (
 CREATE INDEX IF NOT EXISTS code_refs_to ON code_refs (repo, to_name, kind);
 CREATE INDEX IF NOT EXISTS code_refs_path ON code_refs (repo, path);
 CREATE INDEX IF NOT EXISTS code_refs_from ON code_refs (repo, from_symbol);
+CREATE INDEX IF NOT EXISTS code_refs_import ON code_refs (repo) WHERE kind = 'import';
 CREATE TABLE IF NOT EXISTS code_ifaces (
   id     bigserial PRIMARY KEY,
   repo   text NOT NULL,
@@ -325,6 +427,9 @@ CREATE TABLE IF NOT EXISTS graph_state (
 -- active (reviews read across it), suggested (waits for an admin) or dismissed (an admin said no; matching never
 -- brings it back). evidence is [{from, to, key, kind, weak}], at most 40, with evidence_count all of it; strength
 -- ranks what a review reads. Repositories are spelled as GitHub does; one edge per pair and kind, any case.
+-- stale_nights, stale_since and stale_reason are dreaming's flag (the "links" switch, dream_passes.go FlagLink): how
+-- many nights the link's code no longer matched (or its other repository was renamed or removed), since when, and
+-- why. A flag never removes a link; an admin does.
 CREATE TABLE IF NOT EXISTS repo_edges (
   id             bigserial PRIMARY KEY,
   from_repo      text NOT NULL,
@@ -337,10 +442,38 @@ CREATE TABLE IF NOT EXISTS repo_edges (
   strength       integer NOT NULL DEFAULT 0,
   created_by     text NOT NULL DEFAULT '',
   created_at     timestamptz NOT NULL DEFAULT now(),
-  updated_at     timestamptz NOT NULL DEFAULT now()
+  updated_at     timestamptz NOT NULL DEFAULT now(),
+  contract       text NOT NULL DEFAULT '',
+  stale_nights   integer NOT NULL DEFAULT 0,
+  stale_since    timestamptz,
+  stale_reason   text NOT NULL DEFAULT ''
 );
+-- A database from 1.0 has repo_edges without the contract and the stale flag.
+ALTER TABLE repo_edges
+  ADD COLUMN IF NOT EXISTS contract     text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS stale_nights integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS stale_since  timestamptz,
+  ADD COLUMN IF NOT EXISTS stale_reason text NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS repo_edges_pair ON repo_edges (lower(from_repo), lower(to_repo), kind);
 CREATE INDEX IF NOT EXISTS repo_edges_to ON repo_edges (lower(to_repo));
+
+-- What a link between two repositories carries, for reviews to read with it (relatedOf -> renderRelated).
+-- repo_edges.contract (above) is the link's contract note: what passes between the two sides ("web posts
+-- {email, password} to auth's POST /v1/signup and reads {token}"); note stays the admin's own "what must stay in sync".
+-- edge_rules are the pair's cross-repo rules, one per row: when from_repo changes as the rule says, to_repo needs the
+-- matching change ("adding a required field to the signup payload here needs the same field in example/web's signup
+-- form"). source is who kept it: admin (typed or approved by an admin), dream (dreaming's "Explain repo links", once
+-- an admin approved it). Model output alone never writes either: it goes through an admin proposal first.
+CREATE TABLE IF NOT EXISTS edge_rules (
+  id         bigserial PRIMARY KEY,
+  from_repo  text NOT NULL,
+  to_repo    text NOT NULL,
+  rule       text NOT NULL,
+  source     text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS edge_rules_from ON edge_rules (lower(from_repo));
+CREATE INDEX IF NOT EXISTS edge_rules_to ON edge_rules (lower(to_repo));
 
 -- Security advisories (advisory*.go). osv_queries: OSV.dev's answer for one package at one version (the ids and
 -- modified times of the advisories affecting it), reused for 6 hours. advisories: one OSV record per id, fetched
@@ -402,6 +535,36 @@ CREATE TABLE IF NOT EXISTS schedules (
   runs      jsonb NOT NULL DEFAULT '[]'
 );
 
+-- Background work and its recovery (recovery.go): one row per unit of work, id "kind:target" (review:<id>,
+-- post:<review id>, webhook:<delivery id>, job:<job> [<what it worked on>]). status is queued, running, paused,
+-- retrying, needs_attention or done; attempts counts failures in a row, crashes the times prism stopped while it ran;
+-- next_at is when it is tried again (NULL: when a person, or the budget, says so); failing_since starts the 24 hours
+-- after which a transient failure needs attention; class and reason are the last failure's (classifyErr), detail its
+-- text for admins; checkpoint points at what a retry continues from; body is what a retry needs (a webhook
+-- delivery until it is processed, a post's intent). Finished rows are pruned after 30 days.
+CREATE TABLE IF NOT EXISTS work (
+  id            text PRIMARY KEY,
+  kind          text NOT NULL,
+  target        text NOT NULL,
+  title         text NOT NULL DEFAULT '',
+  status        text NOT NULL,
+  attempts      integer NOT NULL DEFAULT 0,
+  crashes       integer NOT NULL DEFAULT 0,
+  next_at       timestamptz,
+  failing_since timestamptz,
+  class         text NOT NULL DEFAULT '',
+  reason        text NOT NULL DEFAULT '',
+  detail        text NOT NULL DEFAULT '',
+  checkpoint    text NOT NULL DEFAULT '',
+  body          jsonb NOT NULL DEFAULT '{}',
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  updated_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS work_open ON work (next_at) WHERE status <> 'done';
+CREATE INDEX IF NOT EXISTS work_done ON work (updated_at) WHERE status = 'done';
+-- The banner's count of what needs attention or waits (problemsBrief, read with every /api/me) and Problems' list.
+CREATE INDEX IF NOT EXISTS work_problems ON work (status) WHERE status IN ('needs_attention', 'paused', 'retrying');
+
 -- The audit log (audit.go): who changed what. actor is an email or "token link"; action is e.g.
 -- "settings.update"; target is what it was done to (a repository, an email, a review); detail never holds a secret.
 -- Kept for a year (the cleanup job).
@@ -449,9 +612,11 @@ func openDB(ctx context.Context, dsn string) error {
 		p.Close()
 		return fmt.Errorf("%s", pgMessage(err))
 	}
-	if _, err := p.Exec(ctx, schemaSQL); err != nil {
-		p.Close()
-		return fmt.Errorf("creating prism's tables: %w", err)
+	for _, s := range append([]string{schemaSQL}, dreamSchemas...) { // then what dreaming's switches add (registerDreamSchema)
+		if _, err := p.Exec(ctx, s); err != nil {
+			p.Close()
+			return fmt.Errorf("creating prism's tables: %w", err)
+		}
 	}
 	where := "postgres " + cfg.ConnConfig.Host
 	if cfg.ConnConfig.Port != 5432 {
@@ -549,7 +714,13 @@ func getConfig(key string, v any) bool {
 
 // putConfig stores the document; secrets in it are encrypted on the way (sealConfig, secrets.go), and what that
 // changes about the stored secrets is noted only once the write succeeded.
-func putConfig(key string, v any) error {
+func putConfig(key string, v any) error { return putConfigWith(key, v, nil) }
+
+// txWrites are more writes to make in the same transaction as another (putConfigWith).
+type txWrites = func(context.Context, pgx.Tx) error
+
+// putConfigWith is putConfig with more writes (with) in the same transaction: both are kept, or neither.
+func putConfigWith(key string, v any, with txWrites) error {
 	v, commit, err := sealConfig(key, v)
 	if err != nil {
 		return err
@@ -558,8 +729,22 @@ func putConfig(key string, v any) error {
 	if err != nil {
 		return err
 	}
-	if err := dbExec(`INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now())
-		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, s); err != nil {
+	const q = `INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now())
+		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`
+	if with == nil {
+		err = dbExec(q, key, s)
+	} else {
+		ctx, cancel := dbCtx()
+		defer cancel()
+		err = pgx.BeginFunc(ctx, pool(), func(tx pgx.Tx) error {
+			if err := with(ctx, tx); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, q, key, s)
+			return err
+		})
+	}
+	if err != nil {
 		return err
 	}
 	if commit != nil {
@@ -619,8 +804,70 @@ func putRepoJSON(repo, kind string, v any) error {
 	return putRepoDoc(repo, kind, string(b))
 }
 
+// ---- files an admin writes by hand ----
+
+// adminFiles are files an admin edits by hand in the data folder: the price overrides (prices.go) and the local seed
+// of security facts (taint.go). prism keeps a copy of each in the database (config "file:<name>") whenever it reads a
+// changed one, and puts a missing one back at start-up (restoreAdminFiles), so a lost disk doesn't lose them. The file
+// stays the place to edit them; to clear one, empty it (deleting it brings the stored copy back at the next start).
+var adminFiles = []string{"prices.json", "system/system.md"}
+
+var adminSeen struct {
+	sync.Mutex
+	mod map[string]time.Time // path -> the modification time last stored
+}
+
+// readAdminFile reads one of adminFiles (nil when it isn't there) and stores it when it changed since prism last did.
+func readAdminFile(name string) []byte {
+	p := filepath.Join(dataDir(), filepath.FromSlash(name))
+	fi, err := os.Stat(p)
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	adminSeen.Lock()
+	defer adminSeen.Unlock()
+	if adminSeen.mod == nil {
+		adminSeen.mod = map[string]time.Time{}
+	}
+	if !fi.ModTime().Equal(adminSeen.mod[p]) {
+		if err := putConfig("file:"+name, string(b)); err != nil {
+			log.Printf("storing %s in the database: %v", tilde(p), err)
+		} else {
+			adminSeen.mod[p] = fi.ModTime()
+		}
+	}
+	return b
+}
+
+// restoreAdminFiles writes back, at start-up, each of adminFiles that is missing on disk and stored in the database
+// (a new machine, a lost disk).
+func restoreAdminFiles() {
+	for _, name := range adminFiles {
+		p := filepath.Join(dataDir(), filepath.FromSlash(name))
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		var body string
+		if !getConfig("file:"+name, &body) {
+			continue
+		}
+		os.MkdirAll(filepath.Dir(p), privDir)
+		if err := os.WriteFile(p, []byte(body), privFile); err != nil {
+			log.Printf("restoring %s: %v", tilde(p), err)
+			continue
+		}
+		log.Printf("restored %s from the database", tilde(p))
+	}
+}
+
 // ---- connecting ----
 
+// databaseFile is one of the two files that stay on local disk (with secret.key, secrets.go): it holds the address of
+// the database, so it can't be kept in it. Losing it means passing -db (or PRISM_DATABASE_URL) again.
 func databaseFile() string { return filepath.Join(dataDir(), "database.json") }
 
 // databaseURL: the environment wins, then what `prism -db` saved.

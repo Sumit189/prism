@@ -1,13 +1,14 @@
 package main
 
-// The audit log: who changed what, for admins (Settings → Server). Every successful call to a route in auditActions
-// is one row, written by the api wrapper (server.go, runAudited): the action, who called (an email, or "token link"),
+// The audit log: who changed what, for admins (Settings → Server). Every successful call to a route that isn't a GET
+// (and isn't in auditExempt) is one row, written by the api wrapper (server.go, runAudited): the action, who called (an email, or "token link"),
 // what it was done to (from the route's path, or what the handler noted with noteAudit) and, when the call changed
 // the settings, which sections and fields changed (names only: never a value, so never a secret). A call that changed
 // the settings and then failed is a row too, with the error. Only the call's own writes are named: updateSettings
 // names each write's changes under the settings lock (noteSettingsWrite), for the request on whose goroutine it
 // runs; a sign-in, a background job or another admin's request writing at the same time is never on this row.
-// Sign-ins, successful or not, are rows too (auth.go); failures from one address are one row a minute, with a count.
+// Sign-ins, successful or not, are rows too (auth.go); the same failure (address, reason, account) is one row a
+// minute, with a count.
 // Rows are kept for a year (pruneAudit, the cleanup job).
 
 import (
@@ -21,6 +22,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -34,7 +36,9 @@ import (
 
 const auditKeepDays = 365
 
-// auditActions: the routes that are audited, and the action each one records.
+// auditActions: the action each audited route records. Every route that isn't a GET is audited unless auditExempt
+// names it: one missing from here records an action made from its path (auditDerivedAction), and a test asks every
+// new route to be in one of the two.
 var auditActions = map[string]string{
 	"PUT /api/settings":                                    "settings.update",
 	"PUT /api/setup":                                       "settings.setup",
@@ -62,26 +66,91 @@ var auditActions = map[string]string{
 	"POST /api/integrations/{kind}":                        "integration.token_create",
 	"DELETE /api/integrations/{kind}":                      "integration.token_delete",
 	"PUT /api/integrations/dream":                          "schedule.dream",
+	"PUT /api/dream/settings":                              "dream.settings",
+	"POST /api/dream/run":                                  "dream.run_all",
 	"PUT /api/schedules/{id}":                              "schedule.update",
 	"POST /api/schedules/{id}/run":                         "schedule.run",
+	"POST /api/problems/{id}/retry":                        "problem.retry",
+	"POST /api/problems/{id}/dismiss":                      "problem.dismiss",
+	"POST /api/problems/{id}/remove":                       "problem.repo_remove",
+	"POST /api/problems/{id}/keep":                         "problem.repo_keep",
 	"PUT /api/learnings/{owner}/{repo}":                    "learnings.edit",
 	"POST /api/learnings/{owner}/{repo}/import":            "learnings.import",
 	"POST /api/learnings/{owner}/{repo}/chat/{id}":         "learnings.chat_apply",
 	"POST /api/learnings/{owner}/{repo}/asks/{id}":         "learnings.ask_decide",
+	"POST /api/learned/{owner}/{repo}/{number}/undo":       "learnings.undo_rule",
 	"POST /api/repos/{owner}/{name}/chat/{id}/rule":        "learnings.rule_add",
 	"POST /api/repos/{owner}/{name}/chat/{id}/rule/ignore": "learnings.rule_ignore",
 	"POST /api/dream/{owner}/{repo}":                       "dream.run",
 	"POST /api/dream/{owner}/{repo}/apply":                 "dream.apply",
 	"POST /api/dream/{owner}/{repo}/discard":               "dream.discard",
 	"POST /api/dream/{owner}/{repo}/restore":               "learnings.restore",
+	"POST /api/dream/{owner}/{repo}/catalog/{id}/remove":   "dream.catalog_remove",
+	"POST /api/learnings/team/restore":                     "learnings.team_restore",
+	"POST /api/learnings/{owner}/{repo}/restore":           "learnings.restore",
+	"POST /api/learnings/{owner}/{repo}/chat/{id}/undo":    "learnings.auto_undo",
+	"PUT /api/learnings/team/auto":                         "learnings.team_auto",
 	"POST /api/edges/{id}/accept":                          "map.edge_accept",
 	"POST /api/edges/{id}/dismiss":                         "map.edge_dismiss",
+	"POST /api/edges/{id}/restore":                         "map.edge_restore",
 	"POST /api/map/chat/{id}/apply":                        "map.chat_apply",
 	"POST /api/map/chat/{id}/dismiss":                      "map.chat_dismiss",
 	"POST /api/reviews/{id}/chat/{msg}/apply":              "finding.chat_apply",
 	"POST /api/reviews/{id}/submit":                        "review.post",
+	"POST /api/reviews/{id}/more":                          "review.post_more",
 	"POST /api/reviews/{id}/learn":                         "review.learn",
+	"POST /api/reviews/{id}/same/{sid}":                    "review.same_change",
 	"DELETE /api/reviews/{id}":                             "review.delete",
+	"POST /api/reviews":                                    "review.start",
+	"POST /api/reviews/{id}/stop":                          "review.stop",
+	"POST /api/reviews/{id}/resume":                        "review.resume",
+	"POST /api/reviews/{id}/explain":                       "review.explain",
+	"POST /api/reviews/{id}/summary":                       "review.post_summary",
+	"POST /api/reviews/{id}/diagrams":                      "review.post_diagrams",
+	"POST /api/reviews/{id}/chat/{msg}/dismiss":            "finding.chat_dismiss",
+	"POST /api/repos/{owner}/{name}/advisories/scan":       "repo.advisories_scan",
+	"POST /api/problems/pauses/{scope}/clear":              "problem.pause_clear",
+}
+
+// auditExempt: the routes that aren't GETs but change nothing worth a row, and why.
+var auditExempt = map[string]string{
+	"POST /api/setup/database":                "names the database before there is one to write the row to",
+	"POST /api/github-app/manifest":           "builds the manifest GitHub is sent to; creating the App is github_app.create",
+	"POST /api/reviews/{id}/chat":             "a chat message: kept in its chat, with who wrote it",
+	"POST /api/learnings/{owner}/{repo}/chat": "a chat message: kept in its chat, with who wrote it",
+	"POST /api/map/chat":                      "a chat message: kept in its chat, with who wrote it",
+	"POST /api/repos/{owner}/{name}/chat":     "a chat message: kept in its chat, with who wrote it",
+	"POST /api/attention/read":                "marks what the person has read",
+	"POST /api/reviews/{id}/watch":            "Check GitHub now: reads the pull request",
+	"POST /api/integrations/slack/test":       "a test message to the chosen Slack channel",
+	"POST /api/preview":                       "renders text, writes nothing",
+}
+
+// auditActionOf is the action a call to the route pattern records, and whether it is audited.
+func auditActionOf(pattern string) (string, bool) {
+	if a, ok := auditActions[pattern]; ok {
+		return a, true
+	}
+	if _, ok := auditExempt[pattern]; ok || strings.HasPrefix(pattern, "GET ") {
+		return "", false
+	}
+	return auditDerivedAction(pattern), true
+}
+
+// auditDerivedAction names a route's action from its path: "POST /api/repos/{owner}/{name}/thing" is "repos.thing",
+// a DELETE adds ".delete".
+func auditDerivedAction(pattern string) string {
+	method, path, _ := strings.Cut(pattern, " ")
+	var parts []string
+	for _, s := range strings.Split(strings.TrimPrefix(path, "/api/"), "/") {
+		if s != "" && !strings.HasPrefix(s, "{") {
+			parts = append(parts, s)
+		}
+	}
+	if method == "DELETE" {
+		parts = append(parts, "delete")
+	}
+	return strings.Join(parts, ".")
 }
 
 // ---- what a handler adds ----
@@ -118,7 +187,7 @@ func noteAudit(r *http.Request, target string, kv ...any) {
 
 // auditActor is who made the request: their email, or "token link".
 func auditActor(r *http.Request) string {
-	if a := requester(r); a != "you" {
+	if a := whoFrom(r).Email; a != "" {
 		return a
 	}
 	return "token link"
@@ -143,7 +212,7 @@ func auditTarget(r *http.Request) string {
 // runAudited calls h, the handler of the route pattern, and when the route is audited writes its row: when the call
 // succeeded, and when it failed after changing the settings (detail.error says how it failed).
 func runAudited(pattern string, r *http.Request, h func(*http.Request) (any, error)) (any, error) {
-	action, audited := auditActions[pattern]
+	action, audited := auditActionOf(pattern)
 	if !audited {
 		return h(r)
 	}
@@ -154,7 +223,8 @@ func runAudited(pattern string, r *http.Request, h func(*http.Request) (any, err
 		return h(r)
 	}()
 	n.mu.Lock()
-	changed := len(n.changed) > 0
+	// a call that wrote to a pull request before it failed is kept too: what it posted there stays posted
+	changed := len(n.changed) > 0 || n.detail["posted_reply"] == true
 	n.mu.Unlock()
 	if err == nil || changed {
 		auditAPI(r, action, n, err)
@@ -320,24 +390,38 @@ func auditSignIn(r *http.Request, email string) {
 	audit(email, "signin.success", email, map[string]any{"ip": clientIP(r)})
 }
 
-// signInFailureWindow: failed sign-ins from one address are one row per window, its count going up.
+// signInFailureWindow: the same failed sign-in (one address, one reason, one account) is one row per window, its
+// count going up.
 const signInFailureWindow = time.Minute
 
 var signInFailures = struct {
 	sync.Mutex
-	by map[string]*signInFailureRow // by client address
+	by map[string]*signInFailureRow // by signInFailureKey
 }{by: map[string]*signInFailureRow{}}
 
-type signInFailureRow struct {
-	id    int64
-	since time.Time
-	count int
+// signInFailureKey groups failed sign-ins: behind a reverse proxy every client has the proxy's address, so the
+// address alone would hide a second person's failure, or another reason, under the first one's row.
+func signInFailureKey(ip, why, email string) string {
+	return ip + "|" + why + "|" + strings.ToLower(email)
 }
 
+type signInFailureRow struct {
+	id      int64
+	since   time.Time
+	count   int
+	written int       // the count the row holds
+	wroteAt time.Time // when it was last written
+}
+
+// signInFailureWriteEvery: a repeat raises the row's count in memory and writes it at most this often; the rest is
+// written when the row's window is over (the next failure, or the cleanup job: flushSignInFailures). A flood of
+// failed callbacks is then a write every few seconds, not one per request on one hot row.
+const signInFailureWriteEvery = 10 * time.Second
+
 // auditSignInFailure records a refused sign-in and why. email is the address Google returned: the actor and target
-// only when Google verified it (verified); an unverified one is only a claim, kept in the detail. Failures from one
-// address within signInFailureWindow are one row: the first, whose detail.count counts them all, so a flood of
-// failed callbacks can't flood the log.
+// only when Google verified it (verified); an unverified one is only a claim, kept in the detail. The same failure
+// (address, reason, account) within signInFailureWindow is one row: the first, whose detail.count counts them all, so
+// a flood of failed callbacks can't flood the log. The database is written outside the lock.
 func auditSignInFailure(r *http.Request, why, email string, verified bool) {
 	ip := clientIP(r)
 	actor, target, detail := "unknown", "", map[string]any{"reason": why, "ip": ip, "count": 1}
@@ -346,37 +430,146 @@ func auditSignInFailure(r *http.Request, why, email string, verified bool) {
 	} else if email != "" {
 		detail["claimed_email"] = email
 	}
-	now := time.Now()
+	key, now := signInFailureKey(ip, why, email), time.Now()
 	signInFailures.Lock()
-	defer signInFailures.Unlock()
-	if f := signInFailures.by[ip]; f != nil && now.Sub(f.since) < signInFailureWindow {
+	if f := signInFailures.by[key]; f != nil && now.Sub(f.since) < signInFailureWindow {
 		f.count++
-		if f.id != 0 {
-			if err := dbExec(`UPDATE audit_log SET detail = jsonb_set(detail, '{count}', to_jsonb($2::int)) WHERE id = $1`, f.id, f.count); err != nil {
-				log.Printf("audit log: signin.failure: %v", err)
-			}
+		var id int64
+		n := 0
+		if f.id != 0 && now.Sub(f.wroteAt) >= signInFailureWriteEvery { // id 0: still being written; its writer sets the count
+			id, n, f.written, f.wroteAt = f.id, f.count, f.count, now
+		}
+		signInFailures.Unlock()
+		if id != 0 {
+			setSignInFailureCount(id, n)
 		}
 		return
 	}
+	stale := takeSignInFailures(now, false)
+	f := &signInFailureRow{since: now, count: 1}
+	signInFailures.by[key] = f
+	signInFailures.Unlock()
+	for id, n := range stale {
+		setSignInFailureCount(id, n)
+	}
+	id := audit(actor, "signin.failure", target, detail)
+	signInFailures.Lock()
+	f.id, f.written, f.wroteAt = id, f.count, time.Now()
+	n := f.count
+	signInFailures.Unlock()
+	if id != 0 && n > 1 {
+		setSignInFailureCount(id, n)
+	}
+}
+
+// takeSignInFailures drops the rows whose window is over and returns the counts they still have to write (id -> count);
+// all: the counts of the open rows too. The caller holds signInFailures and writes them after unlocking.
+func takeSignInFailures(now time.Time, all bool) map[int64]int {
+	out := map[int64]int{}
 	for k, f := range signInFailures.by {
-		if now.Sub(f.since) >= signInFailureWindow {
+		over := now.Sub(f.since) >= signInFailureWindow
+		if (over || all) && f.id != 0 && f.count > f.written {
+			out[f.id] = f.count
+			f.written, f.wroteAt = f.count, now
+		}
+		if over {
 			delete(signInFailures.by, k)
 		}
 	}
-	signInFailures.by[ip] = &signInFailureRow{id: audit(actor, "signin.failure", target, detail), since: now, count: 1}
+	return out
 }
 
-// clientIP is the address the request came from: the peer's, as prism reads no X-Forwarded-* header (behind a
-// reverse proxy it is the proxy's).
-func clientIP(r *http.Request) string {
-	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return h
+// flushSignInFailures writes every count not written yet (the cleanup job; tests).
+func flushSignInFailures() {
+	signInFailures.Lock()
+	out := takeSignInFailures(time.Now(), true)
+	signInFailures.Unlock()
+	for id, n := range out {
+		setSignInFailureCount(id, n)
 	}
-	return r.RemoteAddr
+}
+
+// setSignInFailureCount raises a failure row's count to n (never lowers it: two updates may land out of order).
+func setSignInFailureCount(id int64, n int) {
+	if err := dbExec(`UPDATE audit_log SET detail = jsonb_set(detail, '{count}', to_jsonb(GREATEST(COALESCE((detail->>'count')::int, 0), $2::int))) WHERE id = $1`, id, n); err != nil {
+		log.Printf("audit log: signin.failure: %v", err)
+	}
+}
+
+// clientIP is the address the request came from, for the sign-in rate limit and the audit log's "ip": the peer's;
+// when the peer is a reverse proxy named in PRISM_TRUSTED_PROXIES (comma-separated addresses or CIDRs), the
+// right-most X-Forwarded-For address that isn't one of those proxies (the left-most when all are). X-Forwarded-For is
+// read only from a trusted peer: anyone else could write any address into it.
+func clientIP(r *http.Request) string {
+	peer := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(peer); err == nil {
+		peer = h
+	}
+	trusted := trustedProxies()
+	if len(trusted) == 0 || !ipIn(peer, trusted) {
+		return peer
+	}
+	var hops []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		for h := range strings.SplitSeq(v, ",") {
+			if h = strings.TrimSpace(h); net.ParseIP(h) != nil {
+				hops = append(hops, h)
+			}
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		if !ipIn(hops[i], trusted) {
+			return hops[i]
+		}
+	}
+	if len(hops) > 0 {
+		return hops[0]
+	}
+	return peer
+}
+
+// trustedProxies parses PRISM_TRUSTED_PROXIES; an entry that is neither an address nor a CIDR is logged and skipped.
+func trustedProxies() []*net.IPNet {
+	var out []*net.IPNet
+	for e := range strings.SplitSeq(os.Getenv("PRISM_TRUSTED_PROXIES"), ",") {
+		if e = strings.TrimSpace(e); e == "" {
+			continue
+		}
+		if !strings.Contains(e, "/") {
+			if ip := net.ParseIP(e); ip != nil {
+				bits := 128
+				if ip.To4() != nil {
+					bits = 32
+				}
+				e += "/" + strconv.Itoa(bits)
+			}
+		}
+		_, n, err := net.ParseCIDR(e)
+		if err != nil {
+			log.Printf("PRISM_TRUSTED_PROXIES: %q is not an address or CIDR: skipped", e)
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func ipIn(s string, nets []*net.IPNet) bool {
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return false
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // pruneAudit drops rows older than a year (the cleanup job).
 func pruneAudit() {
+	flushSignInFailures() // counts of failed sign-ins whose minute is over and nothing came after
 	if err := dbExec(`DELETE FROM audit_log WHERE at < now() - make_interval(days => $1)`, auditKeepDays); err != nil {
 		log.Printf("audit log: %v", err)
 	}

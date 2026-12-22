@@ -194,6 +194,7 @@ STEP 5. SYSTEMD SERVICE
     Environment=HOME=/var/lib/prism
     Environment=PRISM_HOME=/var/lib/prism
     Environment=PATH=/var/lib/prism/.local/bin:/usr/local/bin:/usr/bin:/bin
+    Environment=PRISM_TRUSTED_PROXIES=127.0.0.1
     WorkingDirectory=/var/lib/prism
     ExecStart=/usr/local/bin/prism -host 127.0.0.1 -port 4517 -no-open
     Restart=always
@@ -226,15 +227,18 @@ STEP 5. SYSTEMD SERVICE
   over plain HTTP to the network.
 
 STEP 6. REVERSE PROXY WITH HTTPS
-- prism has no TLS and reads no X-Forwarded-* headers. Put a proxy on 443 in front of 127.0.0.1:4517, at the
-  root of YOUR_DOMAIN.
+- prism has no TLS. Put a proxy on 443 in front of 127.0.0.1:4517, at the root of YOUR_DOMAIN. prism reads
+  X-Forwarded-For only from the addresses in PRISM_TRUSTED_PROXIES (127.0.0.1 in the unit above: the proxy on this
+  server), for the sign-in rate limit and the audit log's addresses. Caddy sets that header itself; with nginx add
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for. A load balancer in front: add its CIDR too.
 - Before you start: dig +short YOUR_DOMAIN must print this server's public IP, and ports 80 and 443 must be open
   (step 12 firewall). The proxy needs both to get a certificate.
 - GET /api/reviews/{id}/events is Server-Sent Events (text/event-stream, a ping every 20s, open while a review
   runs). The proxy must not buffer it and must allow long connections.
 - prism sets no security headers; add them at the proxy. It bounds slow request headers (10s) and idle connections
   (2 min), and reads webhook bodies only when signed and of declared length, within a deadline set by that length
-  (5s plus 1s per MB, at most 30s) and 64 MB held at once, but sets no write timeout (the event stream stays open):
+  (5s plus 1s per MB, at most 30s) and a budget of bytes held at once (16 MB for bodies of 1 MB or less, 64 MB for larger ones, and only a
+  part of each per client address), but sets no write timeout (the event stream stays open):
   keep the proxy's own timeouts too.
 - Caddy: install it (apt-get install -y caddy, or Caddy's official apt repository if the distro has none). Then
   /etc/caddy/Caddyfile:
@@ -263,6 +267,9 @@ STEP 7. FIRST SIGN-IN, HOLD POSTING, PUBLIC URL, GOOGLE, MEMBERS
     sudo journalctl -u prism --no-pager | grep 'running at' | tail -1
     ssh -L 4517:127.0.0.1:4517 SERVER     # from their computer, then open http://127.0.0.1:4517/?t=TOKEN
   Anyone who can read the journal (the adm and systemd-journal groups) can see this token until the next restart.
+  Once Google sign-in and an admin account exist (below), prism stops printing it to a log: the line says
+  "admin token link not printed". To get it again, add -print-token to ExecStart and restart (then remove it). To
+  turn the token link off altogether, add -no-token-link: everyone, admins included, signs in with Google.
 - FIRST, before anything in the setup wizard: Settings > Posting and budget, uncheck "Post reviews
   automatically". It is on by default, and the wizard offers Model, GitHub and Repositories right away.
 - The setup wizard opens for admins. Its steps are You, Database, Sign-in, Model, GitHub, Repositories, Done.

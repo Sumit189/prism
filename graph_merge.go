@@ -114,7 +114,11 @@ func startGraph(owner, name string, o graphOpts, after ...func(*graphResult, err
 	go func() {
 		job := &graphJob{opts: o, after: after}
 		for job != nil {
-			res, err := buildGraph(owner, name, job.opts)
+			var res *graphResult
+			var err error
+			if perr := noPanic("code graph "+key, func() error { res, err = buildGraph(owner, name, job.opts); return nil }); perr != nil {
+				res, err = nil, fmt.Errorf("the code graph build stopped with an internal error")
+			}
 			if err != nil {
 				log.Printf("code graph %s/%s: %v", owner, name, err)
 			}
@@ -155,11 +159,13 @@ var graphOnMerge = graphOnMergeReal
 func graphOnMergeReal(owner, name, why string) {
 	advisoryOnMerge(owner, name, why) // the main branch's dependencies against known advisories (advisory_main.go)
 	if !keepsIndex(owner, name) {
+		workDone("job", "graph-merge "+owner+"/"+name) // a retry of a repository no longer kept up to date: nothing to retry
+		dreamOnMerge(owner, name, why)                 // dreaming's instant parts (dream_passes.go), on the graph as it is
 		return
 	}
 	c, _ := repoConfig(owner, name)
 	o, n, _ := strings.Cut(c.Repo, "/")
-	h := sched.begin("graph-merge", why+" in "+c.Repo) // its run on the Schedules page
+	h := sched.begin("graph-merge", why+" in "+c.Repo, c.Repo) // its run on the Schedules page
 	startGraph(o, n, graphOpts{Reason: why}, func(res *graphResult, err error) {
 		out := RunOut{Msg: c.Repo, Link: "#/repos/" + c.Repo}
 		if err == nil && res != nil {
@@ -167,6 +173,7 @@ func graphOnMergeReal(owner, name, why string) {
 			out.Msg = fmt.Sprintf("%s at %s: %s, %d %s changed", c.Repo, shortSHA(res.State.Head), orDash(res.State.Mode), res.Delta.Changed, plural(res.Delta.Changed, "file", "files"))
 		}
 		h.done(out, err)
+		dreamOnMerge(o, n, why) // after the graph and its link matching: dreaming's instant parts (dream_passes.go)
 	})
 }
 
@@ -180,7 +187,7 @@ func graphCheckTargets() []RepoCfg {
 		return nil
 	}
 	for _, c := range getSettings().Repos {
-		if c.KeepIndex {
+		if c.KeepIndex && repoStopped(c) == "" { // not an archived or deleted one (hook_repo.go)
 			out = append(out, c)
 		}
 	}
@@ -232,10 +239,10 @@ func graphCheckReal(owner, name string) {
 	if !keepsIndex(owner, name) || graphRunning(repoKey(owner, name)) != nil {
 		return
 	}
-	st := loadGraphState(repoKey(owner, name))
-	if st != nil && st.ErrorAt != nil && time.Since(*st.ErrorAt) < 6*time.Hour {
-		return // failed lately (too large, no access, a file it can't store): not every pass, graph or no graph
+	if c, _ := repoConfig(owner, name); failedLately("job", "graph-merge "+c.Repo) {
+		return // failed lately (too large, no access, a file it can't store): the recovery policy says when to try again
 	}
+	st := loadGraphState(repoKey(owner, name))
 	if st != nil && st.BuiltAt != nil {
 		head, err := remoteHead(owner, name, configuredMainBranch(owner, name))
 		if err != nil || head == "" || head == st.Head {
@@ -298,8 +305,7 @@ func descDecision(d GraphDelta, ix *RepoIndex, lastAuto *time.Time, now time.Tim
 
 // refreshDescription decides after a build on merge, records why, and refreshes the description when it is stale.
 func refreshDescription(owner, name string, res *graphResult) {
-	key := repoKey(owner, name)
-	st := loadGraphState(key)
+	st := loadGraphState(repoKey(owner, name))
 	var last *time.Time
 	if st != nil {
 		last = st.DescRefreshedAt
@@ -308,32 +314,43 @@ func refreshDescription(owner, name string, res *graphResult) {
 		return
 	}
 	ok, why := descDecision(res.Delta, loadIndex(owner, name), last, time.Now())
-	// desc_refreshed_at (the gap between automatic refreshes) is set only once the description was written
-	note := func(refreshed bool, s string) {
-		q := `UPDATE graph_state SET desc_note = $2, desc_at = now() WHERE repo = $1`
-		if refreshed {
-			q = `UPDATE graph_state SET desc_note = $2, desc_at = now(), desc_refreshed_at = now() WHERE repo = $1`
-		}
-		if err := dbExec(q, key, clipRunes(s, 600)); err != nil {
-			log.Printf("code graph %s: %v", key, err)
-		}
-		log.Printf("index %s/%s on merge: %s", owner, name, s)
-	}
 	if !ok {
-		note(false, why)
+		descNote(owner, name, false, why)
 		return
 	}
-	reason := strings.TrimSuffix(strings.TrimPrefix(why, "Refreshed: "), ".")
-	note(false, "Refreshing: "+reason+".")
+	indexOnMerge(owner, name, strings.TrimSuffix(strings.TrimPrefix(why, "Refreshed: "), "."))
+}
+
+// descNote records why the description was or wasn't refreshed. desc_refreshed_at (the gap between automatic
+// refreshes) is set only once the description was written.
+func descNote(owner, name string, refreshed bool, s string) {
+	key := repoKey(owner, name)
+	q := `UPDATE graph_state SET desc_note = $2, desc_at = now() WHERE repo = $1`
+	if refreshed {
+		q = `UPDATE graph_state SET desc_note = $2, desc_at = now(), desc_refreshed_at = now() WHERE repo = $1`
+	}
+	if err := dbExec(q, key, clipRunes(s, 600)); err != nil {
+		log.Printf("code graph %s: %v", key, err)
+	}
+	log.Printf("index %s/%s on merge: %s", owner, name, s)
+}
+
+// indexOnMerge refreshes the description for reason. Its end is recorded as the "index-merge" job's (recovery.go):
+// a failure (a usage limit, a timeout) is retried by the recovery policy, after the reset for a limit, as dreaming
+// is, instead of waiting for the next merge.
+func indexOnMerge(owner, name, reason string) {
+	descNote(owner, name, false, "Refreshing: "+reason+".")
 	started := startIndexWith(owner, name, "prism (on merge)", false, func(err error) {
+		jobEnded("index-merge", owner+"/"+name, err)
 		if err != nil {
-			note(false, "Not refreshed ("+reason+"): the index failed: "+clipRunes(err.Error(), 300))
+			descNote(owner, name, false, "Not refreshed ("+reason+"): the index failed: "+clipRunes(err.Error(), 300)+"; prism tries again by itself.")
 			return
 		}
-		note(true, why)
+		descNote(owner, name, true, "Refreshed: "+reason+".")
 	})
 	if !started {
-		note(false, "Not refreshed ("+reason+"): an index of this repository was already running.")
+		descNote(owner, name, false, "Not refreshed ("+reason+"): an index of this repository was already running.")
+		jobEnded("index-merge", owner+"/"+name, skipped("an index of this repository was already running")) // a retry waits again
 	}
 }
 

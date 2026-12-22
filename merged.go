@@ -34,6 +34,9 @@ func (c *RepoCfg) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return err
 	}
+	if p.AskAutoApply { // the old "Apply unanswered lessons automatically" is now "Apply learnings automatically"
+		p.AutoLearn, p.AskAutoApply = true, false
+	}
 	*c = RepoCfg(p)
 	return nil
 }
@@ -73,7 +76,8 @@ func finishMerged(o, n string, num int) {
 	mergedReading.Delete(fmt.Sprintf("%s#%d", repoKey(o, n), num))
 }
 
-// unclaimMerged: a failed read is tried again by the next poll.
+// unclaimMerged: a failed read can be read again: by the recovery runner's retry (recovery.go), which the poll leaves
+// it to (failedLately), or by the next poll when the read ended without a failure on record.
 func unclaimMerged(o, n string, num int) {
 	if err := dbExec(`UPDATE pull_requests SET learned_at = NULL, learn_claimed = NULL WHERE repo = $1 AND number = $2`, repoKey(o, n), num); err != nil {
 		log.Printf("merged %s/%s#%d: releasing the claim: %v", o, n, num, err)
@@ -133,9 +137,24 @@ var learnFromMerged = func(o, n string, num int, base string) (int, error) {
 		unclaimMerged(o, n, num)
 		return 0, nil
 	}
-	// resolved threads a person started: the team agreed the point mattered
+	// resolved threads a person started: the team agreed the point mattered. Only a thread someone with write access
+	// started teaches: on a public repository anyone can open one, and its resolution after a writer's reply often
+	// means "won't do" (as every other path that learns from GitHub: learnFromThread, the asks). Replies by people
+	// without write access are marked so in what the model reads, and a rule from a thread that has any goes to an
+	// admin (Protected), never applied by itself.
+	writer := map[string]bool{} // per login, asked once per merge
+	isWriter := func(login string) bool {
+		k := strings.ToLower(login)
+		ok, seen := writer[k]
+		if !seen {
+			ok = writes(o, n, login)
+			writer[k] = ok
+		}
+		return ok
+	}
 	var b strings.Builder
 	byID := map[string]ghThread{}
+	outsider := map[string]bool{} // threads with text by someone without write access
 	for _, t := range pt.Threads {
 		cs := t.Comments.Nodes
 		if !t.IsResolved || len(cs) == 0 {
@@ -145,10 +164,18 @@ var learnFromMerged = func(o, n string, num int, base string) (int, error) {
 		if a := cs[0].Author.Login; isBot(a) || isPrismComment(kindReviewComment, cs[0].DatabaseID, a, cs[0].Body, me) || fpMarker.MatchString(cs[0].Body) {
 			continue
 		}
+		if a := cs[0].Author.Login; a == "" || !isWriter(a) {
+			continue
+		}
 		byID[t.ID] = t
 		fmt.Fprintf(&b, "<thread id=%q path=%q line=%d>\n", t.ID, t.Path, t.line())
 		for _, cm := range cs {
-			fmt.Fprintf(&b, "%s: %s\n", cm.Author.Login, clipRunes(strings.Join(strings.Fields(cm.Body), " "), 800))
+			who := cm.Author.Login
+			if l := cm.Author.Login; l == "" || isBot(l) || !isWriter(l) {
+				who += " (no write access)"
+				outsider[t.ID] = true
+			}
+			fmt.Fprintf(&b, "%s: %s\n", who, clipRunes(strings.Join(strings.Fields(cm.Body), " "), 800))
 		}
 		b.WriteString("</thread>\n")
 	}
@@ -158,6 +185,7 @@ var learnFromMerged = func(o, n string, num int, base string) (int, error) {
 	// one merged PR read at a time: a release merging twenty PRs must not start twenty checkouts and Claude runs
 	mergedSlot <- struct{}{}
 	defer func() { <-mergedSlot }()
+	workRunning("job", fmt.Sprintf("learn-merged %s/%s#%d", o, n, num)) // a retry waited "queued" for the slot (retryJob)
 	if why := overBudget(); why != "" {
 		unclaimMerged(o, n, num)
 		return 0, fmt.Errorf("not read: %s", why)
@@ -205,7 +233,8 @@ var learnFromMerged = func(o, n string, num int, base string) (int, error) {
 			fmt.Fprintf(&text, " My review missed it: %s", it.WhyMissed)
 		}
 		text.WriteString("\n\n")
-		p.Changes = append(p.Changes, RuleChange{Op: "add", Text: strings.Join(strings.Fields(it.Rule), " "), Why: it.Why, Category: it.Category})
+		p.Changes = append(p.Changes, RuleChange{Op: "add", Text: strings.Join(strings.Fields(it.Rule), " "), Why: it.Why, Category: it.Category,
+			Protected: outsider[it.Thread]}) // words from outside the team: an admin decides
 		if p.Regression == nil && reviewID != "" && it.Path != "" && it.EndLine > 0 {
 			p.Regression = &Regression{PR: num, ReviewID: reviewID, Path: it.Path, StartLine: it.StartLine, EndLine: it.EndLine}
 		}
@@ -215,7 +244,7 @@ var learnFromMerged = func(o, n string, num int, base string) (int, error) {
 	}
 	head := fmt.Sprintf("#%d (%s) merged. Of the %d review %s people resolved, %d raised %s my review didn’t:\n\n", num, in.PR.Title,
 		len(byID), plural(len(byID), "thread", "threads"), len(p.Changes), plural(len(p.Changes), "a point", "points"))
-	if _, err := appendLearnChat(o, n, LearnMsg{Role: "prism", At: time.Now().Format(time.RFC3339), PR: num, Source: "merged",
+	if _, err := postProposal(o, n, LearnMsg{Role: "prism", At: time.Now().Format(time.RFC3339), PR: num, Source: "merged",
 		Text: head + strings.TrimSpace(text.String()) + "\n\nKeep these rules?", Proposal: p}); err != nil {
 		unclaimMerged(o, n, num) // nothing was saved: the next poll reads it again
 		return 0, err
@@ -292,6 +321,9 @@ func pollMergedOf(c RepoCfg) {
 		num := p.Number
 		at, _ := time.Parse(time.RFC3339, p.MergedAt)
 		prStateNow(o, n, num, "merged", p.Base, at)
+		if failedLately("job", fmt.Sprintf("learn-merged %s#%d", c.Repo, num)) {
+			continue // its read failed: the recovery policy says when to try again (recovery.go), not every pass
+		}
 		learnMergedRun(c.Repo, o, n, num, p.Base)
 	}
 }
@@ -299,7 +331,7 @@ func pollMergedOf(c RepoCfg) {
 // learnMergedRun learns from one merged pull request, and records it on the Schedules page (the "learn-merged" job)
 // when it read anything: a merge it had already read, or one into another branch, is not a run.
 func learnMergedRun(repo, o, n string, num int, base string) {
-	h := sched.begin("learn-merged", fmt.Sprintf("merge of #%d in %s", num, repo))
+	h := sched.begin("learn-merged", fmt.Sprintf("merge of #%d in %s", num, repo), fmt.Sprintf("%s#%d", repo, num))
 	k, err := learnFromMerged(o, n, num, base)
 	switch {
 	case err != nil:
@@ -310,5 +342,5 @@ func learnMergedRun(repo, o, n string, num int, base string) {
 		h.drop()
 		return
 	}
-	h.done(RunOut{Msg: fmt.Sprintf("%s#%d: %d %s proposed in the learnings chat", repo, num, k, plural(k, "rule", "rules")), Link: "#/learnings/" + repo}, err)
+	h.done(RunOut{Msg: fmt.Sprintf("%s#%d: %d %s proposed in the learnings chat", repo, num, k, plural(k, "rule", "rules")), Link: fmt.Sprintf("#/learned/%s/%d", repo, num)}, err) // the PR's "Learned from this PR" panel
 }

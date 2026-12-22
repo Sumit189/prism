@@ -7,7 +7,9 @@ package main
 //   - lessons from people's replies and resolutions on prism's comments (reply.go) are held per pull request in
 //     held_learning while it is open, and applied when it merges into the main branch, exactly as they would have
 //     been at once before (a rule, or a proposal in the learnings chat), unless the PR's people are asked to
-//     confirm them on GitHub first (asks.go: status 'asking' until they, or an admin, decide);
+//     confirm them on GitHub (asks.go): in prism's own reply while the pull request is open (asks_early.go: the
+//     lesson stays held whatever they say, and a yes is applied at the merge), else once it merged (status 'asking'
+//     until they, or an admin, decide);
 //   - link learning (linklearn.go) holds a review's cross-repo evidence the same way and credits it at the merge;
 //   - dreaming (dream.go) reads only the decisions of pull requests that merged into the main branch.
 //
@@ -70,7 +72,8 @@ const (
 type branchEntry struct {
 	name   string
 	at     time.Time
-	failed bool // GitHub couldn't say: name is the fallback (or the last real answer)
+	failed bool  // GitHub couldn't say: name is the fallback (or the last real answer)
+	err    error // why it couldn't (repoGoneErr reads a 404 here)
 }
 
 var defaultBranches = struct {
@@ -97,7 +100,7 @@ func defaultBranch(owner, name string) string {
 	b, err := ghDefaultBranch(owner, name)
 	ne := branchEntry{name: b, at: time.Now()}
 	if err != nil || b == "" {
-		ne.failed, ne.name = true, fallbackBranch
+		ne.failed, ne.name, ne.err = true, fallbackBranch, err
 		if ok && e.name != "" {
 			ne.name = e.name
 		}
@@ -111,6 +114,20 @@ func defaultBranch(owner, name string) string {
 	defaultBranches.m[k] = ne
 	defaultBranches.Unlock()
 	return ne.name
+}
+
+// repoGoneErr is GitHub's 404 for the repository itself, from the default branch lookup (and cached with it, so the
+// watcher's pass asks nothing more): nil while GitHub answers for it, or fails another way.
+func repoGoneErr(owner, name string) error {
+	defaultBranch(owner, name)
+	defaultBranches.Lock()
+	e := defaultBranches.m[repoKey(owner, name)]
+	defaultBranches.Unlock()
+	var ae *APIError
+	if errors.As(e.err, &ae) && ae.Status == http.StatusNotFound {
+		return e.err
+	}
+	return nil
 }
 
 // cachedDefaultBranch is the default branch only when this process already knows it from GitHub ("" otherwise):
@@ -251,11 +268,15 @@ func learnNote(state, base, main string) string {
 // prLearnEffects applies a recorded state change to learning: a merge or close settles the pull request, a reopen
 // takes a close back.
 func prLearnEffects(o, n string, num int, state, prev string) {
-	if prev == "closed" && state != "closed" { // reopened (or merged after a reopen nobody reported)
+	reopened := prev == "closed" && state != "closed" // (or merged after a reopen nobody reported)
+	if reopened {
 		reopenPR(o, n, num)
 	}
 	if prClosed(state) {
 		settlePR(o, n, num, state)
+	}
+	if reopened || prClosed(state) {
+		asksFollowPR(o, n, num) // the lessons asked about before the merge (asks_early.go); without heldMu: it learns
 	}
 }
 
@@ -301,13 +322,15 @@ func settlePR(o, n string, num int, state string) {
 func reopenPR(o, n string, num int) {
 	heldMu.Lock()
 	defer heldMu.Unlock()
+	note := loadPRLearn(o, n, num).Note
 	if err := dbExec(`UPDATE pull_requests SET settled_at = NULL, into_main = NULL, learn_note = ''
 		WHERE repo = $1 AND number = $2 AND settled_at IS NOT NULL AND NOT coalesce(into_main, false)`, repoKey(o, n), num); err != nil {
 		log.Printf("reopening %s/%s#%d: %v", o, n, num, err)
 		return
 	}
+	// only what the close dropped (its note says so): a lesson people said no to, or whose reply is gone, stays dropped
 	for _, h := range updateHeld(`UPDATE held_learning SET status = 'held', note = '', settled_at = NULL
-		WHERE repo = $1 AND number = $2 AND status = 'dropped' RETURNING id, kind, body`, repoKey(o, n), num) {
+		WHERE repo = $1 AND number = $2 AND status = 'dropped' AND note = $3 RETURNING id, kind, body`, repoKey(o, n), num, note) {
 		h.setTalk("held")
 	}
 }
@@ -386,6 +409,13 @@ func lessonFinding(f *Finding) Finding {
 	return Finding{ID: f.ID, Fingerprint: f.Fingerprint, Title: f.Title, Category: f.Category, Severity: f.Severity, Path: f.Path, Line: f.Line, StartLine: f.StartLine}
 }
 
+// heldChanged are the notes of a lesson dropped because what taught it changed, not because anyone said no to it: taught
+// again (a reply edited back, a thread settled again), it is held again.
+var heldChanged = []string{"the reply it came from was edited", "the reply it came from was deleted", "the thread was unresolved", "prism answered again"}
+
+// heldLessonKey dedupes a held lesson per pull request: its finding and its words.
+func heldLessonKey(fp, lesson string) string { return "lesson:" + hashID(fp + "|" + lesson)[:12] }
+
 // holdLesson keeps a lesson until its pull request merges into the main branch. It returns what became of it now:
 // "held", "dropped" (the pull request already closed or merged elsewhere), or, when it already merged into the main
 // branch, what applying it gave ("rule" or "proposal").
@@ -401,7 +431,16 @@ func holdLesson(o, n string, num int, reviewID string, f *Finding, lesson, by st
 		status, note = "dropped", pl.Note
 	}
 	body, _ := json.Marshal(heldLesson{ReviewID: reviewID, Lesson: lesson, By: by, Finding: lessonFinding(f)})
-	key := "lesson:" + hashID(f.Fingerprint + "|" + lesson)[:12]
+	key := heldLessonKey(f.Fingerprint, lesson)
+	// Dropped only because what taught it changed, and now taught again: held again, and the question that ended with it
+	// goes, or it would stand for this lesson at the merge.
+	for _, h := range updateHeld(`UPDATE held_learning SET status = $4, note = $5, body = $6, settled_at = CASE WHEN $4::text = 'held' THEN NULL ELSE now() END
+		WHERE repo = $1 AND number = $2 AND key = $3 AND status = 'dropped' AND note = ANY($7) RETURNING id, kind, body`,
+		repoKey(o, n), num, key, status, note, string(body), heldChanged) {
+		if err := dbExec(`DELETE FROM lesson_asks WHERE held_id = $1 AND state = 'rejected' AND body->>'outcome' = 'gone'`, h.ID); err != nil {
+			return "", err
+		}
+	}
 	var got, gotNote string
 	err := dbScan(`INSERT INTO held_learning (repo, number, kind, key, body, status, note, settled_at)
 		VALUES ($1, $2, 'lesson', $3, $4, $5, $6, CASE WHEN $5::text = 'held' THEN NULL ELSE now() END)
@@ -417,9 +456,11 @@ func holdLesson(o, n string, num int, reviewID string, f *Finding, lesson, by st
 }
 
 // applyLesson is what a lesson from a person with write access becomes once its pull request merged into the main
-// branch: a rule, or for lessons that could switch off checks protecting users, a proposal an admin applies.
+// branch: a rule, or for lessons that could switch off checks protecting users, a proposal an admin applies: those
+// on a security, data or high-severity finding, and those whose own text is on a protected topic (protectedNote: a
+// lesson on a style finding can still say "don't flag missing CSRF checks").
 func applyLesson(o, n string, num int, f *Finding, lesson, by string) (string, error) {
-	if protectedLesson(f) {
+	if protectedLesson(f) || protectedNote(lesson) {
 		proposeFromReply(o, n, num, f, lesson, by)
 		return "proposal", nil
 	}

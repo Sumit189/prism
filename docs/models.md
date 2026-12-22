@@ -35,6 +35,8 @@ for the model's context and an answer that never matches the schema each get the
   service name, a `.local` or `.internal` host, a private address); to a public address it needs `https://`.
 - **A second opinion**: the verifier can run on another provider and model than the reviewer (Settings → Model
   provider, or `PRISM_VERIFY_PROVIDER` and `PRISM_VERIFY_MODEL`), so findings are checked by another model family.
+  A provider with no default model (Ollama, LiteLLM) needs its model: without one the reviewer's provider verifies,
+  and the start-up log says so.
 - **Cost estimates**: prism prices tokens with a small built-in table. Override or add models in
   `<data dir>/prices.json`, dollars per million tokens:
   `{"my-model": {"in": 2.0, "out": 10.0, "cache_read": 0.2, "cache_write": 2.5}}`. A model not in the table is

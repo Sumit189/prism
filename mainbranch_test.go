@@ -268,6 +268,12 @@ func TestPollMergedByBase(t *testing.T) {
 	if prStateIs(t, "acme", "api", 3, ""); loadPRLearn("acme", "api", 3).Settled {
 		t.Fatal("a PR into another branch was recorded from the main branch's list")
 	}
+	// a read that failed is the recovery runner's to retry (learnMergedRun's end, jobEnded): the poll leaves it
+	workFailed("job", "learn-merged acme/api#1", "Learning from merged pull requests: acme/api#1", &ModelError{Class: "refused", Msg: "no"})
+	pollMergedOf(c)
+	if len(got) != 2 {
+		t.Fatalf("a failed read was polled again: %v", got)
+	}
 }
 
 // Lessons from people's replies are held while the PR is open, applied when it merges into the main branch, and

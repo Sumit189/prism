@@ -41,6 +41,8 @@ func main() {
 	noOpen := flag.Bool("no-open", false, "don't open the browser")
 	dbURL := flag.String("db", "", "the Postgres database, postgres://user:password@host:5432/name (remembered for next time; PRISM_DATABASE_URL wins)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
+	printToken := flag.Bool("print-token", os.Getenv("PRISM_PRINT_TOKEN") != "", "print the admin token link at start even when it would be hidden (Google sign-in and an admin set up, output not a terminal)")
+	noTokenLink := flag.Bool("no-token-link", os.Getenv("PRISM_NO_TOKEN_LINK") != "", "turn the admin token link off while Google sign-in and an admin account exist: everyone signs in with Google")
 	flag.Parse()
 	if *showVersion {
 		if l := buildLicensee(); l != "" {
@@ -84,6 +86,14 @@ func main() {
 		if err := a.start(); err != nil { // settings, the Claude token and API keys, interrupted reviews, the background loops
 			log.Fatal(err)
 		}
+		if *noTokenLink {
+			if ssoEnabled() && hasAdmin() {
+				token = "" // never matches (tokenMatches); set before Serve, so no request saw the old routes
+				a.token, a.full = "", routes("")
+			} else {
+				log.Printf("-no-token-link ignored: it needs Google sign-in and an admin account, or nobody could get in")
+			}
+		}
 	}
 
 	ln, err := net.Listen("tcp", net.JoinHostPort(*host, fmt.Sprint(*port)))
@@ -94,14 +104,26 @@ func main() {
 	if *host != "127.0.0.1" && *host != "localhost" && !ssoEnabled() {
 		log.Printf("warning: listening on %s without Google sign-in: only the token link below gets in", *host)
 	}
-	url := fmt.Sprintf("%s/?t=%s", listenURL, token)
+	link := "/?t=" + token
+	shown := link
+	switch {
+	case token == "":
+		link, shown = "/", "/ (token link off: sign in with Google)"
+	case !*printToken && u != "" && ssoEnabled() && hasAdmin() && !isTerminal(os.Stdout):
+		// a server's stdout is a log (journald, CloudWatch, docker logs) that more people read than are prism admins
+		shown = " (admin token link not printed: Google sign-in is on and this isn't a terminal; restart with -print-token to print it)"
+	}
+	url := listenURL + link
 	if ref := flag.Arg(0); ref != "" {
 		if u == "" {
 			log.Printf("review not started: prism has no database yet (connect one in the app, then start the review there)")
 		} else if r, err := startRun(reviewOpts{URL: ref}); err != nil { // the same checks as the app: listed, indexed, open
 			log.Printf("review not started: %v (start it from the app)", err)
 		} else {
-			url = fmt.Sprintf("%s/?t=%s#/reviews/%s", listenURL, token, r.ID)
+			url += "#/reviews/" + r.ID
+			if shown == link {
+				shown += "#/reviews/" + r.ID
+			}
 		}
 	}
 	where := dbWhereText()
@@ -110,11 +132,17 @@ func main() {
 		fmt.Fprintf(os.Stderr, noDatabaseHelp, tilde(databaseFile()))
 		where = "no database yet"
 	}
-	fmt.Printf("prism %s running at %s\n   data: %s · model: %s · %s · Ctrl+C to stop\n", version, url, where, providerLabel(activeProvider()), cmpOr(mainModel(), "no model chosen"))
+	fmt.Printf("prism %s running at %s%s\n   data: %s · model: %s · %s · Ctrl+C to stop\n", version, listenURL, shown, where, providerLabel(activeProvider()), cmpOr(mainModel(), "no model chosen"))
 	if !*noOpen {
 		openBrowser(url)
 	}
 	log.Fatal(newServer(a).Serve(ln))
+}
+
+// isTerminal: f is a terminal (a person is watching), not a pipe, file or log collector.
+func isTerminal(f *os.File) bool {
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 
 func openBrowser(url string) {

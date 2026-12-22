@@ -41,9 +41,27 @@ async function api(path, { quiet, ...opts } = {}) {
     const res = await fetch(path, { ...opts, headers: { 'X-Token': sent, 'X-Prism': '1', 'Content-Type': 'application/json', ...(opts.headers || {}) }, body: opts.body && JSON.stringify(opts.body) });
     const data = await res.json().catch(() => ({}));
     if (authFailed(res, data)) { if (sent) dropToken(sent); showLogin({ sso: data.login, stale: !!sent }); }
-    if (!res.ok) throw Object.assign(new Error(data.error || `HTTP ${res.status}`), { status: res.status, data });
+    else if (sent && res.headers.get('X-Prism-Token') === 'stale') tokenStale(sent);
+    if (!res.ok) throw Object.assign(new Error(data.error || (res.headers.get('X-Prism-Server') ? `HTTP ${res.status}` : refusedBefore(path, res.status))), { status: res.status, data });
     return data;
   } finally { end?.(); }
+}
+
+// refusedBefore: an error answer without prism's X-Prism-Server header (server.go securityHeaders) never reached
+// prism: a firewall, proxy or load balancer in front of it refused the request (for example a WAF rule on body size
+// or on code-like text). Say so, instead of a bare "HTTP 403" that reads like prism's own refusal.
+const refusedBefore = (path, status) => `Something in front of prism (a firewall, proxy or load balancer) refused this request (HTTP ${status}), so prism never saw it. Ask whoever runs it to allow requests to ${path.split('?')[0].split('/').slice(0, 3).join('/')}/…`;
+
+// tokenStale: prism restarted, so the token t is dead, and a Google session answered instead (server.go routes): the
+// calls are that account's, which may not be an admin. Forget t and draw the page again for who is signed in, so it
+// doesn't keep offering what only the token's admin may do (Apply in a chat answered "only an admin can change this").
+function tokenStale(t) {
+  if (getToken() !== t) return; // another call saw it first
+  dropToken(t);
+  refreshMe().then((me) => {
+    toast(`prism restarted, so its terminal link no longer signs you in here. You’re signed in as ${me.user?.email || 'your Google account'}${me.admin ? '' : ': to do what only an admin can, open the new link from the terminal'}.`);
+    route();
+  });
 }
 
 // The sign-in screen, in place of the app when the server turns the caller away (api, authFailed): no valid token and
@@ -170,6 +188,8 @@ const ago = (iso) => {
   return new Date(iso).toLocaleDateString();
 };
 const agoHTML = (iso) => `<time datetime="${esc(iso)}" title="${esc(new Date(iso).toLocaleString())}">${esc(ago(iso)).replace(/\d+/g, '<span class="num">$&</span>')}</time>`;
+// A link dreaming flagged (the "Check repo links" switch): prism hasn't found it in code since then; the reason on hover.
+const staleBadge = (l) => (l?.stale_since ? ` <span class="pill amber" title="${esc(l.stale_reason || '')}">stale since ${esc(new Date(l.stale_since).toLocaleDateString())}</span>` : '');
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const num = (n) => `<span class="num">${esc(n)}</span>`;
 const mono = (s) => `<span class="mono">${esc(s)}</span>`;
@@ -452,12 +472,14 @@ const ICON = {
 };
 
 // ---------- markdown (escape first, then a small safe subset) ----------
-function inline(s) {
-  return s
+// inline: code, bold, emphasis and links. links false for text a model or a member wrote next to a decision (a
+// dreaming item's reason, a bypass note): a trusted-looking link beside Keep is where a prompt injection would aim.
+function inline(s, links = true) {
+  const t = s
     .replace(/`([^`]+)`/g, (_, c) => `<code>${c}</code>`)
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>');
+  return (links ? t.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>') : t)
     .replace(/&lt;(\/?)(sub|sup|b|i|code|strong|em|br)&gt;/g, '<$1$2>');
 }
 function md(src) {
@@ -592,11 +614,13 @@ const personPosts = (r) => r.status === 'done' && !r.submitted && (!!r.manual ||
 // the pull request's state (server: prstate.go): a review of a merged or closed one can't be posted, so it waits
 // under Closed instead of Waiting to post, and comes back when the pull request is reopened
 const prClosed = (r) => r.pr_state === 'merged' || r.pr_state === 'closed';
+// prism's own post of a finished review stopped and waits for a person (recovery.go: a crash loop), so nothing posts
+const postStuck = (r) => r.status === 'done' && !r.submitted && r.recovery?.state === 'needs_attention';
 const DEPTHS = [
   ['auto', 'Auto', 'prism picks Quick for small changes and Standard otherwise.'],
-  ['quick', 'Quick', 'One pass with the fast model, verifies up to 5 findings. Lightest usage, about a quarter of a standard review.'],
-  ['standard', 'Standard', 'Full review, verifies up to 10 findings, includes the Explainer. Most reviews use this.'],
-  ['deep', 'Deep', 'Most thorough: sharded review, up to 20 verified findings, second votes. About 2-3x the usage of standard. Asks you to confirm.'],
+  ['quick', 'Quick', 'One pass with the fast model. Lightest usage, about a quarter of a standard review.'],
+  ['standard', 'Standard', 'Full review, includes the Explainer. Most reviews use this.'],
+  ['deep', 'Deep', 'Most thorough: sharded review, second votes. About 2-3x the usage of standard. Asks you to confirm.'],
 ];
 
 // Starts a review. The server answers 409 when it wants a confirmation first (deep, or model usage is high).
@@ -626,14 +650,35 @@ function renderShell() {
   $('#acct').onclick = (e) => accountMenu(e.currentTarget);
   setSide(pref('side', '') === 'collapsed');
   ME_P.then((me) => { paintHealth(me); paintAcct(me); });
+  paintAttention();
 }
 function paintHealth(me) {
   // without a database prism hasn't checked GitHub or the model provider yet: onboarding shows them later
   const warn = me.error ? me.error : me.needs_database ? '' : [!me.github_ok && (me.github_source ? 'GitHub refused prism’s GitHub App' : 'GitHub not connected'), !modelOK(me) && `${provLabel(me)} isn’t ready`].filter(Boolean).join(' · ');
-  $('#health').hidden = !warn;
-  $('#health').innerHTML = `<span class="dot red"></span><span class="lbl">${esc(warn)}</span>`;
-  $('#health').title = warn;
+  // the recovery banner (recovery.go): a pause in force, and work that needs a person (admins)
+  const p = me.problems || {};
+  const pause = p.paused ? `Paused: ${cap(p.paused)}${p.until ? `; continues at ${new Date(p.until).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : ''}` : '';
+  const att = p.attention ? `${plural(p.attention, 'job')} ${p.attention === 1 ? 'needs' : 'need'} attention` : '';
+  const text = warn || pause || att, h = $('#health');
+  h.hidden = !text;
+  h.href = warn ? '#/settings' : me.admin ? '#/problems' : '#/';
+  h.innerHTML = `<span class="dot${warn || att ? ' red' : ''}"></span><span class="lbl">${esc(text)}</span>`;
+  h.title = [warn, pause, att].filter(Boolean).join(' · ');
+  clearTimeout(HEALTH_END); // read again just after the pause ends, so it clears without a reload
+  // at most a minute ahead: a far reset (past 24.8 days a browser fires at once) or a clock running ahead must not
+  // make every tab ask /api/me back to back; the 30 s refresh carries on meanwhile
+  if (p.until) HEALTH_END = setTimeout(() => refreshHealth(true), Math.min(Math.max(0, new Date(p.until) - Date.now()), 60000) + 1500);
 }
+// The banner follows the server without a reload: /api/me is read again, quietly, on a page change (at most every
+// 10 s), every 30 s while the tab is shown, and just after a pause's end, so a pause shows and clears on every page.
+let HEALTH_AT = Date.now(), HEALTH_END = 0;
+function refreshHealth(force) {
+  if (SIGNIN || (!force && Date.now() - HEALTH_AT < 10000)) return;
+  HEALTH_AT = Date.now();
+  api('/api/me', { quiet: true }).then((me) => { if (me && !me.error) paintHealth(me); }, () => {});
+}
+setInterval(() => { if (!document.hidden) { refreshHealth(true); refreshAttention(true); } }, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshHealth(); refreshAttention(); } });
 // The account button shows the person signed in: a Google account, or for the token link the account created at
 // first run. The GitHub identity prism posts as is not a sign-in, so it never stands in for the person.
 function paintAcct(me) {
@@ -869,7 +914,7 @@ function openNewReview({ url = '', depth } = {}) {
       err.textContent = x.message; err.hidden = false; input.focus();
     }
   };
-  // Run again with nothing pushed since the last review: re-check its findings, or review from scratch (rereview.go)
+  // Review latest code with nothing pushed since the last review: re-check its findings, or review from scratch (rereview.go)
   const noNewCommits = (data, u, dep) => {
     const base = data.base_review, at = (data.base_head || '').slice(0, 7);
     $('.nd-form', d).hidden = true;
@@ -913,8 +958,8 @@ function openNewReview({ url = '', depth } = {}) {
 const KEYS = [
   ['General', [[[`${MOD}K`], 'Command palette'], [['N'], 'New review'], [['/'], 'Filter the list'], ...PAGES.map(([, , , l, k]) => [['G', k], `Go to ${l}`]), [['['], 'Collapse or expand the sidebar'], [['?'], 'Keyboard shortcuts'], [['Esc'], 'Close a dialog, menu or the drawer']]],
   ['Chat', [[['C'], 'Open or close the chat (a review, a repository, the map, the learnings)'], [['Enter'], 'Send'], [['Shift', 'Enter'], 'New line'], [['Esc'], 'Close the chat, from inside it'], [['←', '→'], 'Resize, on its left edge']]],
-  ['Review', [[['1', '2', '3'], 'Switch tabs'], [['←', '→'], 'Previous or next finding'], [['P'], 'Post this finding'], [['S'], 'Skip it'], [['E'], 'Edit the comment']]],
-  ['Files changed', [[['J', 'K'], 'Next or previous comment'], [['X'], 'Include or leave out'], [['E'], 'Edit'], [['A'], 'Ask about this in the chat'], [['D'], 'Dismiss']]],
+  ['Review', [[['1', '2', '3'], 'Switch tabs'], [['←', '→'], 'Previous or next finding'], [['P'], 'Post this finding'], [['S'], 'Skip it'], [['E'], 'Edit the comment'], [['D'], 'Bypass it']]],
+  ['Files changed and All on one page', [[['J', 'K'], 'Next or previous comment'], [['X'], 'Include or leave out'], [['E'], 'Edit'], [['A'], 'Ask about this in the chat'], [['D'], 'Bypass']]],
   ['Explainer graph', [[['+', '−', '0'], 'Zoom in, zoom out, reset'], [['Enter'], 'Inspect the node'], [['Esc'], 'Deselect']]],
   ['Learnings', [[[`${MOD}S`], 'Save']]],
 ];
@@ -1065,17 +1110,24 @@ const FIRST_USE = () => emptyState({ icon: 'mark', title: 'Review your first pul
 const firstUse = (head) => { mount(head + FIRST_USE()); cleanup = logo($('.empty-logo', app), { quiet: true }); };
 const loadError = (what, e) => emptyState({ icon: 'alert', title: `Couldn't load ${what}`, text: esc(e.message), action: { label: 'Try again', attrs: 'data-retry' } });
 
-const statusKey = (r) => (r.status === 'running' ? 'running' : r.status === 'error' ? (r.stopped ? 'stopped' : 'failed') : r.submitted ? (r.submitted.none ? 'settled' : 'submitted') : prClosed(r) ? 'unposted' : !personPosts(r) ? 'posting' : localStorage.getItem(editsKey(r.id)) != null ? 'progress' : 'triage');
+// a review prism continues by itself (recovery.go) is paused or retrying, not failed; one that needs a person says so;
+// one continued in another review (resumed_by) is neither: that review carries on
+const recoveryKey = (rc) => ({ paused: 'paused', retrying: 'retrying' }[rc?.state] || 'attention');
+const statusKey = (r) => (r.status === 'running' ? 'running' : r.status === 'error' ? (r.resumed_by ? 'continued' : r.stopped ? 'stopped' : r.recovery ? recoveryKey(r.recovery) : 'failed') : r.recovery && !r.submitted ? recoveryKey(r.recovery) : r.submitted ? (r.submitted.none ? 'settled' : 'submitted') : prClosed(r) ? 'unposted' : !personPosts(r) ? 'posting' : localStorage.getItem(editsKey(r.id)) != null ? 'progress' : 'triage');
 const EVENT = { COMMENT: 'Commented', APPROVE: 'Approved', REQUEST_CHANGES: 'Changes requested' };
 function statusOf(r) {
   const k = statusKey(r);
-  const lead = { running: '<span class="spin"></span>', failed: '<span class="dot red"></span>', stopped: '<span class="dot"></span>', submitted: `<span class="st-ic">${ICON.check}</span>`, settled: `<span class="st-ic">${ICON.check}</span>`, posting: '<span class="spin"></span>', progress: '<span class="dot ring accent"></span>', triage: '<span class="dot ring"></span>', unposted: '<span class="dot"></span>' }[k];
-  const label = { running: 'Running', failed: 'Failed', stopped: 'Stopped', submitted: r.submitted?.auto ? 'Posted by prism' : 'Posted', settled: 'Nothing new to post', posting: r.deferred ? 'Waiting for a newer review' : 'Posting', progress: 'Being edited', triage: 'Waiting to post', unposted: 'Not posted' }[k];
+  const lead = { running: '<span class="spin"></span>', failed: '<span class="dot red"></span>', paused: '<span class="dot"></span>', retrying: '<span class="dot accent"></span>', attention: '<span class="dot red"></span>', stopped: '<span class="dot"></span>', continued: '<span class="dot"></span>', submitted: `<span class="st-ic">${ICON.check}</span>`, settled: `<span class="st-ic">${ICON.check}</span>`, posting: '<span class="spin"></span>', progress: '<span class="dot ring accent"></span>', triage: '<span class="dot ring"></span>', unposted: '<span class="dot"></span>' }[k];
+  const label = { running: 'Running', failed: 'Failed', paused: 'Paused', retrying: 'Retrying', attention: 'Needs attention', stopped: 'Stopped', continued: 'Continued', submitted: r.submitted?.auto ? 'Posted by prism' : 'Posted', settled: 'Nothing new to post', posting: r.deferred ? 'Waiting for a newer review' : 'Posting', progress: 'Being edited', triage: 'Waiting to post', unposted: 'Not posted' }[k];
   const ev = k === 'submitted' && EVENT[r.submitted?.event] ? ` <span class="muted">· ${EVENT[r.submitted.event]}</span>` : '';
-  const why = k === 'stopped' && r.error && r.error !== STOPPED_BY_YOU ? ` title="${esc(r.error)}"` : '';
+  const why = k === 'continued' ? ` title="Continued in review ${esc(r.resumed_by)}"` : k === 'stopped' && r.error && r.error !== STOPPED_BY_YOU ? ` title="${esc(r.error)}"` : r.recovery ? ` title="${esc(recoveryLine(r.recovery))}"` : '';
   return `<span class="st"${why}>${lead}<span>${label}${ev}</span></span>`;
 }
 const STOPPED_BY_YOU = 'Stopped by you'; // server: stoppedMsg; any other reason (a merged pull request) is shown
+// recoveryLine: a review's recovery state in one line (Paused / Retrying at <time> / Needs attention: <reason>)
+const atTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const recoveryLine = (rc) => (rc.state === 'paused' ? `Paused: ${rc.message}${rc.until ? `; continues at ${atTime(rc.until)}` : ''}`
+  : rc.state === 'retrying' ? `Retrying${rc.until ? ` at ${atTime(rc.until)}` : ''}: ${rc.message}` : `Needs attention: ${rc.message}`);
 // the pull request's state as a small label: Open, Merged or Closed; nothing while it is unknown
 const PR_STATE = { open: 'Open', merged: 'Merged', closed: 'Closed' };
 // why a review of a merged or closed pull request can't be posted (server: prClosedErr)
@@ -1163,15 +1215,15 @@ async function stopReview(r, by) {
   try { await api(`/api/reviews/${enc(r.id)}/stop`, { method: 'POST' }); toast('Review stopped'); refreshSummary(); if (!by) done(); return true; }
   catch (e) { done(); toast(`Couldn't stop the review. ${e.message}`, true); return false; }
 }
-// onPage: the review page has Open on GitHub, Sync with GitHub and Run again as buttons, so its menu leaves them out
+// onPage: the review page has Open on GitHub, Sync comments and Review latest code as buttons, so its menu leaves them out
 const reviewMenu = (r, trigger, onDelete, onPage = false) => menu(trigger, [
   ...(onPage ? [] : [{ label: 'Open', fn: () => (location.hash = `#/reviews/${enc(r.id)}`) }, { label: 'Open on GitHub', href: r.pr.url, ext: true }]),
   { label: 'Copy PR link', fn: () => copyText(r.pr.url) },
   ...(r.status === 'running' ? [{ label: 'Stop review…', fn: () => stopReview(r) }]
-    : onPage ? [] : [{ label: 'Run again…', fn: () => openNewReview({ url: r.input_url || r.pr.url, depth: r.depth || r.preset?.name }) }]),
-  ...(r.submitted && !onPage ? [{ label: 'Sync with GitHub', fn: async () => {
+    : onPage ? [] : [{ label: 'Review latest code…', fn: () => openNewReview({ url: r.input_url || r.pr.url, depth: r.depth || r.preset?.name }) }]),
+  ...(r.submitted && !onPage ? [{ label: 'Sync comments', fn: async () => {
     const done = progress();
-    try { const x = await api(`/api/reviews/${enc(r.id)}/watch`, { method: 'POST' }).finally(done); toast(x.changed ? `${plural(x.changed, 'comment')} updated` : 'No changes on GitHub'); if (x.changed) { summaryStale(); route(); } }
+    try { const x = await api(`/api/reviews/${enc(r.id)}/watch`, { method: 'POST' }).finally(done); toast(x.changed ? `${plural(x.changed, 'comment')} updated` : 'Comments are up to date'); if (x.changed) { summaryStale(); route(); } }
     catch (e) { toast(e.message, true); }
   } }] : []),
   { sep: true },
@@ -1209,7 +1261,8 @@ function historyOf(url, key = 'messages', idOf = (x) => x.id) {
     for (let n = 0; d.next_cursor && n < 10; n++) { d = await get(q({ after: d.next_cursor })); h.merge(d[key]); }
     return d;
   };
-  h.one = async (id) => { const d = await get(q({ after: Number(id) - 1, limit: 1 })); h.merge(d[key]); return d; };
+  // the newest before id+1 is id itself: ?after=id-1 would send after=0 for the first message, which reads the newest
+  h.one = async (id) => { const d = await get(q({ before: Number(id) + 1, limit: 1 })); h.merge(d[key]); return d; };
   return h;
 }
 // "Show older" at the top of a history: loads the page before and keeps the reader's place (and focus) in log.
@@ -1271,6 +1324,7 @@ const mount = (html) => {
   setWidth(noticeOnly() ? 'notice' : PAGE_W);
   if (mountedNav !== NAV) { mountedNav = NAV; app.classList.remove('enter'); void app.offsetWidth; app.classList.add('enter'); } // a new page fades in; refreshes don't
   countUp(app);
+  paintAttention(); // the rows' "waiting for you" counts (attSlot) fill from what is known
   const h = $('h1', app);
   if (refocus && h && h.textContent.trim()) { h.focus({ preventScroll: true }); wantFocus = false; }
 };
@@ -1303,7 +1357,8 @@ const repoPath = (repo) => String(repo).split('/').map(encodeURIComponent).join(
 const ROUTES = [
   { re: /^\/$/, view: viewOverview, nav: 'overview', crumbs: () => [['Overview']], title: () => 'Overview' },
   { re: /^\/reviews$/, view: viewReviews, nav: 'reviews', crumbs: () => [['Reviews']], title: () => 'Reviews' },
-  { re: /^\/reviews\/([^/]+)(?:\/(findings|files|explainer))?$/, review: true, chat: true, view: (m) => viewReview(dec(m[1]), m[2]), nav: 'reviews', crumbs: () => [['Reviews', '#/reviews'], [null]], title: () => 'Review' },
+  { re: /^\/reviews\/([^/]+)(?:\/(findings|files|explainer|learned))?$/, review: true, chat: true, view: (m) => viewReview(dec(m[1]), m[2]), nav: 'reviews', crumbs: () => [['Reviews', '#/reviews'], [null]], title: () => 'Review' },
+  { re: /^\/learned\/([^/]+)\/([^/]+)\/(\d+)$/, repo: true, view: (m) => viewLearned(`${dec(m[1])}/${dec(m[2])}`, +m[3]), nav: 'reviews', crumbs: (m) => [['Reviews', '#/reviews'], [`${dec(m[1])}/${dec(m[2])} #${m[3]}`, '', true]], title: () => 'Learned from a PR' },
   { re: /^\/repos$/, view: viewRepos, nav: 'repos', crumbs: () => [['Repositories']], title: () => 'Repositories' },
   { re: /^\/map$/, chat: true, view: viewMap, nav: 'repos', crumbs: () => [['Repositories', '#/repos'], ['Map']], title: () => 'Map' },
   { re: /^\/repos\/([^/]+)\/([^/]+)$/, repo: true, chat: true, view: (m) => viewRepo(`${dec(m[1])}/${dec(m[2])}`), nav: 'repos', crumbs: (m) => [['Repositories', '#/repos'], [`${dec(m[1])}/${dec(m[2])}`, '', true]], title: (m) => `${dec(m[1])}/${dec(m[2])}` },
@@ -1311,6 +1366,7 @@ const ROUTES = [
   { re: /^\/learnings(?:\/([^/]+)\/([^/]+))?$/, repo: true, chat: true, w: 'read', view: (m) => viewLearnings(m[1] ? `${dec(m[1])}/${dec(m[2])}` : ''), nav: 'learnings', crumbs: (m) => (m[1] ? [['Learnings', '#/learnings'], [`${dec(m[1])}/${dec(m[2])}`, '', true]] : [['Learnings']]), title: () => 'Learnings' },
   { re: /^\/setup$/, w: 'read', view: viewSetup, nav: 'settings', crumbs: () => (GATED ? [['Set up prism']] : [['Settings', '#/settings'], ['Setup']]), title: () => 'Setup' },
   { re: /^\/schedules$/, view: viewSchedules, nav: 'schedules', crumbs: () => [['Schedules']], title: () => 'Schedules' },
+  { re: /^\/problems$/, view: viewProblems, nav: 'schedules', crumbs: () => [['Schedules', '#/schedules'], ['Problems']], title: () => 'Problems' },
   { re: /^\/settings$/, w: 'read', view: viewSettings, nav: 'settings', crumbs: () => [['Settings']], title: () => 'Settings' },
 ];
 const NOT_FOUND = { re: /$^/, w: 'notice', view: viewNotFound, nav: '', crumbs: () => [['Not found']], title: () => 'Not found' };
@@ -1330,6 +1386,8 @@ function route() {
   cleanup(); cleanup = () => {}; current = null; NAV++;
   dockLeave(!!rt.chat && !GATED); // the chat dock goes with the page; a page with a chat claims it again (chatDock)
   if (!GATED) { if (!SUM_P || Date.now() - SUM_AT > SUM_TTL) refreshSummary(); } // onboarding has no reviews to show
+  refreshHealth(); // the banner: a pause that began or ended since the last page
+  refreshAttention(); // what waits for you
   STATS.clear();
   scrollTo(0, 0);
   PAGE_W = rt.w || '';
@@ -1478,16 +1536,17 @@ async function viewRepos() {
   // one row per repository with reviews (the summary's counts), rules or settings; names are case-insensitive
   const g = new Map(), key = (k) => k.toLowerCase();
   for (const x of sum.repos) g.set(key(x.repo), x);
-  const L = Object.fromEntries(learn.map((x) => [x.repo, x])), C = Object.fromEntries(cfg.map((c) => [c.repo, c]));
+  const L = Object.fromEntries(learn.map((x) => [key(x.repo), x])), C = Object.fromEntries(cfg.map((c) => [key(c.repo), c]));
   const seen = new Set(), names = [];
-  for (const k of [...sum.repos.map((x) => x.repo), ...learn.map((x) => x.repo), ...cfg.map((c) => c.repo)]) if (!seen.has(key(k))) { seen.add(key(k)); names.push(k); }
+  // the settings' spelling first (what an admin listed), then the rules', then the reviews' (as someone typed the link)
+  for (const k of [...cfg.map((c) => c.repo), ...learn.map((x) => x.repo), ...sum.repos.map((x) => x.repo)]) if (!seen.has(key(k))) { seen.add(key(k)); names.push(k); }
   names.sort((a, b) => (g.get(key(b))?.last_at || '').localeCompare(g.get(key(a))?.last_at || '') || a.localeCompare(b));
   if (!names.length) return mount(head(0) + emptyState({ icon: 'repo', title: 'No repositories yet', text: me.admin ? 'Add a repository to review it automatically, or start a review of any pull request.' : 'Repositories appear here after your first review.', action: me.admin ? { label: 'Add repository', href: '#/settings?sec=repos' } : { label: 'New review', attrs: 'data-new' } }));
   mount(head(names.length) + `<div class="toolbar"><label class="search">${ICON.search}<input type="search" data-search placeholder="Filter repositories" aria-label="Filter repositories"></label></div>
     <table class="tbl"><thead><tr><th>Repository</th><th class="r">Reviews</th><th class="r">Waiting to post</th><th class="hide-sm">Last review</th><th class="r hide-sm">Rules</th><th class="hide-sm">Post rate, 90 days</th><th class="hide-sm">Automatic</th></tr></thead><tbody>${names.map((k) => {
-      const rs = g.get(key(k)) || { reviews: 0, triage: 0, last_at: '' }, t = rs.triage;
-      return `<tr data-href="#/repos/${esc(k)}" data-repo="${esc(k)}"><td><a class="repo-n" href="#/repos/${esc(k)}">${ownerAvatar(k)}<span class="mono">${esc(k)}</span></a></td><td class="r mono">${rs.reviews}</td><td class="r mono">${t || '<span class="muted">—</span>'}</td>
-        <td class="hide-sm muted">${rs.last_at ? agoHTML(rs.last_at) : '—'}</td><td class="r hide-sm">${L[k]?.count ? `<a class="mono" href="#/learnings/${esc(k)}">${L[k].count}</a>` : '<span class="muted">—</span>'}</td><td class="hide-sm" data-rate>${sb('120px', 'il')}<span class="sr">Loading</span></td><td class="hide-sm">${C[k] ? `<a href="#/settings?sec=repos&repo=${enc(k)}">${C[k].auto_review ? '<span class="dot green lead"></span>On' : 'On demand'}${C[k].links?.length ? ` · ${C[k].links.length} linked` : ''}</a>` : '<span class="muted">Off</span>'}</td></tr>`;
+      const rs = g.get(key(k)) || { reviews: 0, triage: 0, last_at: '' }, t = rs.triage, lk = L[key(k)], ck = C[key(k)];
+      return `<tr data-href="#/repos/${esc(k)}" data-repo="${esc(k)}"><td><a class="repo-n" href="#/repos/${esc(k)}">${ownerAvatar(k)}<span class="mono">${esc(k)}</span>${attSlot(k)}</a></td><td class="r mono">${rs.reviews}</td><td class="r mono">${t || '<span class="muted">—</span>'}</td>
+        <td class="hide-sm muted">${rs.last_at ? agoHTML(rs.last_at) : '—'}</td><td class="r hide-sm">${lk?.count ? `<a class="mono" href="#/learnings/${esc(k)}">${lk.count}</a>` : '<span class="muted">—</span>'}</td><td class="hide-sm" data-rate>${sb('120px', 'il')}<span class="sr">Loading</span></td><td class="hide-sm">${ck ? `<a href="#/settings?sec=repos&repo=${enc(k)}">${ck.auto_review ? '<span class="dot green lead"></span>On' : 'On demand'}${ck.links?.length ? ` · ${ck.links.length} linked` : ''}</a>` : '<span class="muted">Off</span>'}</td></tr>`;
     }).join('')}</tbody></table>`);
   rowsClickable(app);
   const input = $('[data-search]', app);
@@ -1511,8 +1570,8 @@ async function viewRepo(repo) {
   const wireDel = () => { const b = $('#rp-del', app); if (b) b.onclick = async () => { try { if (await deleteRepoFlow(repo, b)) location.hash = '#/repos'; } catch (x) { toast(x.message, true); } }; };
   const head = (meta = []) => pageHeader({ title: `<span class="muted">${esc(own)} /</span> ${esc(nm)}`, lead: ownerAvatar(repo, 24), meta, actions: `<a class="btn" href="#/learnings/${esc(repo)}">Edit learnings</a>${admin ? '<button class="btn quiet danger-t" type="button" id="rp-del">Delete…</button>' : ''}` });
   mount(head([sb('22em', 'il')]) + skeleton('kpi', 4) + `<section class="sec">${skH('10em')}${skeleton('lines', 3)}</section><section class="sec">${skH('6em')}${skeleton('rows', 3, { compact: true })}</section>`);
-  let sum, stats, lr, ix, cg, adv;
-  try { [sum, stats, lr, ix, cg, adv] = await pace(Promise.all([SUM_P, statsFor(repo), api(`/api/learnings/${repoPath(repo)}`).catch(() => null), api(`/api/repos/${repoPath(repo)}/index`).catch(() => null), api(`/api/repos/${repoPath(repo)}/graph`, { quiet: true }).catch(() => null), api(`/api/repos/${repoPath(repo)}/advisories`, { quiet: true }).catch(() => null)])); } catch (e) { if (my === NAV) mount(head() + loadError('this repository', e)); return; }
+  let sum, stats, lr, ix, cg, adv, fol, listed;
+  try { [sum, stats, lr, ix, cg, adv, fol, listed] = await pace(Promise.all([SUM_P, statsFor(repo), api(`/api/learnings/${repoPath(repo)}`).catch(() => null), api(`/api/repos/${repoPath(repo)}/index`).catch(() => null), api(`/api/repos/${repoPath(repo)}/graph`, { quiet: true }).catch(() => null), api(`/api/repos/${repoPath(repo)}/advisories`, { quiet: true }).catch(() => null), api(`/api/repos/${repoPath(repo)}/follows`, { quiet: true }).catch(() => null), api('/api/repos', { quiet: true }).catch(() => [])])); } catch (e) { if (my === NAV) mount(head() + loadError('this repository', e)); return; }
   if (my !== NAV) return;
   const rs = repoSum(sum, repo);
   const rules = (lr?.local || '').split('\n').filter((l) => l.startsWith('- ')).length;
@@ -1520,12 +1579,15 @@ async function viewRepo(repo) {
   const meta = [`${num(rs.reviews)} ${rs.reviews === 1 ? 'review' : 'reviews'}`, rs.last_at && `last reviewed ${agoHTML(rs.last_at)}`, `<a href="${esc(gh)}" target="_blank" rel="noopener">Open on GitHub ${ICON.external}</a>`];
   const d = stats?.decisions || 0;
   const rlNow = skShown(); // the page's skeleton is on screen: the reviews' rows carry on from it
-  const overview = kpiStrip([
+  // what GitHub said happened to it (hook_repo.go): prism does nothing for it by itself, its data stays
+  const ghs = (listed || []).find((r) => r.repo.toLowerCase() === repo.toLowerCase())?.github_state;
+  const ghNote = { archived: 'Archived on GitHub: automatic reviews and polling are paused. They start again when it is unarchived.', deleted: 'Deleted on GitHub: prism stopped everything for it and kept its data. An admin removes or keeps it on the <a href="#/problems">Problems</a> page.', moved: 'Renamed on GitHub to a name prism already lists: prism stopped it. An admin decides on the <a href="#/problems">Problems</a> page.' }[ghs];
+  const overview = (ghNote ? banner('warning', `<p>${ghNote}</p>`) : '') + kpiStrip([
     { label: 'Reviews', value: rs.reviews },
     { label: 'Waiting to post', value: rs.triage, href: `#/reviews?status=triage&repo=${enc(repo)}` },
     { label: 'Decisions, 90 days', value: d },
     { label: 'Post rate, 90 days', value: d ? pct(stats.total.post_rate) : '—' },
-  ]) + (ix ? `<section class="sec" id="ix-sec">${indexSection(repo, ix, admin)}</section>` : '') + (cg ? `<section class="sec" id="cg-sec">${graphSection(repo, cg, admin)}</section>` : '') + (adv ? `<section class="sec" id="adv-sec">${advisorySection(repo, adv, admin)}</section>` : '') + `<section class="sec"><div class="sec-h"><h2>Reviews</h2><a href="#/reviews?repo=${enc(repo)}">View in Reviews</a></div><div id="repo-rl">${rs.reviews ? skeleton('rows', 3, { now: rlNow }) : '<p class="muted">No reviews of this repository yet.</p>'}</div></section>
+  ]) + (ix ? `<section class="sec" id="ix-sec">${indexSection(repo, ix, admin)}</section>` : '') + (cg ? `<section class="sec" id="cg-sec">${graphSection(repo, cg, admin)}</section>` : '') + (adv ? `<section class="sec" id="adv-sec">${advisorySection(repo, adv, admin)}</section>` : '') + followSection(repo, fol) + `<section class="sec"><div class="sec-h"><h2>Reviews</h2><a href="#/reviews?repo=${enc(repo)}">View in Reviews</a></div><div id="repo-rl">${rs.reviews ? skeleton('rows', 3, { now: rlNow }) : '<p class="muted">No reviews of this repository yet.</p>'}</div></section>
     <section class="sec"><div class="sec-h"><h2>What you post</h2></div>${d ? catTable(stats.categories, true) : '<p class="muted">Nothing posted in the last 90 days. Once prism posts reviews here, this shows what gets posted and what the team does with it.</p>'}</section>
     <section class="sec"><div class="sec-h"><h2>Learnings</h2></div><dl class="dl">
       <div><dt>Your rules</dt><dd>${num(rules)} ${rules === 1 ? 'rule' : 'rules'} · <a href="#/learnings/${esc(repo)}">Edit</a></dd></div>
@@ -1618,6 +1680,7 @@ function repoChatSpec({ repo, admin, listed }) {
 
 // ----- repository index and map -----
 const KIND = { http: 'HTTP', grpc: 'gRPC', event: 'Event', job: 'Job', cli: 'CLI', library: 'Library', db: 'Database', package: 'Package', other: 'Other' };
+const IX_OPEN = 15;
 function indexSection(repo, { index: x, state }, admin) {
   const running = state?.state === 'running';
   const btn = admin ? `<button class="btn quiet sm" type="button" data-index${running ? ' disabled' : ''}>${running ? '<span class="spin" aria-hidden="true"></span>Indexing…' : x ? 'Re-index' : 'Index now'}</button>` : '';
@@ -1625,7 +1688,8 @@ function indexSection(repo, { index: x, state }, admin) {
   const err = state?.state === 'error' ? `<p class="err">Indexing failed: ${esc(state.error)}</p>` : '';
   const prog = running ? indexProgress(state) : '';
   if (!x) return head + err + (running ? prog : '<p class="muted">Not indexed yet. Indexing reads the default branch with the model and writes down what lives here, its main parts and what it connects to.</p>');
-  const list = (a, f) => (a.length ? `<ul class="ix-list">${a.map(f).join('')}</ul>` : '<p class="muted">None found.</p>');
+  // every item: the first IX_OPEN in view, the rest folded under "N more" (the index keeps all the model found)
+  const list = (a, f) => (a.length ? `<ul class="ix-list">${a.slice(0, IX_OPEN).map(f).join('')}</ul>${a.length > IX_OPEN ? `<details class="howto"><summary>${num(a.length - IX_OPEN)} more</summary><ul class="ix-list">${a.slice(IX_OPEN).map(f).join('')}</ul></details>` : ''}` : '<p class="muted">None found.</p>');
   return head + err + prog + `<div${running ? ' class="ix-stale" title="The last index. It is replaced when indexing finishes."' : ''}><p class="ix-sum">${esc(x.summary)}</p>${x.stack.length ? `<p class="rc-chips">${x.stack.map((t) => `<span class="pill">${esc(t)}</span>`).join('')}</p>` : ''}
     ${x.modules.length ? `<h3 class="ix-h">Modules</h3><div class="map-box">${graphSVG(x.modules.map((m) => ({ id: m.name, label: m.name, sub: m.path, title: m.purpose })), x.modules.flatMap((m) => m.uses.map((u) => ({ from: m.name, to: u, kind: 'uses' }))), 'layers')}</div>
       <details class="howto"><summary>Module details</summary>${list(x.modules, (m) => `<li><b>${esc(m.name)}</b> <span class="mono muted">${esc(m.path)}</span><br>${esc(m.purpose)}</li>`)}</details>` : ''}
@@ -1771,6 +1835,30 @@ function advRow(x) {
     <td>${a.fixed ? `<span class="mono">${esc(a.fixed)}</span>` : '<span class="muted">No fix yet</span>'}</td>
     <td>${advReach(x)}</td>
     <td class="r">${x.status === 'fixed' && x.fixed_at ? `fixed ${agoHTML(x.fixed_at)}` : agoHTML(x.first_seen)}</td></tr>`;
+}
+// followSection: what changed in other repositories that this one uses (each must be followed here), what its own
+// merges asked others to follow, and what each link's two sides must keep in sync (dreaming's "explain" switch).
+// Open and one-sided items first; the rest is folded, never cut.
+const FOLLOW_ST = { open: ['Must follow', 'amber'], missed: ['Not followed in 7 days', 'red'], followed: ['Followed', 'green'], resolved: ['No longer used', ''] };
+function followRow(f, mine) {
+  const [label, cls] = FOLLOW_ST[f.status] || [f.status, ''];
+  const keys = (f.keys || []).map((k) => `<li><span class="mono">${esc(k.key)}</span>${k.how === 'removed' ? ' <span class="muted">removed or renamed</span>' : ''} · used at <span class="mono">${esc(k.use_at)}</span></li>`).join('');
+  const who = mine ? `<a class="mono" href="#/repos/${esc(f.from)}">${esc(f.from)}</a> #${f.from_pr}` : `<a class="mono" href="#/repos/${esc(f.to)}">${esc(f.to)}</a> uses what #${f.from_pr} changed`;
+  return `<li><span class="pill ${cls}">${esc(label)}</span> ${who}${f.to_pr ? ` · followed by #${f.to_pr}` : ''} <span class="muted">${agoHTML(f.merged_at)}</span><ul class="fol-k">${keys}</ul></li>`;
+}
+function followSection(repo, v) {
+  if (!v || (!v.follow?.length && !v.asked?.length && !v.links?.length)) return '';
+  const live = (f) => f.status === 'open' || f.status === 'missed';
+  const list = (xs, mine) => {
+    const now = xs.filter(live), old = xs.filter((f) => !live(f));
+    return `${now.length ? `<ul class="fol-l">${now.map((f) => followRow(f, mine)).join('')}</ul>` : ''}${old.length ? `<details><summary>Earlier · ${num(old.length)}</summary><ul class="fol-l">${old.map((f) => followRow(f, mine)).join('')}</ul></details>` : ''}`;
+  };
+  const links = (v.links || []).map((l) => `<li><span class="mono">${esc(l.from)}</span> → <span class="mono">${esc(l.to)}</span>${l.contract ? `<p>${esc(l.contract)}</p>` : ''}${(l.rules || []).map((r) => `<p class="muted">Rule: ${esc(r)}</p>`).join('')}</li>`).join('');
+  return `<section class="sec" id="fol-sec"><div class="sec-h"><h2>Linked repositories</h2></div>
+    ${v.follow?.length ? `<h3>Changes to follow here</h3>${list(v.follow, true)}` : ''}
+    ${v.asked?.length ? `<h3>Changes others must follow</h3>${list(v.asked, false)}` : ''}
+    ${links ? `<h3>What must stay in sync</h3><ul class="fol-l">${links}</ul>` : ''}
+    <p class="hint">From pull requests merged into the main branches. Reviews of this repository read what it must follow until it does.</p></section>`;
 }
 function advisorySection(repo, a, admin) {
   const sc = a.scan, run = a.running, on = a.enabled && a.repo_enabled;
@@ -2021,7 +2109,7 @@ async function viewMap() {
     const back = () => edgeEl(e) || nodeEl(e.from);
     const title = `<p class="mp-t"><span class="mono">${esc(e.from)}</span> linked to <span class="mono">${esc(e.to)}</span></p>`;
     const p = openPop(`${e.from} linked to ${e.to}`, `<div class="mp">${dup ? '<p class="mp-x">These repositories are already linked.</p>' : ''}${title}
-      ${e.kind === 'learned' ? '<p class="mp-x muted">Learned from reviews</p>' : ''}
+      ${e.kind === 'learned' ? '<p class="mp-x muted">Learned from reviews</p>' : ''}${e.stale_since ? `<p class="mp-x">${staleBadge(e)} <span class="muted">${esc(e.stale_reason || '')}</span></p>` : ''}
       <p class="mp-n${e.note ? '' : ' muted'}">${e.note ? esc(e.note) : 'No note on what must stay in sync.'}</p>
       ${me.admin ? '<div class="mp-a"><button class="btn quiet sm mp-rm" type="button" data-k="rm">Remove link</button><button class="btn quiet sm" type="button" data-k="edit">Edit note</button></div>' : ''}</div>`, at, back);
     if (!me.admin) return;
@@ -2072,7 +2160,7 @@ async function viewMap() {
   const evidencePop = (e, at) => {
     const waiting = e.status === 'suggested';
     const p = openPop(`${e.from} to ${e.to}`, `<div class="mp mp-wide"><p class="mp-t"><span class="mono">${esc(e.from)}</span> → <span class="mono">${esc(e.to)}</span></p>
-      <p class="mp-x muted">${esc(EDGE_KIND[e.kind] || e.kind)}${waiting ? ' · suggested, not read by reviews yet' : ' · reviews read across it'}${e.weak ? ' · weak evidence' : ''}</p>
+      <p class="mp-x muted">${esc(EDGE_KIND[e.kind] || e.kind)}${waiting ? ' · suggested, not read by reviews yet' : ' · reviews read across it'}${e.weak ? ' · weak evidence' : ''}${staleBadge(e)}</p>
       ${e.note ? `<p class="mp-n">${esc(e.note)}</p>` : ''}<div class="mp-ev" aria-busy="true">${skeleton('lines', 3)}</div>
       ${me.admin && waiting ? '<div class="mp-a"><button class="btn quiet sm" type="button" data-k="dismiss">Dismiss</button><button class="btn primary sm" type="button" data-k="accept">Accept</button></div>' : ''}</div>`, at, () => edgeEl(e) || nodeEl(e.from));
     $$('[data-k="accept"], [data-k="dismiss"]', p).forEach((b) => (b.onclick = () => decide(b, e.id, b.dataset.k)));
@@ -2083,6 +2171,15 @@ async function viewMap() {
       box.removeAttribute('aria-busy');
       box.innerHTML = ev.length ? `<ul class="mp-evl">${ev.map((x) => evLine(e, x)).join('')}</ul>${full.evidence_count > ev.length ? `<p class="muted">and ${num(full.evidence_count - ev.length)} more</p>` : ''}`
         : '<p class="muted">No evidence recorded.</p>';
+      api(`/api/edges/${e.id}/explain`, { quiet: true }).then((x) => {
+        if (!box.isConnected) return;
+        const v = x.versions?.[0];
+        box.insertAdjacentHTML('beforeend', `${x.contract ? `<p class="mp-n"><b>Must stay in sync</b> (checked by prism): ${esc(x.contract)}</p>` : ''}${(x.rules || []).map((r) => `<p class="mp-n">Rule: ${esc(r)}</p>`).join('')}${me.admin && v ? `<p class="muted">${esc(v.note)} · ${agoHTML(v.at)} <button class="btn quiet sm" type="button" data-k="undo">Undo</button></p>` : ''}`);
+        const u = $('[data-k="undo"]', box);
+        if (u) u.onclick = async () => {
+          try { const r = await busy(u, 'Undoing…', api(`/api/edges/${e.id}/restore`, { method: 'POST' })); if (my !== NAV) return; closePop(false); useMap(r.map); toast('Undone: the link is back as it was'); } catch (y) { toast(y.message, true); }
+        };
+      }, () => {});
     }, (x) => { const box = $('.mp-ev', p); if (box) box.innerHTML = `<p class="err">${esc(x.message)}</p>`; });
   };
 
@@ -2160,7 +2257,7 @@ async function viewMap() {
   const edgeLi = (e) => {
     const other = e.from === sel ? e.to : e.from, dir = e.from === sel ? '→' : '←';
     const pill = e.status === 'suggested' ? '<span class="pill amber">suggested</span>' : `<span class="pill">${esc({ admin: 'linked', learned: 'learned', interface: 'code', package: 'package', suggested: 'indexing' }[e.kind] || e.kind)}</span>`;
-    return `<li>${pill} ${dir} <span class="mono">${esc(other)}</span>${e.count ? ` <span class="muted">· ${num(e.count)} ${e.count === 1 ? 'place' : 'places'}</span>` : ''}${e.note ? `<br><span class="muted">${esc(e.note)}</span>` : ''}${edgeBtns(e)}</li>`;
+    return `<li>${pill} ${dir} <span class="mono">${esc(other)}</span>${staleBadge(e)}${e.count ? ` <span class="muted">· ${num(e.count)} ${e.count === 1 ? 'place' : 'places'}</span>` : ''}${e.note ? `<br><span class="muted">${esc(e.note)}</span>` : ''}${edgeBtns(e)}</li>`;
   };
   const edgeBtns = (e) => {
     const bs = [];
@@ -2246,7 +2343,8 @@ function mcMsg(m, admin, st) {
 }
 function mapChatSpec({ admin, onMap, preview }) {
   const decide = (ctx, el, action) => {
-    const k = el.dataset.k, [mid, i] = k.split(':'), note = $('[data-note]', el)?.value;
+    const k = el.dataset.k, [mid, i] = k.split(':'), shown = ctx.propOf(k)?.note ?? '', typed = $('[data-note]', el)?.value;
+    const note = typed != null && typed !== shown ? typed : null; // only an edit is sent: the server has the proposal's note
     ctx.st.errs.delete(k);
     return busy($(`[data-a="${action}"]`, el), action === 'apply' ? 'Applying…' : 'Dismissing…', async () => {
       try {
@@ -3086,6 +3184,57 @@ async function adminIntegrations(once = {}) {
   if (typeof adminSlack === 'function') adminSlack(v.slack);
 }
 
+// ----- admin: dreaming (dream_passes.go). The switches, each with "Also run on every merge" where it has that part
+// and Run now (every repository), the money caps, and the report of the switches that run across repositories. -----
+async function adminDreaming() {
+  const box = $('#adm-dreaming', app);
+  if (!box) return;
+  let v;
+  try { v = await loadInto(box, api('/api/dream/settings'), 'form', 3); } catch (e) { box.textContent = `Couldn't load dreaming. ${e.message}`; return; }
+  box.className = 'adm-sec'; box.dataset.ready = '1';
+  const two = (n) => String(n).padStart(2, '0');
+  const chk = (p, f, label) => `<label class="chk"><input type="checkbox" data-f="${f}"${p[f] ? ' checked' : ''}><span>${label}</span></label>`;
+  const row = (p) => `<div class="dsw" role="listitem" data-k="${esc(p.key)}">
+    <div class="dsw-r"><label class="tgl"><input type="checkbox" role="switch" data-f="on"${p.on ? ' checked' : ''}><span class="tgl-t" aria-hidden="true"></span><span class="sr">${esc(p.name)}</span></label>
+      <div class="dsw-n"><span class="sj-t"><b>${esc(p.name)}</b>${p.model ? '<span class="pill">Uses the model</span>' : ''}${p.per_repo ? '' : '<span class="pill">Across repos</span>'}</span><span class="dsw-d">${esc(p.desc)}</span>
+        <div class="dsw-m">${p.has_on_merge ? chk(p, 'on_merge', 'Also run on every merge') : ''}${p.model ? chk(p, 'model_on_merge', p.has_on_merge ? 'Also use the model on every merge' : 'Also run on every merge') : ''}</div></div>
+      <button class="btn sm" type="button" data-run${v.running ? ' disabled' : ''}>${ICON.play}<span>Run now</span></button></div>
+    ${p.per_repo ? '' : `<details class="dsec"><summary>Last run</summary>${dreamSecHTML(p.section)}</details>`}</div>`;
+  box.innerHTML = `<p class="st"><span class="dot ${v.enabled ? 'green' : ''}"></span>${v.enabled ? `On, each night at ${two(v.hour)}:${two(v.minute)} (${esc(v.zone)})` : 'Off: only Run now and nothing on merge'} · <a href="#/schedules?job=dream">Change on the Schedules page</a>${v.running ? ' · <span class="spin" aria-hidden="true"></span> Running for every repository' : ''}</p>
+    <div class="dsw-list" role="list" aria-label="Dreaming switches">${v.passes.map(row).join('')}</div>
+    <form class="adm" id="f-dream" novalidate>
+      <div class="dbud"><label><span class="fl">Budget per repository (USD)</span><input id="d-rb" type="number" min="0.01" step="0.01" value="${esc(v.repo_budget_usd)}"></label>
+      <label><span class="fl">Nightly budget (USD)</span><input id="d-nb" type="number" min="0.01" step="0.01" value="${esc(v.night_budget_usd)}"></label>
+      <label><span class="fl">Nights before prism retires its own learning</span><input id="d-rn" type="number" min="1" max="365" step="1" value="${esc(v.retire_nights)}"></label></div>
+      <p class="hint">Spent tonight: ≈ $${(v.spent_tonight || 0).toFixed(2)}. When a budget runs out, what is left waits for the next night${(v.carry || []).length ? ` (waiting now: ${esc(v.carry.join(', '))})` : ''}.</p>
+      <div class="adm-f"><button class="btn" type="submit">Save</button></div><p class="err" role="alert" hidden></p></form>`;
+  wireDreamMore(box);
+  const put = (body) => api('/api/dream/settings', { method: 'PUT', body });
+  $$('.dsw', box).forEach((el) => {
+    const k = el.dataset.k, p = v.passes.find((x) => x.key === k);
+    $$('[data-f]', el).forEach((c) => (c.onchange = async () => {
+      const on = c.checked;
+      c.disabled = true;
+      try { await put({ passes: { [k]: { [c.dataset.f]: on } } }); toast(`${p.name}: ${c.dataset.f === 'on' ? (on ? 'on' : 'off') : on ? 'also on every merge' : 'not on merge'}`); } catch (x) { c.checked = !on; toast(x.message, true); }
+      c.disabled = false;
+    }));
+    const b = $('[data-run]', el);
+    b.onclick = async () => {
+      try { await busy(b, 'Starting…', api('/api/dream/run', { method: 'POST', body: { passes: [k] } })); toast(`${p.name}: running for every repository. Each repository’s report is on its Learnings page.`); setTimeout(() => { if (box.isConnected) adminDreaming(); }, 5000); }
+      catch (x) { toast(x.message, true); }
+    };
+  });
+  const f = $('#f-dream', box), err = $('.err', f);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    err.hidden = true;
+    try {
+      await busy($('[type="submit"]', f), 'Saving…', put({ repo_budget_usd: +$('#d-rb', f).value, night_budget_usd: +$('#d-nb', f).value, retire_nights: +$('#d-rn', f).value }));
+      toast('Dreaming budgets saved');
+    } catch (x) { err.textContent = x.message; err.hidden = false; }
+  };
+}
+
 // Slack's guided setup is in connect.js (window.prismConnect.slack), with app.js's helpers handed over here.
 // refreshMe reads /api/me again after a change to GitHub or Slack, and repaints what shows it (the setup has its own).
 function refreshMe() { ME_P = loadMe(); return ME_P.then((me) => { paintHealth(me); paintAcct(me); return me; }); }
@@ -3154,8 +3303,9 @@ const REPO_FLAGS = [
   ['gate', 'Fail the status on high findings', 'prism sets a “prism” status on each pull request. It passes by default; with this on it fails when prism verified a high-severity finding, so branch protection can require it. Using the GitHub Action? Its own check already fails on high findings (FAIL_ON_HIGH): require one of the two, not both.'],
   ['hold', 'Hold comments for a person', 'prism reviews but doesn’t post: someone posts each review from the app. Off: prism posts verified findings by itself.'],
   ['learn_merged', 'Learn from merged pull requests', 'When a pull request merges into the main branch, prism reads the review threads people started and resolved, and posts the points its own review missed in the Learnings chat, with rules for an admin to apply.'],
-  ['ask_lessons', 'Ask the PR’s people to confirm lessons on GitHub', 'When a pull request merges into the main branch, prism asks the people who argued on it to confirm what it learned before it becomes a rule: a reply in each lesson’s thread (one comment for the rest), mentioning the author and the people who replied. A 👍 keeps a lesson, a 👎 drops it, a reply corrects it; only people with write access decide. At most 5 lessons per pull request; with “Hold comments for a person” on, the question waits on the Learnings page for you to send it. Off: lessons are learned at the merge, as before.'],
-  ['ask_auto_apply', 'Apply unanswered lessons automatically', 'When nobody answers on GitHub in time, prism applies the lesson (security and data lessons still go to an admin) instead of waiting for an admin on the Learnings page.'],
+  ['ask_lessons', 'Ask the PR’s people to confirm lessons on GitHub', 'When prism agrees with a reply and learns something from it, the same comment asks “Remember this for future reviews?”. A 👍 keeps the lesson, a 👎 drops it, a reply corrects it. Who can answer: people who can write to the repository and the pull request’s reviewers. Nothing is used before the pull request merges into the main branch. Lessons prism hasn’t asked about by then are asked at the merge, and unanswered ones wait the days set below, counted from the merge. Lessons about security, data or high-severity bugs still need an admin. With “Hold comments for a person” on, prism asks nothing by itself: after the merge the questions wait on the Learnings page for you to send. Off: lessons are learned at the merge without asking.'],
+  ['auto_learn', 'Apply learnings automatically', 'Every proposed change to this repository’s learnings is applied when it is made instead of waiting for an admin: from the learnings chat, merged pull requests, nightly dreaming, people’s replies and lessons nobody answered on GitHub. Each one still shows in the learnings chat, marked “Applied automatically”, with Undo, and every change is in the rules’ history. Changes about security or data, and changes to rules people wrote, still wait unless the next switch is on. Off by default.'],
+  ['auto_learn_all', 'Also apply security, data and changes to people’s own rules', 'Needs “Apply learnings automatically”. Off: those changes still wait for an admin in the learnings chat.'],
   ['learn_links', 'Keep learning relationships', 'When reviews keep finding that this repository depends on another repository listed here, prism links them on its own. You can remove any learned link.'],
   ['keep_index', 'Keep the index up to date on merge', 'When something merges into the main branch, prism updates its code graph (only the files that changed, no model) and refreshes the description only when the change is significant: new or removed modules or interfaces, many files changed, or a description over 30 days old.'],
   ['advisories_on', 'Check dependencies for known vulnerabilities', 'Against public advisories (OSV.dev): in reviews, the dependencies a pull request adds or upgrades to; on merge into main and on the daily scan, all of the main branch’s. Only package names and versions are sent, never code. Private packages and the Slack channel are shared settings, below.'],
@@ -3171,12 +3321,15 @@ async function adminRepos(focus) {
   let rs;
   try { rs = await loadInto(box, api('/api/repos'), [['form', 1], ['rows', 4, { compact: true }]]); } catch (e) { box.textContent = `Couldn't load repositories. ${e.message}`; return; }
   const me = await ME_P.catch(() => ({})); // the call word and whether the GitHub App may set commit statuses
-  const linkRow = (l = {}) => `<div class="adm-row rl"${l.learned ? ' data-learned title="Learned from reviews"' : ''}><input class="rl-r" placeholder="owner/name" spellcheck="false" value="${esc(l.repo || '')}" aria-label="Related repository"><input class="rl-n" placeholder="What must stay in sync, e.g. password rules must match lib/password.ts" value="${esc(l.note || '')}" aria-label="What must stay in sync">${l.learned ? '<span class="pill">learned</span>' : ''}<button class="ib" type="button" data-rl-rm aria-label="Remove link">${ICON.x}</button></div>`;
+  const linkRow = (l = {}) => `<div class="adm-row rl"${l.learned ? ' data-learned title="Learned from reviews"' : ''}><input class="rl-r" placeholder="owner/name" spellcheck="false" value="${esc(l.repo || '')}" aria-label="Related repository"><input class="rl-n" placeholder="What must stay in sync, e.g. password rules must match lib/password.ts" value="${esc(l.note || '')}" aria-label="What must stay in sync">${l.learned ? '<span class="pill">learned</span>' : ''}${staleBadge(l)}<button class="ib" type="button" data-rl-rm aria-label="Remove link">${ICON.x}</button></div>`;
+  // what GitHub said happened to it: prism does nothing for it by itself, its data is kept (hook_repo.go)
+  const ghState = { archived: ['Archived on GitHub: paused', 'amber'], deleted: ['Deleted on GitHub: stopped', 'red'], moved: ['Renamed on GitHub: stopped', 'red'] };
   const chips = (r) => [
+    ghState[r.github_state] || null,
     r.auto_review ? ['Automatic', 'green'] : r.on_demand ? ['On demand', ''] : ['Off', 'red'],
     r.hold ? ['Held for a person', 'amber'] : null,
     r.push ? ['Pushes changes', 'amber'] : null,
-    ...[['sticky', 'Summary'], ['watch', 'Follows up'], ['learn_merged', `Learns from merges into ${r.main_branch || r.default_branch || 'the default branch'}`], ['learn_links', 'Learning'], ['ask_lessons', 'Asks the PR’s people'], ['keep_index', 'Index kept current'], ['auto_edges', 'Auto-links']].filter(([k]) => r[k]).map(([, l]) => [l, '']),
+    ...[['sticky', 'Summary'], ['watch', 'Follows up'], ['learn_merged', `Learns from merges into ${r.main_branch || r.default_branch || 'the default branch'}`], ['learn_links', 'Learning'], ['ask_lessons', 'Asks the PR’s people'], ['auto_learn', 'Applies learnings'], ['keep_index', 'Index kept current'], ['auto_edges', 'Auto-links']].filter(([k]) => r[k]).map(([, l]) => [l, '']),
     r.depth ? [cap(r.depth), ''] : null,
     r.links?.length ? [`${r.links.length} linked`, ''] : null,
   ].filter(Boolean).map(([t, c]) => `<span class="pill ${c}">${esc(t)}</span>`).join('');
@@ -3191,11 +3344,12 @@ async function adminRepos(focus) {
       <label class="fl" for="mb-${esc(r.repo)}">Main branch</label><input class="mb-in" id="mb-${esc(r.repo)}" name="main_branch" spellcheck="false" autocomplete="off" value="${esc(r.main_branch || '')}" placeholder="${esc(r.default_branch ? `${r.default_branch} (the default branch)` : 'The default branch')}">
       <p class="hint">prism learns only from pull requests merged into this branch: lessons from people’s replies wait for the merge, and pull requests closed without merging or merged into another branch teach nothing. Direct pushes aren’t learned from. Empty: the repository’s default branch on GitHub. A change affects only later merges. Reviews still run on pull requests into any branch.</p>
       <label class="fl" for="ad-${esc(r.repo)}">Days to wait for an answer on GitHub</label><input class="ad-in" id="ad-${esc(r.repo)}" name="ask_days" type="number" min="1" max="30" step="1" inputmode="numeric" value="${esc(String(r.ask_days || 7))}">
-      <p class="hint">After this many days without a 👍 or 👎, a lesson goes to an admin on the Learnings page (or is applied, with the switch above).</p>
+      <p class="hint">After this many days without a 👍 or 👎, a lesson goes to an admin on the Learnings page (or is applied, with “Apply learnings automatically”).</p>
       <label class="fl">Depth for automatic reviews</label><select class="sel" name="depth">${[['', 'Automatic (quick or standard)'], ['quick', 'Quick'], ['standard', 'Standard']].map(([v, l]) => `<option value="${v}"${(r.depth || '') === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
       <p class="hint">Deep reviews are only started from the app, where you confirm the ${onSub() || isLocal() ? 'usage' : 'cost'}.</p>
-      <label class="fl">What lives here</label>
-      <div class="ix-line"><span class="${r.role ? '' : 'muted'}">${r.role ? esc(r.role) : 'Not indexed yet: prism writes this when it indexes the repository.'}</span><button class="btn quiet sm" type="button" data-index>${r.role ? 'Re-index' : 'Index now'}</button><a href="#/repos/${esc(r.repo)}">Details</a></div>
+      <label class="fl" for="rr-${esc(r.repo)}">What lives here</label><textarea class="rr-in" id="rr-${esc(r.repo)}" name="role" rows="2" maxlength="400" placeholder="Not indexed yet: prism writes this when it indexes the repository.">${esc(r.role || '')}</textarea>
+      <p class="hint">${r.role_locked ? 'You wrote this, so prism keeps it: indexing updates the rest of the description, and dreaming asks before replacing it. Clear it to use prism’s description again.' : 'Every review reads this. prism writes it when it indexes; edit it and prism keeps your words.'}</p>
+      <div class="ix-line"><button class="btn quiet sm" type="button" data-index>${r.role ? 'Re-index' : 'Index now'}</button><a href="#/repos/${esc(r.repo)}">Details</a></div>
       <label class="fl">Related repositories</label>
       <p class="hint">Services this one must stay in step with. prism checks them out read-only when reviewing either side and flags changes that would make them disagree.</p>
       <div class="rls">${(r.links || []).map(linkRow).join('')}</div>
@@ -3220,6 +3374,8 @@ async function adminRepos(focus) {
       b.depth = f.elements.depth.value;
       b.main_branch = f.elements.main_branch.value.trim();
       b.ask_days = Math.min(30, Math.max(1, Math.round(+f.elements.ask_days.value) || 7));
+      const role = f.elements.role.value.trim().replace(/\s+/g, ' ');
+      if (role !== (r.role || '')) b.role = role; // only a change: an index that finished meanwhile isn't locked by a save
       b.links = $$('.rl', f).map((row) => ({ repo: $('.rl-r', row).value.trim(), note: $('.rl-n', row).value.trim(), learned: row.hasAttribute('data-learned') })).filter((l) => l.repo);
       err.hidden = true;
       try {
@@ -3556,8 +3712,7 @@ const raRows = (s, q, cur, lid) => {
     return `<div role="option" id="${lid}-${n++}" data-v="${esc(r.repo)}" aria-selected="false"${added ? ' aria-disabled="true"' : ''}><span class="dd-t"><span class="dd-n"><b>${esc(r.repo)}</b>${r.private ? '<span class="mc-tag">Private</span>' : ''}${added ? '<span class="mc-tag def">Added</span>' : ''}</span>${r.description || r.pushed_at ? `<span class="dd-h">${esc(r.description || '')}${r.description && r.pushed_at ? ' · ' : ''}${r.pushed_at ? `pushed ${esc(ago(r.pushed_at))}` : ''}</span>` : ''}</span></div>`;
   }).join('');
   const more = all.length > RA_MAX ? `<div class="mc-note">${all.length - RA_MAX} more: keep typing to narrow it down.</div>` : '';
-  const cut = s.more && !ql ? '<div class="mc-note">Showing the 300 most recently pushed. Type a name to find others, or paste owner/name.</div>' : '';
-  if (html) return html + more + cut;
+  if (html) return html + more;
   return `<div class="mc-note">${ql ? `None of the repositories prism can read match “${esc(q.trim())}”. Is the GitHub App installed on it? You can still add it as owner/name.` : 'prism’s GitHub App isn’t installed on any repositories yet.'}</div>`;
 };
 
@@ -3877,6 +4032,7 @@ async function viewSettings(m, q) {
       ['provider', 'Model provider', 'The model prism reviews with: Claude Code, the Anthropic API, OpenAI or a compatible endpoint, Ollama, or a LiteLLM proxy, and which model each pass uses. Admins only.', admBox('provider', 'form', 4), 'ws'],
       ['posting', 'Posting and budget', 'Whether prism posts reviews by itself, how many run at once, and a monthly limit on model spend. Admins only.', `<p class="st">Model usage this month: <span data-usage class="muted">${sb('14em', 'il')}</span></p>${admBox('posting', 'form', 2)}`, 'ws'],
       ['integrations', 'Integrations', 'Slack, and the GitHub Action for repositories GitHub can’t deliver webhooks for. Background jobs, such as nightly dreaming, are on the Schedules page. Admins only.', admBox('integrations', 'form', 3), 'ws'],
+      ['dreaming', 'Dreaming', 'What prism does each night, and on every merge, to keep its learnings and repository links up to date. Each switch has its own report on the Learnings page. Admins only.', admBox('dreaming', 'form', 3), 'ws'],
       ['people', 'Sign-in and accounts', 'Who can sign in to prism, and how. Admins only.', `<h3>Google sign-in</h3>${admBox('signin', 'form', 3)}<h3>Accounts</h3><p class="muted">Add teammates here, then send them the sign-in link.</p>${admBox('accounts', [['form', 1], ['rows', 3, { compact: true }]])}`, 'ws'],
       ['license', 'License', 'Free use or who this build is licensed to, and the active PR authors free use is measured by. prism never blocks anything for licensing. Admins only.', admBox('license', 'dl', 4), 'ws'],
       ['server', 'Server', 'Where prism is reachable from the internet, anonymous stats, and where it keeps everything. Admins only.', `<div id="adm-pub" aria-busy="true">${skeletons('form', 1)}</div><h3>Anonymous stats</h3><div id="adm-stats" aria-busy="true">${skeletons('dl', 1)}</div><h3>Database</h3>${admBox('database', 'dl', 4)}<h3>Audit log</h3><p class="muted">Who changed settings, repositories, accounts and integrations, and who signed in. Kept for a year; never holds a secret.</p>${admBox('audit', 'rows', 4)}`, 'ws'],
@@ -3895,7 +4051,7 @@ async function viewSettings(m, q) {
     toast(`Couldn't load admin settings. ${e.message}`, true);
     $$('#adm-signin, #adm-provider, #adm-posting, #adm-github', app).forEach((b) => { b.removeAttribute('aria-busy'); b.innerHTML = `<p class="err">Couldn't load this. ${esc(e.message)}</p>`; });
   });
-  if (me.admin) { adminAccounts(); adminIntegrations(); adminDatabase(); adminLicense(); adminAudit(); adminRepos(q?.get('repo')).then(() => { if (jump === 'repos' && !q?.get('repo') && my === NAV) $('#set-repos')?.scrollIntoView({ block: 'start' }); }); }
+  if (me.admin) { adminAccounts(); adminIntegrations(); adminDreaming(); adminDatabase(); adminLicense(); adminAudit(); adminRepos(q?.get('repo')).then(() => { if (jump === 'repos' && !q?.get('repo') && my === NAV) $('#set-repos')?.scrollIntoView({ block: 'start' }); }); }
   if (jump && jump !== 'repos') $(`#set-${CSS.escape(jump)}`)?.scrollIntoView({ block: 'start' });
   const spy = () => {
     const secs = $$('.set-s', app);
@@ -3937,7 +4093,7 @@ function reviewHeader(r, { running } = {}) {
   if (p.base && p.head_ref) meta.push(`<span class="mono" title="${esc(p.head_ref)} into ${esc(p.base)}">${esc(p.base)} ← ${esc(p.head_ref)}</span>`);
   if (p.author || p.changed_files) meta.push(`<span class="num"><span class="add">+${p.additions}</span> <span class="del">−${p.deletions}</span></span>`, `${num(p.changed_files)} ${p.changed_files === 1 ? 'file' : 'files'}`);
   meta.push(running ? `Started ${agoHTML(r.created_at)}` : `Created ${agoHTML(r.created_at)}`);
-  if (r.submitted) meta.push(r.submitted.none ? `<span title="${esc(r.submitted.none)}">Nothing new to post ${agoHTML(r.submitted.at)}</span>` : `<a href="${esc(r.submitted.url)}" target="_blank" rel="noopener">${r.submitted.auto ? 'Posted by prism' : 'Posted'} ${agoHTML(r.submitted.at)}</a>`);
+  if (r.submitted) meta.push(r.submitted.none ? (r.submitted.url ? `<a href="${esc(r.submitted.url)}" target="_blank" rel="noopener" title="${esc(r.submitted.none)}">Nothing new to post ${agoHTML(r.submitted.at)}</a>` : `<span title="${esc(r.submitted.none)}">Nothing new to post ${agoHTML(r.submitted.at)}</span>`) : `<a href="${esc(r.submitted.url)}" target="_blank" rel="noopener">${r.submitted.auto ? 'Posted by prism' : 'Posted'} ${agoHTML(r.submitted.at)}</a>`);
   return pageHeader({
     title: `<span>${p.title ? esc(p.title) : `${sb('16em', 'il')}<span class="sr">Loading the pull request</span>`}</span> <span class="muted mono">#${p.number}</span>`,
     status: `${statusOf(r)}${prStateLabel(r)}${p.draft && !prClosed(r) ? '<span class="label">Draft</span>' : ''}`,
@@ -4007,7 +4163,7 @@ function viewRunning(r) {
   };
   paint();
   // the stream starts with the newest 100 events; "Show older" pages back through the rest (by event number)
-  const es = new EventSource(`/api/reviews/${enc(r.id)}/events?t=${enc(getToken())}&tail=100`);
+  const es = sseStream(`/api/reviews/${enc(r.id)}/events?tail=100`);
   const h = historyOf(`/api/reviews/${enc(r.id)}/events`, 'events', (e) => e.seq);
   let finished = false, older = false, moreRead = false;
   const paintLog = () => {
@@ -4065,9 +4221,41 @@ function viewRunning(r) {
   cleanup = () => { finished = true; es.close(); clearInterval(timer); };
 }
 
+// sseStream: a server-sent event stream read with fetch, so the token link's token goes in the X-Token header and
+// never in the URL, where every proxy's access log would keep it (onboard.go tokenMatches refuses ?t= on /api/). A
+// Google session's cookie goes as with any fetch. Set onmessage ({data}) and onerror (once: the stream ended or
+// failed) on the returned object, as on an EventSource; close() ends it.
+function sseStream(url) {
+  const ctl = new AbortController();
+  let closed = false;
+  const s = { onmessage: null, onerror: null, close() { closed = true; ctl.abort(); } };
+  (async () => {
+    await TOKEN_READY;
+    const t = getToken();
+    const res = await fetch(url, { signal: ctl.signal, headers: { Accept: 'text/event-stream', ...(t ? { 'X-Token': t } : {}) } });
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+    const rd = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (done) break;
+      buf += value;
+      let m;
+      while ((m = /\r?\n\r?\n/.exec(buf))) {
+        const block = buf.slice(0, m.index);
+        buf = buf.slice(m.index + m[0].length);
+        const data = block.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')).join('\n');
+        if (data && !closed) s.onmessage?.({ data });
+      }
+    }
+    throw new Error('the stream ended');
+  })().catch(() => { if (!closed) s.onerror?.(); });
+  return s;
+}
+
 const STATUS = { verified: 'Verified', uncertain: 'Needs your call', skipped: 'Not verified', pending: 'Verifying', refuted: 'Refuted', withdrawn: 'Withdrawn' };
 const SEV = { high: 0, medium: 1, low: 2 }, STA = { verified: 0, uncertain: 1, skipped: 2, pending: 3 };
-const OUTCOME = { posted: 'Posted', posted_edited: 'Posted (edited)', addressed: 'Posted · fixed', resolved: 'Posted · resolved', disputed: 'Posted · disputed', conceded: 'Posted · prism agreed it was wrong', ignored: 'Posted · ignored', skipped: 'Skipped', dismissed: 'Dismissed' };
+const OUTCOME = { posted: 'Posted', posted_edited: 'Posted (edited)', addressed: 'Posted · fixed', resolved: 'Posted · resolved', disputed: 'Posted · disputed', conceded: 'Posted · prism agreed it was wrong', ignored: 'Posted · ignored', skipped: 'Skipped', dismissed: 'Dismissed', accepted: 'Accepted as is' };
 const lineRange = (f) => (f.start_line && f.start_line !== f.line ? `L${f.start_line}-${f.line}` : `L${f.line}`);
 const diffRow = (cls, o, n, sign, s) => `<tr class="${cls}"><td class="ln">${o || ''}</td><td class="ln">${n || ''}</td><td class="sg">${sign}</td><td class="cd">${esc(s) || ' '}</td></tr>`;
 const fmtDur = (ms) => { const s = Math.round(ms / 1000); return s >= 60 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s` : `${s}s`; };
@@ -4081,6 +4269,7 @@ function convHTML(r, f) {
   const tk = f.talk, n = (th.replies || []).length;
   const did = [tk && TALK[tk.verdict], tk?.learned === 'rule' && 'learned a rule from it', tk?.learned === 'proposal' && 'proposed a rule for an admin',
     tk?.learned === 'held' && 'lesson waits for the merge into the main branch', tk?.learned === 'dropped' && 'lesson not learned',
+    tk?.learned === 'asked' && 'asked on the PR whether to remember the lesson', tk?.learned === 'confirmed' && 'lesson confirmed, waits for the merge into the main branch',
     tk?.learned === 'asking' && 'asking the PR’s people to confirm the lesson on GitHub', tk?.learned === 'rejected' && 'lesson dropped on GitHub'].filter(Boolean).join(' · ');
   const link = th.url ? `<a href="${esc(th.url)}" target="_blank" rel="noopener">Open on GitHub ${ICON.external}</a>` : '';
   const head = `${n ? `${n} ${n === 1 ? 'reply' : 'replies'}` : 'No replies'} · ${esc(THREAD_STATE[th.state] || th.state)}${did ? ` · <span class="conv-did">${esc(did)}</span>` : ''}`;
@@ -4095,8 +4284,110 @@ function learnNote(r) {
   if (r.learn_note) return `<div class="rv-learn">${banner('warning', esc(r.learn_note))}</div>`;
   const n = r.held_lessons || 0;
   if (!n || prClosed(r)) return '';
-  return `<div class="rv-learn">${banner('info', `${plural(n, 'lesson')} from this PR ${n === 1 ? 'waits' : 'wait'} until it merges into <span class="mono">${esc(r.main_branch || 'the main branch')}</span>: prism learns only from pull requests merged into the main branch.`)}</div>`;
+  return `<div class="rv-learn">${banner('info', `${plural(n, 'lesson')} from this PR ${n === 1 ? 'waits' : 'wait'} until it merges into <span class="mono">${esc(r.main_branch || 'the main branch')}</span>: prism learns only from pull requests merged into the main branch.<div id="rv-held"></div>`)}</div>`;
 }
+
+// What a pull request taught prism (hook_learned.go): the lessons waiting for its merge, listed in the banner above,
+// and the "Learned from this PR" panel with the others: where each came from, what happened, the rule and its Undo.
+const LEARNED_OUT = { rule: ['Added as a rule', 'green'], admin: ['Waiting for an admin', 'amber'], dropped: ['Dropped', ''], removed: ['Removed since', ''], changed: ['Changed a rule', 'green'], held: ['Waits for the merge', ''], asked: ['Asked on the PR', 'amber'], confirmed: ['Confirmed, waits for the merge', 'green'], asking: ['Asking the PR’s people', 'amber'], signal: ['Signal only', ''] };
+const learnedLink = (repo, num) => `#/learned/${repoPath(repo)}/${num}`;
+// "#12, #40" (another repository's as owner/name#12), each to what that pull request taught
+const prRefsHTML = (prs, repo) => prs.map((p) => `<a href="${learnedLink(p.repo, p.number)}">${p.repo.toLowerCase() === String(repo).toLowerCase() ? '' : esc(p.repo)}#${p.number}</a>`).join(', ');
+const PR_REF = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/gi;
+const prRefsOf = (s) => [...String(s || '').matchAll(PR_REF)].map((x) => ({ repo: x[1], number: +x[2] }));
+function learnedItemHTML(it, d, admin) {
+  const [label, cls] = LEARNED_OUT[it.outcome] || [it.outcome, ''];
+  const acts = [it.rule_key && `<a href="#/learnings/${repoPath(d.repo)}?rule=${enc(it.rule_key)}">See the rule</a>`,
+    it.rule_key && admin && `<button class="btn quiet sm" type="button" data-undo="${esc(it.rule_key)}">Undo</button>`].filter(Boolean).join('');
+  return `<li><div><span class="pill${cls ? ` ${cls}` : ''}">${esc(label)}</span> ${inline(esc(it.rule || it.lesson || it.finding || ''))}</div>
+    <div class="sub muted">${esc(it.from)}${it.why ? ` · ${esc(it.why)}` : ''}</div>${acts ? `<div class="lrn-a">${acts}</div>` : ''}</li>`;
+}
+// learnedInto draws the panel into el; again() reads it again after an Undo
+function learnedInto(el, d, admin, again) {
+  const items = d.items.filter((it) => !it.waits);
+  el.innerHTML = items.length ? `<section class="lrn"><h3>Learned from this PR</h3>${d.into_main ? '' : '<p class="help">This PR hasn’t merged into the main branch: only what was decided already is here.</p>'}<ul class="lrn-l">${items.map((it) => learnedItemHTML(it, d, admin)).join('')}</ul></section>` : '';
+  $$('[data-undo]', el).forEach((b) => (b.onclick = async () => {
+    if (!(await confirmDlg({ title: 'Undo this rule?', text: 'It is removed from the rules. The Learnings page’s version history can put it back.', action: 'Undo' }))) return;
+    try { await busy(b, 'Undoing…', api(`/api/learned/${repoPath(d.repo)}/${d.number}/undo`, { method: 'POST', body: { rule_key: b.dataset.undo } })); toast('Undone: the rule was removed'); again(); }
+    catch (x) { toast(x.message, true); }
+  }));
+}
+function learnedPanel(r) {
+  Promise.all([api(`/api/reviews/${enc(r.id)}/learned`, { quiet: true }), ME_P]).then(([d, me]) => {
+    const el = $('#rv-learned', app), heldEl = $('#rv-held', app);
+    if (!el) return;
+    const held = d.items.filter((it) => it.waits);
+    if (heldEl) heldEl.innerHTML = held.length ? `<ul class="lrn-l">${held.map((it) => learnedItemHTML(it, d, false)).join('')}</ul>` : '';
+    learnedInto(el, d, me.error ? true : !!me.admin, () => learnedPanel(r));
+    if (location.hash.endsWith('/learned') && el.innerHTML) el.scrollIntoView({ block: 'start' });
+  }, () => {});
+}
+// A pull request's lessons on their own: its review page when it has one, else just the panel.
+async function viewLearned(repo, num) {
+  const my = NAV, head = pageHeader({ title: `What #${num} taught prism`, meta: [`<span class="mono">${esc(repo)}</span>`] });
+  let d, me;
+  try { [d, me] = await pace(Promise.all([api(`/api/learned/${repoPath(repo)}/${num}`), ME_P])); } catch (e) { if (my === NAV) mount(head + loadError('what this pull request taught', e)); return; }
+  if (my !== NAV) return;
+  if (d.review_id) { location.replace(`#/reviews/${enc(d.review_id)}/learned`); return; }
+  mount(head + '<div class="rv-learn" id="rv-learned"></div>');
+  learnedInto($('#rv-learned', app), d, me.error ? true : !!me.admin, () => viewLearned(repo, num));
+  if (!$('#rv-learned', app).innerHTML) $('#rv-learned', app).innerHTML = emptyState({ icon: 'book', title: 'Nothing learned from this PR yet', text: 'Lessons from replies, Bypass notes and the team’s resolved discussions show here once they are decided.' });
+}
+
+// ----- Other repositories (xrepo.go): what a review says about each other repository a change reaches -----
+const XR_KIND = { breaks: 'Breaks', needs_change: 'Needs a matching change', may_affect: 'May affect' };
+const XR_RANK = { breaks: 0, needs_change: 1, may_affect: 2 };
+const XR_PILL = { breaks: ' red', needs_change: ' amber' };
+// a finding's other repositories; a review stored before `repos` existed names one in `repo`
+const xrOf = (f) => (f.repos?.length ? f.repos : f.repo ? [{ repo: f.repo, kind: 'breaks' }] : []);
+// path:line in a repository's default branch on GitHub (HEAD is the default branch there)
+// no empty, "." or ".." segment: a model's raw path must not point the link at another repository (xrepo.go githubLine)
+const ghLine = (repo, p, n) => (RPC_REPO.test(repo || '') && p && n > 0 && !p.split('/').some((x) => !x || x === '.' || x === '..') ? `https://github.com/${repo}/blob/HEAD/${p.split('/').map(encodeURIComponent).join('/')}#L${n}` : '');
+const xrWhere = (repo, p, n) => {
+  if (!p) return '';
+  const url = ghLine(repo, p, n), t = `${esc(p)}:${n}`;
+  return url ? `<a class="mono" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${t}</a>` : `<span class="mono">${t}</span>`;
+};
+// grouped by repository like otherRepos in Go, the most serious first; the page also lists findings not verified yet
+function xrGroups(r) {
+  const by = new Map();
+  const add = (repo, it) => { const k = repo.toLowerCase(); if (!by.has(k)) by.set(k, { repo, items: [] }); by.get(k).items.push(it); };
+  for (const f of r.findings || []) if (!['refuted', 'withdrawn', 'skipped'].includes(f.status)) for (const c of xrOf(f)) add(c.repo, { ...c, f });
+  for (const h of r.heads_ups || []) {
+    if (!by.get(h.repo.toLowerCase())?.items.some((it) => it.f && it.path === h.path && it.line === h.line)) add(h.repo, { kind: 'may_affect', change: h.note, path: h.path, line: h.line, code: h.code, from: h.from });
+  }
+  const rank = (it) => (XR_RANK[it.kind] ?? 2) * 10 + (it.f ? SEV[it.f.severity] ?? 3 : 3);
+  const gs = [...by.values()];
+  gs.forEach((g) => g.items.sort((a, b) => rank(a) - rank(b)));
+  return gs.sort((a, b) => rank(a.items[0]) - rank(b.items[0]));
+}
+// the review page's "Other repositories": a card per repository; a long card collapses the rest, nothing is cut
+// The one "Other repositories" section: what this change reaches there (xrepo.go), then the same change suggested
+// there (samechange.go).
+function xrSection(r) {
+  const gs = xrGroups(r), SHOW = 5, same = sameChangeHTML(r);
+  if (!gs.length && !same) return '';
+  const repos = new Set([...gs.map((g) => g.repo), ...(r.same_change || []).filter((s) => !s.dropped).map((s) => s.repo)]);
+  const item = (g, it) => {
+    const from = it.f ? `<button class="lnk" type="button" data-xr-go="${esc(it.f.id)}">From: ${inline(esc(it.f.title))}</button>${it.f.status !== 'verified' ? ` <span class="muted">(${esc((STATUS[it.f.status] || it.f.status).toLowerCase())})</span>` : ''}`
+      : it.from ? `<span class="muted">Changed here: <span class="mono">${esc(it.from)}</span></span>` : '';
+    return `<li class="xr-i" data-kind="${esc(it.kind)}"><span class="pill${XR_PILL[it.kind] || ''}">${XR_KIND[it.kind] || esc(it.kind)}</span>${it.f ? ` <span class="sev" data-sev="${esc(it.f.severity)}">${esc(cap(it.f.severity))}</span>` : ''} ${inline(esc(it.change || it.f?.title || ''))} ${xrWhere(g.repo, it.path, it.line)}${it.code ? `<code class="xr-code">${esc(it.code.trim())}</code>` : ''}${from ? `<div class="xr-from">${from}</div>` : ''}</li>`;
+  };
+  const card = (g) => {
+    const ls = g.items.map((it) => item(g, it));
+    const more = ls.length > SHOW ? `<details class="xr-more"><summary>${num(ls.length - SHOW)} more</summary><ul>${ls.slice(SHOW).join('')}</ul></details>` : '';
+    const name = RPC_REPO.test(g.repo) ? `<a href="https://github.com/${esc(g.repo)}" target="_blank" rel="noopener noreferrer">${esc(g.repo)}</a>` : esc(g.repo);
+    return `<section class="xr-card"><h4 class="mono">${name}</h4><ul>${ls.slice(0, SHOW).join('')}</ul>${more}</section>`;
+  };
+  return `<details class="xr" open><summary>Other repositories <span class="num cnt">${repos.size}</span></summary>
+    ${gs.length ? `<p class="muted">This change reaches code in other repositories. Links open each one’s default branch. “May affect” is a heads-up: no break was found.</p>
+    <div class="xr-cards">${gs.map(card).join('')}</div>` : ''}${same}</details>`;
+}
+// on a finding: each other repository it reaches, what to change there and where
+const xrFinding = (f) => {
+  const cs = xrOf(f);
+  return cs.length ? `<div class="xr-f"><h4>Other repositories</h4><ul>${cs.map((c) => `<li><span class="pill${XR_PILL[c.kind] || ''}">${XR_KIND[c.kind] || esc(c.kind)}</span> <span class="mono">${esc(c.repo)}</span>${c.change ? `: ${inline(esc(c.change))}` : ''} ${xrWhere(c.repo, c.path, c.line)}</li>`).join('')}</ul></div>` : '';
+};
 
 // How this review continued from an earlier one (rereview.go): its base, what changed, what was carried or re-checked.
 function continuedNote(r) {
@@ -4125,12 +4416,40 @@ function guidedNote(r) {
   const g = r.guided, out = [];
   if (g) out.push(banner('info', `Run again with guidance from <b>${esc(g.by || 'the team')}</b>${g.from ? `, continuing from <a href="#/reviews/${enc(g.from)}">the earlier review</a>` : ''}. The review and its verifiers read these notes from the team:<blockquote class="guided-q">${esc(g.text)}</blockquote>`));
   if (r.guided_rerun) out.push(banner('info', `This review was run again with guidance from its chat: <a href="#/reviews/${enc(r.guided_rerun)}">open the newer review</a>.`));
+  // posting moved on: only the newest review of the pull request posts more, so say why the buttons are gone
+  else if (r.stale) out.push(banner('info', `A newer review of this pull request exists, so more comments are posted from there${r.newer ? `: <a href="#/reviews/${enc(r.newer)}">open the newer review</a>` : ''}.`));
   return out.length ? `<div class="rv-learn">${out.join('')}</div>` : '';
 }
 
+// What changed on the pull request since this review read it, other than a push (hook_prdesc.go): a new base, which
+// offers Review again, and the re-check of the findings that depend on the title or description.
+function prChangeNote(r) {
+  const c = r.pr_change, out = [];
+  if (!c) return '';
+  if (c.base_to) out.push(banner('warning', `This review was against <span class="mono">${esc(c.base_from)}</span>. The pull request now targets <span class="mono">${esc(c.base_to)}</span>. <button class="btn sm" type="button" id="rv-base-again">Review again</button>`));
+  const d = c.desc;
+  if (d?.state === 'waiting') out.push(banner('info', `The title or description changed. ${esc(d.note)}`));
+  if (d?.state === 'checked') out.push(banner('info', d.note ? `The title or description changed. ${esc(d.note)}` : `The title or description changed: ${plural(Object.keys(d.done || {}).length, 'finding')} that ${Object.keys(d.done || {}).length === 1 ? 'depends' : 'depend'} on it checked again${d.no_longer ? `, ${d.no_longer} no longer ${d.no_longer === 1 ? 'applies' : 'apply'}` : ''}.`));
+  return out.length ? `<div class="rv-learn">${out.join('')}</div>` : '';
+}
+
+// followNote: changes in other repositories this one must follow (dreaming's "explain" switch). Read after the page
+// is drawn; reviews of an open pull request read the same list.
+function followNote(r) {
+  if (prClosed(r)) return;
+  api(`/api/repos/${repoPath(repoOf(r))}/follows`, { quiet: true }).then((v) => {
+    const fs = (v?.follow || []).filter((f) => f.status === 'open' || f.status === 'missed'), el = $('#rv-fol', app);
+    if (!fs.length || !el) return;
+    const line = (f) => `<li><span class="mono">${esc(f.from)}</span> #${f.from_pr}: ${(f.keys || []).map((k) => `<span class="mono">${esc(k.key)}</span>${k.how === 'removed' ? ' (removed or renamed)' : ''}, used at <span class="mono">${esc(k.use_at)}</span>`).join('; ')}</li>`;
+    el.innerHTML = banner('info', `${plural(fs.length, 'change')} in linked repositories ${fs.length === 1 ? 'needs' : 'need'} following here. The review checks this PR against ${fs.length === 1 ? 'it' : 'them'}:<ul class="fol-l">${fs.map(line).join('')}</ul>`);
+  }, () => {});
+}
+
 // The review page again, after something changed it (a proposal from the chat applied, a sync): read it and draw it
-// in place. The panes shown stay, dimmed, while it reads. Resolves true once drawn.
-async function reloadReview(r, tab = 'findings', label = 'Refreshing…') {
+// in place. The panes shown stay, dimmed, while it reads. Resolves true once drawn. The page stays where it was
+// scrolled, once its last step is in (it draws after ME_P; scrolling sooner would stop short on a shorter page);
+// `showAt` (a switch of view) shows the finding the review is on instead.
+async function reloadReview(r, tab = 'findings', label = 'Refreshing…', showAt = false) {
   const my = NAV, y = scrollY;
   let x;
   try { x = await refreshing($('#panes', app), api(`/api/reviews/${enc(r.id)}`), label); } catch (e) { toast(e.message, true); return false; }
@@ -4138,25 +4457,124 @@ async function reloadReview(r, tab = 'findings', label = 'Refreshing…') {
   for (const k of ['findings', 'files', 'walkthrough', 'checklist', 'questions']) x[k] ||= [];
   x.stats ||= {};
   cleanup(); cleanup = () => {}; current = null;
-  renderReview(x, tab);
-  scrollTo(0, y);
+  await renderReview(x, tab, showAt);
+  if (my !== NAV) return false;
+  if (!showAt) scrollTo(0, y);
   return true;
 }
 
-function renderReview(r, tab) {
+// the finding each open review was on, so the page drawn again (a sync, the chat, a comment posted) stays there
+const REVIEW_AT = new Map();
+// ----- same change suggested -----
+// Places in other listed repositories that probably need this pull request's change too (samechange.go), under
+// "Other repositories": never findings of this pull request. A person posts one in the pull request's conversation or
+// bypasses it; both teach prism, and one set aside isn't suggested again.
+const SC_KIND = { security: 'Security fix', bug: 'Bug fix', dependency: 'Dependency bump', other: 'Same code' };
+function sameChangeHTML(r) {
+  const all = r.same_change || [];
+  if (!all.length) return '';
+  const shown = all.filter((s) => !s.dropped), out = all.filter((s) => s.dropped);
+  const open = r.status === 'done' && !r.replay && !r.stale && !prClosed(r);
+  const where = (s) => `${s.path}:${s.line}${s.end_line > s.line ? `-${s.end_line}` : ''}`;
+  const by = (s) => (s.bypassed?.by ? ` <span class="muted">· ${esc(s.bypassed.by)}${s.bypassed.at ? `, ${agoHTML(s.bypassed.at)}` : ''}</span>` : '');
+  const state = (s) => (s.outcome === 'posted' ? `<p class="bp-note"><span class="pill">Posted</span>${s.posted_url ? ` <a href="${esc(s.posted_url)}" target="_blank" rel="noopener noreferrer">View comment</a>` : ''}</p>`
+    : s.outcome ? `<p class="bp-note"><span class="pill">${s.outcome === 'accepted' ? 'Accepted' : 'Discarded'}</span> ${s.bypassed?.reason ? inline(esc(s.bypassed.reason), false) : ''}${by(s)}</p>` : '');
+  const card = (s) => `<article class="sc" data-sc="${esc(s.id)}">
+      <div class="sc-h"><span class="pill">${esc(SC_KIND[s.kind] || 'Same code')}</span><span class="mono">${esc(s.repo)} · ${esc(where(s))}</span>${s.checked ? '' : '<span class="muted">not checked by a model</span>'}</div>
+      <h4>${inline(esc(s.title))}</h4>
+      <div class="md">${md(s.body || '')}</div>
+      ${s.code ? `<pre class="sc-code" title="${esc(s.repo)}, from line ${s.code_at || s.line}"><code>${esc(s.code)}</code></pre>` : ''}
+      ${s.change ? `<details><summary>The change in this pull request · <span class="mono">${esc(s.pr_path)}${s.pr_line ? `:${s.pr_line}` : ''}</span></summary><pre class="sc-code"><code>${esc(s.change)}</code></pre></details>` : ''}
+      ${s.dropped && s.why ? `<p class="muted">${inline(esc(s.why), false)}</p>` : ''}
+      ${state(s)}
+      ${open && !s.dropped && !s.outcome ? '<div class="sc-acts"><button class="btn sm" type="button" data-sc-post>Post comment</button><button class="btn sm" type="button" data-sc-bp title="Set this aside and tell prism why: it stops suggesting it">Bypass</button></div><div class="sc-x" hidden></div>' : ''}
+    </article>`;
+  // part of the one "Other repositories" section (xrSection); a long list stays collapsed: nothing is cut
+  return `<details class="sc-sec"${shown.length && shown.length <= 5 ? ' open' : ''}><summary>Same change suggested <span class="num cnt">${shown.length}</span></summary>
+      <p class="muted">These repositories don’t depend on this one but have the same code, so the change probably belongs there too. Not counted as findings of this pull request.</p>
+      ${shown.map(card).join('')}
+      ${out.length ? `<details><summary>Ruled out by the model · ${out.length}</summary>${out.map(card).join('')}</details>` : ''}
+    </details>`;
+}
+function wireSameChange(root, r) {
+  const call = (s, body) => api(`/api/reviews/${enc(r.id)}/same/${enc(s.id)}`, { method: 'POST', body });
+  $$('[data-sc]', root).forEach((el) => {
+    const s = (r.same_change || []).find((x) => x.id === el.dataset.sc);
+    const post = $('[data-sc-post]', el), bp = $('[data-sc-bp]', el), box = $('.sc-x', el);
+    if (!s || !post) return;
+    post.onclick = () => busy(post, 'Posting…', async () => {
+      try {
+        const res = await call(s, { action: 'post' });
+        toast('Comment posted', res.url ? { action: { label: 'View comment', href: res.url } } : {});
+        await reloadReview(r, 'findings');
+      } catch (e) { toast(e.message, true); }
+    });
+    bp.onclick = () => drawBypass(box, `sc-${s.id}`, `future reviews of ${repoOf(r)}`, 'that copy is only used in tests', async (kind, note) => {
+      // the reason and the note only: the server writes the label, the outcome and the rule
+      const res = await call(s, { action: 'bypass', kind, note });
+      toast(bypassedToast(res));
+      await reloadReview(r, 'findings');
+    }, () => { box.hidden = true; box.innerHTML = ''; });
+  });
+}
+
+// "Bypass": one place to set a finding (or a same-change suggestion) aside, saying why: the reasons are the server's
+// (bypassKinds in decisions.go). "prism is wrong" dismisses it; the others accept it as is (right, but fine here).
+// The outcome teaches prism what this team waves through; a note typed with it is also saved as a rule (for
+// security, data and high-severity findings, an admin confirms it first).
+const BYPASS = [['accepted', 'Accepted risk'], ['notours', 'We don’t do this here'], ['na', 'Not applicable'], ['wrong', 'prism is wrong']];
+// drawBypass draws the Bypass form in box and calls send(kind, note); what prism remembers it for is about (plain
+// text: escaped here), eg an example reason.
+function drawBypass(box, idp, about, eg, send, cancel) {
+  box.hidden = false;
+  box.innerHTML = `<form class="teach"><div class="fl" id="${esc(idp)}-bp-l">Why bypass it? prism remembers this for ${esc(about)}.</div>
+    <div class="seg" role="radiogroup" aria-labelledby="${esc(idp)}-bp-l">${BYPASS.map(([v, l], i) => `<label><input type="radio" name="${esc(idp)}-bpk" value="${v}"${i ? '' : ' checked'}><span>${l}</span></label>`).join('')}</div>
+    <div class="row"><input autocomplete="off" maxlength="500" aria-label="Reason (optional)" placeholder="Reason (optional), e.g. ${esc(eg)}"><button class="btn sm primary">Bypass</button><button class="lnk" type="button">Cancel</button></div></form>`;
+  $('input[type="radio"]', box).focus();
+  $('.lnk', box).onclick = cancel;
+  $('form', box).onsubmit = (e) => {
+    e.preventDefault();
+    const note = $('input[aria-label]', box).value.trim(), kind = $('input[type="radio"]:checked', box)?.value || 'accepted';
+    busy($('.btn', box), 'Saving…', async () => { try { await send(kind, note); } catch (err) { toast(err.message, true); } });
+  };
+}
+const bypassedToast = (res) => (res.learned === 'proposal' ? 'Bypassed. Your reason goes to an admin before it becomes a rule'
+  : res.learned === 'none' ? 'Bypassed. Your reason was too short to become a rule' : res.github ? `Bypassed: ${res.github}` : 'Bypassed. prism will remember it');
+
+// Resolves once the Review tab is drawn (its last step comes in after ME_P).
+function renderReview(r, tab, showAt = false) {
   const base = `#/reviews/${enc(r.id)}`, repo = repoOf(r), rid = enc(r.id);
   const failed = r.status === 'error';
   const E = loadEdits(r.id);
-  E.sel ??= {}; E.text ??= {}; delete E.tab; delete E.step;
-  const save = () => localStorage.setItem(editsKey(r.id), JSON.stringify(E));
+  E.sel ??= {}; E.text ??= {}; E.more ??= {}; delete E.tab; delete E.step;
+  // nothing left to keep (a posted review, the last tick cleared): the key goes, or keys pile up to the storage cap
+  const save = () => {
+    const empty = ![E.sel, E.text, E.more].some((o) => Object.keys(o).length) && E.body == null && E.event == null;
+    try { if (empty) localStorage.removeItem(editsKey(r.id)); else localStorage.setItem(editsKey(r.id), JSON.stringify(E)); } catch {}
+  };
   // mirrors summaryEntry in render.go: these are already written into summary_body (an unconfirmed cross-repo finding is not)
   const inSummary = (f) => (f.status === 'verified' && !f.in_diff) || (f.status === 'uncertain' && f.severity !== 'low' && !f.repo);
+  // its comment is on GitHub (posted, and whatever happened to it there since)
+  const wasPosted = (f) => /^(posted|addressed|resolved|disputed|ignored|conceded)/.test(f.outcome || '');
   // carried over from a review that posted it: its comment is on GitHub already (the server won't post it again)
-  const earlier = (f) => !!f.carried_from && /^(posted|addressed|resolved|disputed|ignored|conceded)/.test(f.outcome || '');
+  const earlier = (f) => !!f.carried_from && wasPosted(f);
   const canInc = (f) => f.status !== 'refuted' && f.status !== 'withdrawn' && !(!f.in_diff && inSummary(f)) && !earlier(f);
+  // found again by this review, but prism's comment from an earlier review is still on the PR
+  const ALREADY = 'Already raised on this PR by an earlier prism review.';
+  const setAside = (f) => f.outcome === 'dismissed' || f.outcome === 'accepted' || !!f.accepted || !!f.bypassed; // bypassed: dismissed as wrong, or accepted as is
+  // after the review was posted (by prism or a person): a finding it left out that a person can still post (/more),
+  // from the newest review of the pull request only (an older one's head is behind the code), and never one whose
+  // comment is on the pull request already (inc)
+  const canMore = (f) => !!r.submitted && !r.stale && canInc(f) && !inc(f) && !setAside(f) && f.status !== 'pending' && !(f.status === 'skipped' && f.verifier_reason === ALREADY) && !prClosed(r);
   // a submitted review opened in a fresh browser reads what was done from outcome (read-only)
-  const outInc = (f) => (f.outcome ? /^(posted|addressed|resolved|disputed|ignored|conceded)/.test(f.outcome) : undefined);
-  const inc = (f) => canInc(f) && (E.sel[f.id] ?? outInc(f) ?? f.selected);
+  const outInc = (f) => (f.outcome ? wasPosted(f) : undefined);
+  // prism posts (or posted, or had nothing to post), or it can't be posted: the page is read-only
+  const settledView = !personPosts(r) || prClosed(r);
+  // once posted, what is on GitHub is what was posted: a finding prism left out isn't, whatever was preselected, unless
+  // prism left it out because its comment was on the pull request already (on_pr, or selected in a settled review).
+  // Before that, a person's ticks count only on a review held for a person: prism posts its own selection.
+  // A finding a person set aside is never in a post that is still to come (the server leaves it out too).
+  const inc = (f) => canInc(f) && (r.submitted ? wasPosted(f) || !!f.on_pr || (!!r.submitted.none && !!f.selected) : !setAside(f) && ((personPosts(r) ? E.sel[f.id] : undefined) ?? outInc(f) ?? f.selected));
   const decided = (f) => E.sel[f.id] !== undefined || !!OUTCOME[f.outcome];
   const text = (f) => E.text[f.id] ?? f.comment;
   const body = () => E.body ?? r.summary_body;
@@ -4171,21 +4589,25 @@ function renderReview(r, tab) {
   if (!(failed && !r.files.length)) tabs.push(['files', 'Files changed', r.files.length]);
   if (!(failed && !r.explainer)) tabs.push(['explainer', 'Explainer', '']);
 
-  mount(reviewHeader(r) + continuedNote(r) + learnNote(r) + guidedNote(r) + `<div class="tabs">
+  mount(reviewHeader(r) + continuedNote(r) + learnNote(r) + guidedNote(r) + prChangeNote(r) + '<div class="rv-learn" id="rv-fol"></div><div class="rv-learn" id="rv-learned"></div>' + `<div class="tabs">
       <nav aria-label="Review sections">${tabs.map(([k, l, n]) => `<a href="${base}/${k}" data-tab="${k}">${l}${n !== '' ? ` <span class="num cnt">${n}</span>` : ''}</a>`).join('')}</nav>
-      <div class="tabs-r">${r.submitted ? '<button class="btn sm" type="button" id="gh-sync" title="Fetch replies, resolved threads and fixes from GitHub, and update what happened to each posted comment">Sync with GitHub</button>' : ''}<button class="btn sm" type="button" id="rerun" title="Review this pull request again, at its latest commit">${ICON.refresh}Run again</button>${failed || !items.length ? '' : `<button class="prog" type="button" id="prog" title="Go to the submit step"><span id="prog-t"></span><span class="bar" aria-hidden="true"><i id="prog-f"></i></span></button>`}</div>
+      <div class="tabs-r">${r.submitted ? '<button class="btn sm" type="button" id="gh-sync" title="Checks replies, resolved conversations and fixes. To review new code, use Review latest code.">Sync comments</button>' : ''}<button class="btn sm" type="button" id="rerun" title="Gets the newest commits and reviews them. Comments already posted are not posted again.">${ICON.refresh}Review latest code</button>${failed || !items.length ? '' : `<button class="prog" type="button" id="prog" title="Go to the submit step"><span id="prog-t"></span><span class="bar" aria-hidden="true"><i id="prog-f"></i></span></button>`}</div>
     </div>
     <div id="panes"></div>`);
   const panesEl = $('#panes', app);
   wireReviewHeader(r);
+  followNote(r);
+  learnedPanel(r);
   const rerun = () => openNewReview({ url: r.input_url || r.pr.url, depth: r.depth || r.preset?.name });
   $('#rerun', app).onclick = rerun;
+  const again = $('#rv-base-again', app);
+  if (again) again.onclick = rerun;
   const sync = $('#gh-sync', app);
   // the page is drawn again with the new outcomes, conversations and check time; the new button says it's done
   if (sync) sync.onclick = () => busy(sync, 'Syncing…', async () => {
     try {
       const x = await api(`/api/reviews/${enc(r.id)}/watch`, { method: 'POST' });
-      toast(x.changed ? `${plural(x.changed, 'comment')} updated from GitHub` : 'Up to date with GitHub');
+      toast(x.changed ? `${plural(x.changed, 'comment')} updated` : 'Comments are up to date');
       summaryStale();
       const focus = document.activeElement === sync;
       if (await reloadReview(r, curTab)) { const b = $('#gh-sync', app); if (focus) b?.focus(); okMark(b, 'Synced'); }
@@ -4194,12 +4616,50 @@ function renderReview(r, tab) {
 
   const counts = () => {
     const k = items.filter((f) => !canInc(f) || decided(f)).length;
-    if ($('#prog-t')) { $('#prog-t').innerHTML = r.submitted ? (r.submitted.none ? 'Nothing new to post' : r.submitted.auto ? 'Posted by prism' : 'Posted') : !personPosts(r) ? (r.deferred ? 'Waiting' : 'Posting') : `${num(k)} of ${num(items.length)} decided`; $('#prog-f').style.width = `${r.submitted ? 100 : items.length ? k / items.length * 100 : 0}%`; }
+    if ($('#prog-t')) { $('#prog-t').innerHTML = r.submitted ? (r.submitted.none ? 'Nothing new to post' : r.submitted.auto ? 'Posted by prism' : 'Posted') : !personPosts(r) ? (r.deferred ? 'Waiting' : postStuck(r) ? 'Needs attention' : 'Posting') : `${num(k)} of ${num(items.length)} decided`; $('#prog-f').style.width = `${r.submitted ? 100 : items.length ? k / items.length * 100 : 0}%`; }
   };
-  const setInc = (id, v) => { E.sel[id] = v; save(); $$(`input[data-id="${id}"]`).forEach((i) => (i.checked = v)); counts(); };
-  let triageGo = null, triageKey = null;
-  // a submitted review with no local edits opens on its outcome (the submit step), not as untriaged
-  const touched = localStorage.getItem(editsKey(r.id)) != null;
+  let onSel = null; // the one-page view redraws its last step when a selection changes
+  const setInc = (id, v) => { E.sel[id] = v; save(); $$(`input[data-id="${id}"]`).forEach((i) => (i.checked = v)); counts(); onSel?.(); };
+  // posts findings left out of a posted review as one more comment review, then shows the review again
+  const postMore = async (fs) => {
+    const res = await api(`/api/reviews/${rid}/more`, { method: 'POST', body: { comments: fs.map((f) => ({ finding_id: f.id, body: text(f) })) } });
+    fs.forEach((f) => delete E.more[f.id]); save();
+    toast(`${plural(res.posted, 'comment')} posted`, { action: { label: 'View comments', href: res.url } });
+    summaryStale();
+    await reloadReview(r, curTab);
+  };
+  // what a bypassed finding shows: discarded (never posted), or accepted or withdrawn on the pull request, with why,
+  // by whom and what prism did there. A bypass says that itself (said: replied and resolved, or why it didn't reply),
+  // so "thread resolved" is added only without one: a thread resolved earlier wasn't resolved by this bypass
+  const resolvedNote = (f) => (f.talk?.resolved && !f.bypassed ? ', thread resolved' : '');
+  const bypassWhat = (f) => (f.accepted ? `Accepted${resolvedNote(f)}` : f.outcome === 'conceded' ? `Posted, then withdrawn${resolvedNote(f)}`
+    : f.outcome === 'dismissed' && f.bypassed?.reason?.startsWith('prism is wrong') ? 'Discarded: prism was wrong' : 'Discarded');
+  const bypassNote = (f) => (setAside(f) && (f.bypassed || f.accepted || f.outcome === 'accepted')
+    ? `<p class="bp-note"><span class="pill">${bypassWhat(f)}</span> ${f.bypassed?.reason ? inline(esc(f.bypassed.reason), false) : ''}${f.bypassed?.by ? ` <span class="muted">· ${esc(f.bypassed.by)}${f.bypassed.at ? `, ${agoHTML(f.bypassed.at)}` : ''}</span>` : ''}${f.bypassed?.said ? ` <span class="muted">· ${esc(f.bypassed.said)}</span>` : ''}</p>` : '');
+  // Bypass is offered only on what is still open: not set aside, and not withdrawn by prism (the server refuses both)
+  const bypassable = (f) => !setAside(f) && f.outcome !== 'conceded' && f.status !== 'withdrawn';
+  // its comment is on the pull request, from this review or an earlier one (found again, or carried over)
+  const onPR = (f) => (wasPosted(f) && f.in_diff) || (f.status === 'skipped' && f.verifier_reason === ALREADY);
+  const bypassBtn = (attr) => `<button class="btn" type="button" ${attr} title="Set this aside and tell prism why: it learns what your team accepts">Bypass</button>`;
+  // a finding's Bypass: a comment already on the pull request (from this review or an earlier one) gets a reply in its
+  // thread, which the server writes from the reason and the note, and then resolves
+  const bypassForm = (box, f, idp, done, cancel) => {
+    const onGH = onPR(f) && !prClosed(r);
+    drawBypass(box, idp, `future reviews of ${repo}${onGH ? ', and replies with it in the comment’s thread, then resolves it' : ''}`,
+      'this endpoint is internal, so no rate limit is needed', async (kind, note) => {
+        const res = await api(`/api/reviews/${rid}/learn`, { method: 'POST', body: { finding_id: f.id, kind, note } });
+        if (res.finding) Object.assign(f, res.finding);
+        delete E.more[f.id]; save();
+        toast(bypassedToast(res));
+        done();
+      }, cancel);
+  };
+  const moreBtn = (f) => `<button class="btn sm" type="button" data-more-one="${esc(f.id)}" title="Post this comment on the pull request now">Post comment</button>`;
+  const wireMore = (el, f) => {
+    const b = $(`[data-more-one="${CSS.escape(f.id)}"]`, el);
+    if (b) b.onclick = () => busy(b, 'Posting…', async () => { try { await postMore([f]); } catch (err) { toast(err.message, true); } });
+  };
+  let triageGo = null, triageKey = null, drawn = null;
   $('#prog')?.addEventListener('click', () => { if (curTab !== 'findings') location.hash = `${base}/findings`; setTimeout(() => triageGo?.(Infinity), 0); });
 
   // ----- the comment component -----
@@ -4248,27 +4708,36 @@ function renderReview(r, tab) {
   // labels for what a person did to a finding from the chat
   const chatLabels = (f) => `${f.source === 'chat' ? `<span class="pill" title="${esc(f.added ? `Added by ${f.added.by}: ${f.added.reason || ''}` : 'Added from the review’s chat')}">Added from chat</span>` : ''}${f.edited?.length ? `<span class="pill" title="${esc(f.edited.map((e) => `${e.by || ''}: ${e.reason || ''}`).join('\n'))}">Corrected in chat</span>` : ''}`;
 
+  // what people did on the pull request to prism's own comment for a finding (hook_prism_own.go)
+  const byWho = (n) => (n.by ? ` by ${n.by}` : '');
+  const prLabels = (f) => `${f.removed ? `<span class="pill" title="prism won’t post it again on this pull request">Removed on the pull request${esc(byWho(f.removed))}</span>` : ''}${f.person_edited ? `<span class="pill" title="${esc(`prism keeps their text: ${f.person_edited.body || ''}`)}">Edited${esc(byWho(f.person_edited))}</span>` : ''}${f.review_dismissed ? `<span class="pill" title="prism won’t post it again on this commit">Review dismissed${esc(byWho(f.review_dismissed))}</span>` : ''}`;
+
   const cmt = (f, variant) => {
     const inl = variant === 'inline', pre = inl ? 'ci' : 'c', id = esc(f.id);
     const el = document.createElement('article');
     el.className = 'cmt'; el.id = `${pre}-${f.id}`; el.dataset.id = f.id; el.dataset.sev = f.severity; el.dataset.status = f.status;
     el.setAttribute('aria-labelledby', `${pre}-${f.id}-t`);
-    const incCtl = earlier(f) ? `<span class="cmt-inc" title="${esc(`Posted by an earlier review (carried over from ${f.carried_from})`)}">Posted earlier</span>` : !canInc(f) ? '<span class="cmt-inc">In summary</span>'
+    const incCtl = earlier(f) ? `<span class="cmt-inc" title="${esc(`Posted by an earlier review (carried over from ${f.carried_from})`)}">Posted earlier</span>`
+      : setAside(f) && !wasPosted(f) ? '<span class="cmt-inc">Discarded</span>' : !canInc(f) ? '<span class="cmt-inc">In summary</span>'
+      : r.submitted ? (wasPosted(f) ? '<span class="cmt-inc">Posted</span>' : inc(f) ? '<span class="cmt-inc" title="Another prism review of this pull request posted it">On the pull request</span>' : canMore(f) ? `<span class="cmt-inc">${moreBtn(f)}</span>` : '<span class="cmt-inc">Not posted</span>')
+      : settledView ? `<span class="cmt-inc">${inc(f) && !prClosed(r) ? (r.deferred ? 'Waiting' : 'Posting') : 'Not posted'}</span>` // read-only: nothing to tick
       : `<label class="cmt-inc"><input type="checkbox" data-id="${id}"${inc(f) ? ' checked' : ''}> ${f.in_diff ? 'Include' : 'Add to summary'}</label>`;
     const long = String(f.body || '').split('\n').length > 12;
-    el.innerHTML = `<div class="cmt-label"><span class="sev" data-sev="${esc(f.severity)}">${esc(cap(f.severity))}</span><span class="cat">${esc(CAT[f.category] || cap(f.category))}</span><span class="vs" data-status="${esc(f.status)}">${f.status === 'pending' ? '<span class="spin"></span>' : ''}${esc(STATUS[f.status] || f.status)}</span>${f.advisory?.advisory ? `<a class="pill adv-pill" href="${esc(f.advisory.advisory.url)}" target="_blank" rel="noopener noreferrer" title="From OSV.dev, not from the model: the verifier doesn’t check it">Known vulnerability · ${esc(advLabel(f.advisory.advisory))}${f.advisory.more?.length ? ` +${f.advisory.more.length}` : ''}</a>` : ''}${chatLabels(f)}${f.in_diff ? '' : '<span class="od">Outside diff</span>'}
+    el.innerHTML = `<div class="cmt-label"><span class="sev" data-sev="${esc(f.severity)}">${esc(cap(f.severity))}</span><span class="cat">${esc(CAT[f.category] || cap(f.category))}</span><span class="vs" data-status="${esc(f.status)}">${f.status === 'pending' ? '<span class="spin"></span>' : ''}${esc(STATUS[f.status] || f.status)}</span>${f.advisory?.advisory ? `<a class="pill adv-pill" href="${esc(f.advisory.advisory.url)}" target="_blank" rel="noopener noreferrer" title="From OSV.dev, not from the model: the verifier doesn’t check it">Known vulnerability · ${esc(advLabel(f.advisory.advisory))}${f.advisory.more?.length ? ` +${f.advisory.more.length}` : ''}</a>` : ''}${chatLabels(f)}${prLabels(f)}${f.in_diff ? '' : '<span class="od">Outside diff</span>'}
         ${inl ? `<span class="cmt-loc">Comment on ${lineRange(f)}</span>` : `<a class="cmt-loc mono" href="${base}/files" data-path="${esc(f.path)}" data-line="${f.line}" title="${esc(f.path)}">${esc(f.path.split('/').pop())}:${lineRange(f).slice(1)}</a>`}${incCtl}</div>
       <h3 class="cmt-title" id="${pre}-${id}-t" tabindex="-1">${inline(esc(f.title))}</h3>
       <div class="cmt-body md${long ? ' long' : ''}">${md(f.body)}</div>
       ${long ? '<button class="lnk cmt-more" type="button">Show more</button>' : ''}
+      ${xrFinding(f)}
       ${codeBlock(f, inl)}
       <div class="cmt-rows">
         ${f.verifier_reason ? `<details><summary>${f.status === 'uncertain' ? 'Why it needs your call' : 'Verifier reasoning'} <span class="num">${Number(f.confidence || 0).toFixed(2)}</span></summary><div class="md">${md(f.verifier_reason)}</div></details>` : ''}
-        <details data-k="edit"><summary>Edit posted comment<span class="muted edited"></span></summary><div></div></details>
+        <details data-k="edit"><summary>Edit comment<span class="muted edited"></span></summary><div></div></details>
         <button class="lnk cmt-ask" type="button">Ask about this</button>
         <div class="cmt-foot"></div>
       </div>`;
     $('input[data-id]', el)?.addEventListener('change', (e) => setInc(f.id, e.target.checked));
+    wireMore(el, f);
     $('.cmt-more', el)?.addEventListener('click', (e) => { $('.cmt-body', el).classList.remove('long'); e.target.remove(); });
     const edited = () => { $('.edited', el).textContent = E.text[f.id] != null ? ' (edited)' : ''; };
     edited();
@@ -4283,32 +4752,29 @@ function renderReview(r, tab) {
     $('.cmt-ask', el).onclick = () => askAbout(f);
     const foot = $('.cmt-foot', el);
     const footDefault = () => {
-      foot.innerHTML = '<button class="lnk" type="button">Dismiss and teach</button>';
-      $('button', foot).onclick = () => {
-        foot.innerHTML = `<form class="teach"><label for="${pre}-${id}-why">Why is this wrong? Saved as a learning for ${esc(repo)}. Optional.</label>
-          <div class="row"><input id="${pre}-${id}-why" autocomplete="off"><button class="btn sm">Dismiss</button><button class="lnk" type="button">Cancel</button></div></form>`;
-        $('input', foot).focus();
-        $('.lnk', foot).onclick = footDefault;
-        $('form', foot).onsubmit = async (e) => {
-          e.preventDefault();
-          const why = $('input', foot).value.trim();
-          if (canInc(f)) setInc(f.id, false);
-          footDefault();
-          try { await api(`/api/reviews/${rid}/learn`, { method: 'POST', body: { text: why ? `${why} (re: "${f.title}" in ${f.path})` : '', finding_id: f.id } }); if (why) toast('Learning saved'); }
-          catch (err) { toast(err.message, true); }
-        };
-      };
+      foot.innerHTML = setAside(f) ? bypassNote(f) || '<span class="muted">Discarded</span>' : bypassable(f) ? bypassBtn('data-k="bypass"') : '';
+      const bp = $('[data-k="bypass"]', foot);
+      if (bp) bp.onclick = () => bypassForm(foot, f, `${pre}-${id}`, () => {
+        if (canInc(f) && !r.submitted) setInc(f.id, false);
+        if (!wasPosted(f)) $('.cmt-inc', el)?.replaceChildren(Object.assign(document.createElement('span'), { textContent: 'Discarded' }));
+        footDefault(); onSel?.();
+      }, footDefault);
     };
     footDefault();
     return el;
   };
 
   const failedView = (pane) => {
-    pane.innerHTML = `<div class="tri"><div class="tri-main">${r.stopped ? banner('info', `<b>Review stopped</b><p>${r.error && r.error !== STOPPED_BY_YOU ? `${esc(cap(r.error.replace(/^Stopped: /, '')))}, so prism stopped this review before it finished.` : 'You stopped this review before it finished.'} Run it again to get findings.</p>`) : banner('critical', `<b>Review failed</b><p>${esc(cap(r.error))}</p>
+    const rc = r.recovery;
+    const rcBanner = rc && banner(rc.state === 'needs_attention' ? 'critical' : 'warning', `<b>${esc(recoveryLine(rc))}</b>
+        ${rc.state === 'needs_attention' ? `<p>${esc(rc.fix || '')}</p>` : `<p>prism continues it by itself${rc.until ? ` ${untilHTML(rc.until)}` : rc.reason === 'budget' ? ' when the monthly budget allows' : ''}, from where it stopped. Resume starts it now.</p>`}
+        ${rc.done ? `<p class="muted">${esc(rc.done)}</p>` : ''}${rc.attempts > 1 ? `<p class="muted">Attempt ${num(rc.attempts)}</p>` : ''}
+        <details><summary>Details</summary><p class="muted">${esc(cap(r.error || ''))}</p></details>`);
+    pane.innerHTML = `<div class="tri"><div class="tri-main">${rcBanner ? rcBanner : r.stopped ? banner('info', `<b>Review stopped</b><p>${r.error && r.error !== STOPPED_BY_YOU ? `${esc(cap(r.error.replace(/^Stopped: /, '')))}, so prism stopped this review before it finished.` : 'You stopped this review before it finished.'} Run it again to get findings.</p>`) : banner('critical', `<b>Review failed</b><p>${esc(cap(r.error))}</p>
         ${/limit/i.test(r.error || '') ? `<p class="muted">${/5-hour|claude usage/i.test(r.error || '') ? 'Claude usage resets on a rolling window. Run the review again after the reset time.' : 'The model provider’s usage limit was reached. Run the review again once it resets, or raise the limit with your provider.'}</p>` : ''}
         ${r.explain_error && r.explain_error !== r.error ? `<p class="muted">Explainer: ${esc(r.explain_error)}</p>` : ''}`)}
       ${r.resumed_by ? `<p class="muted">Resumed in review <a href="#/reviews/${enc(r.resumed_by)}">${esc(r.resumed_by)}</a>.</p>` : ''}
-      <div class="rv-acts">${r.resumed_by || r.replaced_by ? '' : '<button class="btn primary" type="button" id="resume" title="Continue where it stopped: what it finished is kept, only the rest runs">Resume</button> '}<button class="btn${r.resumed_by || r.replaced_by ? ' primary' : ''}" type="button" id="retry">Run again…</button></div>
+      <div class="rv-acts">${r.resumed_by || r.replaced_by ? '' : '<button class="btn primary" type="button" id="resume" title="Continue where it stopped: what it finished is kept, only the rest runs">Resume</button> '}<button class="btn${r.resumed_by || r.replaced_by ? ' primary' : ''}" type="button" id="retry">Review latest code…</button></div>
       <details class="evlog"><summary>What happened</summary><div class="log" aria-label="The review's progress feed"></div></details></div></div>`;
     $('#retry', pane).onclick = rerun;
     const resume = $('#resume', pane);
@@ -4335,9 +4801,15 @@ function renderReview(r, tab) {
     if (failed) return failedView(pane);
     const refuted = r.findings.filter((f) => f.status === 'refuted'), withdrawn = r.findings.filter((f) => f.status === 'withdrawn');
     const N = items.length;
-    const settledView = !personPosts(r) || prClosed(r); // prism posts (or posted, or had nothing to post), or it can't be posted: read-only
-    let at = settledView && !touched ? -1 : items.findIndex((f) => canInc(f) && !decided(f));
+    const listView = N > 0 && pref('rvview', 'steps') === 'list'; // every finding on one page, then the last step
+    // a settled review opens on its outcome (whatever was saved in this browser), one held for a person on its first
+    // undecided finding
+    let at = settledView ? -1 : items.findIndex((f) => canInc(f) && !decided(f));
     if (at < 0) at = N;
+    const was = REVIEW_AT.get(r.id); // a redraw (sync, chat, a posted comment) or a switch of view comes back to the same finding
+    if (was) { const i = was === '#end' ? N : items.findIndex((f) => f.id === was); if (i >= 0) at = i; }
+    const keep = at; // the one-page view shows every finding: its `at` is the last step, and it scrolls to `keep`
+    if (listView) at = N;
     const VS = { verified: 'verified by a second pass', uncertain: 'the verifier is unsure', pending: 'still verifying', skipped: 'not verified' };
     const pathCell = (p) => { const i = p.lastIndexOf('/'); return `<a class="wt-path" href="${base}/files" data-path="${esc(p)}">${i >= 0 ? `<span class="d">${esc(p.slice(0, i + 1))}</span>` : ''}<span class="b">${esc(p.slice(i + 1))}</span></a>`; };
     const dur = Object.values(r.timings || {}).reduce((a, x) => a + x, 0) || (r.runs || []).reduce((a, x) => a + (x.duration_ms || 0), 0);
@@ -4368,19 +4840,66 @@ function renderReview(r, tab) {
     const held = !r.submitted && personPosts(r) && !settledView
       ? banner(r.post_error ? 'warning' : 'info', r.post_error ? `prism couldn’t post this review on GitHub: ${esc(r.post_error)}. Go through the findings, then post it at the end.` : 'This review waits for you: posting is held for a person on this repository. Choose Post or Skip for each finding, then post it at the end.')
       : '';
-    pane.innerHTML = `<div class="tri"><div class="tri-main">${held}${r.usage_warning ? banner('warning', esc(r.usage_warning)) : ''}${about}<div id="tri-step"></div></div>${side}</div>`;
+    // what people did on the pull request to prism's summary comment and its reviews (hook_prism_own.go)
+    const who = (n) => esc(n.by || 'Someone');
+    const prOwn = `${r.summary_gone ? banner('info', `${who(r.summary_gone)} deleted prism’s summary comment on the pull request. prism posts a new one when it reviews a new push. ${r.stale ? `A newer review of this pull request posts it${r.newer ? `: <a href="#/reviews/${enc(r.newer)}">open the newer review</a>` : ''}.` : '<button class="btn sm" type="button" data-post-summary>Post summary</button>'}`) : ''}${r.summary_edited && !r.summary_gone ? banner('info', `${who(r.summary_edited)} edited prism’s summary comment. prism’s next update replaces it and says a person edited it.`) : ''}${(r.review_edits || []).map((e) => banner('info', `${who(e)} edited prism’s review on the pull request. prism keeps their text.<details><summary>Their text</summary><div class="md">${md(e.body || '')}</div></details>`)).join('')}`;
+    const viewSeg = N ? `<div class="tri-view"><div class="seg" role="radiogroup" aria-label="Show findings">${[['steps', 'One at a time'], ['list', 'All on one page']].map(([v, l]) => `<label><input type="radio" name="rvview" value="${v}"${(listView ? 'list' : 'steps') === v ? ' checked' : ''}><span>${l}</span></label>`).join('')}</div></div>` : '';
+    pane.innerHTML = `<div class="tri"><div class="tri-main">${held}${prOwn}${r.usage_warning ? banner('warning', esc(r.usage_warning)) : ''}${viewSeg}${about}${xrSection(r)}${listView ? '<div class="tri-all"></div>' : ''}<div id="tri-step"></div></div>${side}</div>`;
+    wireSameChange(pane, r);
+    const ps = $('[data-post-summary]', pane);
+    if (ps) ps.onclick = async () => {
+      ps.disabled = true;
+      try { await api(`/api/reviews/${enc(r.id)}/summary`, { method: 'POST', body: {} }); toast('Summary posted'); reloadReview(r); }
+      catch (x) { toast(x.message, true); ps.disabled = false; }
+    };
     const box = $('#tri-step', pane);
+    const top = TOP + 41 + 8; // the step head sits just under the sticky tabs
+    // in the one-page view, the finding at the top of the screen ('#end' on the last step; null above the first card)
+    const onScreen = () => {
+      if (box.getBoundingClientRect().top <= top) return '#end';
+      const c = $$('.tri-all > .cmt', pane).find((x) => x.getBoundingClientRect().bottom > top);
+      return c && c.getBoundingClientRect().top < innerHeight ? c.dataset.id : null;
+    };
+    // The other view opens on the finding this one was on. The toggle sits at the top of the page, so in the one-page
+    // view the card at the top when it changes is whatever is near the toggle, not the one being read: the place is
+    // kept as the person reads instead, from the card they rest on for a moment with the toggle scrolled away
+    // (scrolling back up to the toggle passes other cards without stopping on them).
+    const view = $('.tri-view', pane);
+    const mark = () => { if (listView && box.isConnected && view.getBoundingClientRect().bottom < top) { const id = onScreen(); if (id) REVIEW_AT.set(r.id, id); } };
+    if (listView) {
+      let rest = 0;
+      const onScroll = () => { clearTimeout(rest); if (!box.isConnected) removeEventListener('scroll', onScroll); else rest = setTimeout(mark, 800); };
+      addEventListener('scroll', onScroll, { passive: true });
+    }
+    $$('input[name="rvview"]', pane).forEach((i) => (i.onchange = () => {
+      mark();
+      setPref('rvview', i.value, 'steps');
+      reloadReview(r, 'findings', 'Switching…', true);
+    }));
+    // the one-page view's cards, drawn again when the review is posted (Include becomes Posted or Post comment)
+    const drawCards = () => { if (listView) $('.tri-all', pane).replaceChildren(...items.map((f) => cmt(f, 'list'))); };
+    drawCards();
+    onSel = listView ? () => submitStep() : null;
     const dotState = (f) => (decided(f) ? (inc(f) ? ' post' : ' skip') : '');
     const dots = () => `<nav class="dots" aria-label="Findings">${items.map((f, i) => `<button type="button" data-go="${i}" class="dot-b${i === at ? ' cur' : ''}${dotState(f)}" aria-label="Finding ${i + 1}: ${esc(f.title)}"></button>`).join('')}<button type="button" data-go="${N}" class="dot-b end${at === N ? ' cur' : ''}" aria-label="${settledView ? 'Outcome' : 'Post'}">${settledView ? 'Outcome' : 'Post'}</button></nav>`;
-    // the step head sits just under the sticky tabs (submitStep renders after ME_P, so scroll once it is in)
-    const go = async (i) => { at = Math.max(0, Math.min(N, i)); await render(); scrollTo(0, Math.max(0, box.getBoundingClientRect().top + scrollY - (TOP + 41 + 8))); };
+    // submitStep renders after ME_P, so scroll once it is in
+    const toStep = () => scrollTo(0, Math.max(0, box.getBoundingClientRect().top + scrollY - top));
+    const go = async (i) => {
+      // a card's scroll-margin-top (style.css) already keeps it under the sticky tabs
+      if (listView) { const c = items[i] && $(`#c-${CSS.escape(items[i].id)}`, pane); if (c) c.scrollIntoView({ block: 'start' }); else toStep(); return; }
+      at = Math.max(0, Math.min(N, i)); await render(); toStep(); };
     triageGo = go;
+    $$('[data-xr-go]', pane).forEach((b) => (b.onclick = () => { const i = items.findIndex((x) => x.id === b.dataset.xrGo); if (i >= 0) go(i); }));
     const decide = (f, v) => { setInc(f.id, v); go(at + 1); };
     const kbd = (k) => `<kbd>${k}</kbd>`;
 
+    // why a finding isn't in what this review posts: "In the review summary" only for what summaryEntry really carries
+    const leftOut = (f) => (earlier(f) ? 'Posted on GitHub by an earlier review' : inSummary(f) ? 'In the review summary'
+      : f.status === 'verified' ? 'Not posted by this review' : 'Not posted: only verified findings are posted');
     const step = (f) => {
       const ok = canInc(f) && !settledView; // choosing what to post is only for a review held for a person
-      const state = !ok ? '' : E.sel[f.id] !== undefined ? (inc(f) ? 'Will be posted' : 'Skipped') : OUTCOME[f.outcome] || (inc(f) ? 'Suggested: post' : 'Suggested: skip');
+      const pick = ok && !setAside(f); // a finding a person set aside isn't offered: their decision stands
+      const state = !pick ? '' : E.sel[f.id] !== undefined ? (inc(f) ? 'Will be posted' : 'Skipped') : OUTCOME[f.outcome] || (inc(f) ? 'Suggested: post' : 'Suggested: skip');
       const pn = `<span class="tri-pn"><button class="ib" type="button" data-go="${at - 1}" aria-label="Previous finding" title="Previous · ←"${at === 0 ? ' disabled' : ''}>${ICON.left}</button><button class="ib" type="button" data-go="${at + 1}" aria-label="${at === N - 1 ? 'Go to the outcome' : 'Next finding'}" title="${at === N - 1 ? 'Go to the outcome' : 'Next'} · →">${ICON.right}</button></span>`;
       box.innerHTML = `<div class="tri-head"><span class="tri-n">Finding ${num(at + 1)} of ${num(N)}</span>${pn}${dots()}</div>
         <article class="tri-card" data-sev="${esc(f.severity)}">
@@ -4389,22 +4908,29 @@ function renderReview(r, tab) {
           <p class="tri-loc"><a class="mono" href="${base}/files" data-path="${esc(f.path)}" data-line="${f.line}">${esc(f.path)}:${lineRange(f).slice(1)}</a><a href="${base}/files" data-path="${esc(f.path)}" data-line="${f.line}">Open in diff</a></p>
           ${codeBlock(f, false)}
           <div class="md tri-body">${md(f.body)}</div>
+          ${xrFinding(f)}
           ${f.verifier_reason ? `<details class="tri-ver"${f.status === 'uncertain' ? ' open' : ''}><summary>${f.status === 'uncertain' ? 'Why the verifier is unsure' : 'What the verifier checked'}</summary><div class="md">${md(f.verifier_reason)}</div></details>` : ''}
+          ${bypassNote(f)}
           <div class="tri-edit" hidden></div>
-          <div class="tri-more">${ok ? '<button class="lnk" type="button" data-a="pv">Preview comment</button>' : ''}${canChat ? '<button class="lnk" type="button" data-a="ask">Ask about this</button>' : ''}${ok ? '<button class="lnk" type="button" data-a="teach">Skip and tell prism why</button>' : ''}</div>
+          <div class="tri-more">${pick ? '<button class="lnk" type="button" data-a="pv">Preview comment</button>' : ''}${canChat ? '<button class="lnk" type="button" data-a="ask">Ask about this</button>' : ''}</div>
           <div class="tri-x" hidden></div>
-          ${ok ? `<div class="tri-acts">
+          ${pick ? `<div class="tri-acts">
+              ${bypassBtn('data-a="bypass"')}
               <button class="btn" type="button" data-a="skip"${decided(f) && !inc(f) ? ' aria-pressed="true"' : ''}>Skip</button>
               <button class="btn" type="button" data-a="edit">Edit comment${E.text[f.id] != null ? ' (edited)' : ''}</button>
               <button class="btn primary" type="button" data-a="post"${decided(f) && inc(f) ? ' aria-pressed="true"' : ''}>Post this</button>
-              <span class="muted tri-keys">${kbd('←')}${kbd('→')} move ${kbd('P')} post ${kbd('S')} skip ${kbd('E')} edit</span></div>`
-            : settledView ? `<div class="tri-acts"><p class="muted">${!r.submitted ? (prClosed(r) ? `Not posted: the pull request was ${esc(r.pr_state)}` : inc(f) ? 'prism is posting this on GitHub' : 'Not posted: only verified findings are posted') : r.submitted.none && inc(f) ? `Not posted by this review: ${esc(r.submitted.none)}` : inc(f) ? `Posted on GitHub${OUTCOME[f.outcome] && f.outcome !== 'posted' ? ` · ${esc(OUTCOME[f.outcome].replace(/^Posted · /, ''))}` : ''}` : f.status === 'verified' ? 'In the review summary' : 'Not posted: only verified findings are posted'}</p><button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`
-            : `<div class="tri-acts"><p class="muted">This is outside the changed lines, so it is added to the review summary automatically.</p><button class="btn primary" type="button" data-a="next">Next</button></div>`}
+              <span class="muted tri-keys">${kbd('←')}${kbd('→')} move ${kbd('P')} post ${kbd('S')} skip ${kbd('E')} edit ${kbd('D')} bypass</span></div>`
+            : ok ? `<div class="tri-acts"><p class="muted">Not posted: ${f.outcome === 'accepted' ? 'accepted as is' : 'discarded'}</p><button class="btn primary" type="button" data-a="next">Next</button></div>`
+            : earlier(f) ? `<div class="tri-acts"><p class="muted">Posted on GitHub by an earlier review of this pull request${OUTCOME[f.outcome] && f.outcome !== 'posted' ? ` · ${esc(OUTCOME[f.outcome].replace(/^Posted · /, ''))}` : ''}</p>${bypassable(f) ? bypassBtn('data-a="bypass"') : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`
+            : settledView ? `<div class="tri-acts"><p class="muted">${!r.submitted ? (prClosed(r) ? `Not posted: the pull request was ${esc(r.pr_state)}` : inc(f) ? (postStuck(r) ? 'Not posted: prism’s post needs attention' : 'prism is posting this on GitHub') : leftOut(f)) : r.submitted.none && inc(f) ? `Not posted by this review: ${esc(r.submitted.none)}` : inc(f) && !wasPosted(f) ? 'On the pull request already: another prism review of it posted this' : inc(f) ? `Posted on GitHub${OUTCOME[f.outcome] && f.outcome !== 'posted' ? ` · ${esc(OUTCOME[f.outcome].replace(/^Posted · /, ''))}` : ''}` : prClosed(r) && !earlier(f) && !inSummary(f) ? `Not posted: the pull request was ${esc(r.pr_state)}` : leftOut(f)}</p>${canInc(f) && bypassable(f) ? bypassBtn('data-a="bypass"') : ''}${canMore(f) ? moreBtn(f) : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`
+            : `<div class="tri-acts"><p class="muted">${f.repo ? 'This reaches other repositories, so it is listed under Other repositories in the review summary.' : 'This is outside the changed lines, so it is added to the review summary automatically.'}</p>${bypassable(f) ? bypassBtn('data-a="bypass"') : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`}
         </article>`;
       const act = (k) => $(`[data-a="${k}"]`, box);
       act('post')?.addEventListener('click', () => decide(f, true));
       act('skip')?.addEventListener('click', () => decide(f, false));
       act('next')?.addEventListener('click', () => go(at + 1));
+      wireMore(box, f);
+      act('bypass')?.addEventListener('click', () => { const x = $('.tri-x', box); bypassForm(x, f, 'tri', () => (ok ? decide(f, false) : go(at + 1)), () => { x.hidden = true; }); });
       act('edit')?.addEventListener('click', () => {
         const ed = $('.tri-edit', box);
         if (!ed.hidden) { ed.hidden = true; return; }
@@ -4426,44 +4952,36 @@ function renderReview(r, tab) {
         b.removeAttribute('aria-busy');
       });
       act('ask')?.addEventListener('click', () => askAbout(f));
-      act('teach')?.addEventListener('click', () => {
-        const x = $('.tri-x', box);
-        x.hidden = false;
-        x.innerHTML = `<form class="teach"><label for="why">Why is this not worth posting? prism will remember it for future reviews of ${esc(repo)}.</label><div class="row"><input id="why" autocomplete="off" placeholder="e.g. userId is not logged here, so this is not PII"><button class="btn sm">Skip and save</button></div></form>`;
-        $('input', x).focus();
-        $('form', x).onsubmit = async (e) => {
-          e.preventDefault();
-          const why = $('input', x).value.trim();
-          api(`/api/reviews/${rid}/learn`, { method: 'POST', body: { text: why ? `${why} (re: "${f.title}" in ${f.path})` : '', finding_id: f.id } }).then(() => why && toast('Learning saved'), (err) => toast(err.message, true));
-          decide(f, false);
-        };
-      });
     };
 
     const submitStep = async () => {
-      // found again by this review, but prism's comment from an earlier review is still on the PR
-      const ALREADY = 'Already raised on this PR by an earlier prism review.';
       const still = r.findings.filter((f) => f.status === 'skipped' && f.verifier_reason === ALREADY);
       const post = included(), skipped = items.filter((f) => canInc(f) && !inc(f) && !still.includes(f));
       const me = await ME_P;
       const AFTER = { addressed: ['fixed', 'green'], resolved: ['resolved', ''], disputed: ['disputed', 'amber'], conceded: ['prism agreed', ''], ignored: ['merged unfixed', 'red'] };
       const after = (f) => { const a = r.submitted && AFTER[f.outcome]; return a ? `<span class="pill ${a[1]}" title="${f.outcome === 'disputed' && f.reply ? esc(f.reply) : 'What happened on GitHub after it was posted'}">${a[0]}</span>` : ''; };
-      const li = (f) => `<li><div class="li-row"><button class="lnk" type="button" data-go="${items.indexOf(f)}">${inline(esc(f.title))}</button><span class="muted">${esc(f.path.split('/').pop())}:${lineRange(f).slice(1)}</span>${after(f)}${canChat ? `<button class="lnk li-ask" type="button" data-ask="${esc(f.id)}">Ask about this</button>` : ''}</div>${convHTML(r, f)}</li>`;
-      const sub = r.submitted, none = sub?.none, closed = !sub && prClosed(r), byPerson = personPosts(r) && !closed, posting = !sub && !byPerson && !closed;
+      const li = (f) => `<li><div class="li-row"><button class="lnk" type="button" data-go="${items.indexOf(f)}">${inline(esc(f.title))}</button><span class="muted">${esc(f.path.split('/').pop())}:${lineRange(f).slice(1)}</span>${after(f)}${setAside(f) ? `<span class="pill" title="${esc(f.bypassed?.reason || '')}">${f.accepted ? 'Accepted' : wasPosted(f) ? 'Withdrawn' : 'Discarded'}</span>` : ''}${canChat ? `<button class="lnk li-ask" type="button" data-ask="${esc(f.id)}">Ask about this</button>` : ''}</div>${convHTML(r, f)}</li>`;
+      const sub = r.submitted, none = sub?.none, closed = !sub && prClosed(r), byPerson = personPosts(r) && !closed;
+      // prism's post stopped and waits for a person (a crash loop): nothing is posting until someone presses Retry
+      const stuck = !byPerson && !closed && postStuck(r), posting = !sub && !byPerson && !closed && !stuck;
       const who = me.login ? `as ${avatar(me.avatar_url, 16)} <b>${esc(me.login)}</b>` : 'with your gh account';
       const lead = closed ? closedNote(r)
+        : stuck ? 'prism stopped while posting this review, so nothing is being posted. It waits for Retry on the Problems page.'
         : r.deferred && !sub ? 'A newer review of this pull request is running. It posts instead; if it doesn’t finish, prism posts this one.'
         : none ? `prism had nothing new to post ${agoHTML(sub.at)}: ${esc(none)}.`
         : `${post.length ? `${plural(post.length, 'comment')} ${sub ? 'posted' : posting ? 'being posted' : 'will be posted'} on the changed lines` : sub ? 'Only the summary was posted' : 'No line comments; only the summary will be posted'}${sub?.auto || posting ? ' by prism' : `, ${who}`}.`;
       box.innerHTML = `<div class="tri-head"><span class="tri-n">${N ? (byPerson ? 'Last step' : `${num(N)} ${N === 1 ? 'finding' : 'findings'}`) : 'No findings'}</span>${N ? dots() : ''}</div>
         <article class="tri-card">
           ${r.post_error && byPerson ? banner('warning', `prism couldn't post this review on GitHub: ${esc(r.post_error)}. Check it and post it below.`) : ''}
+          ${r.recovery && !r.submitted && !r.post_error ? banner(stuck ? 'critical' : 'warning', `<b>Posting: ${esc(recoveryLine(r.recovery))}</b><p>${stuck && r.recovery.fix ? `${esc(r.recovery.fix)} ` : ''}prism reads what is already on the pull request before it posts again, so nothing is posted twice.</p>`) : ''}
           ${r.manual && byPerson && !r.post_error ? banner('info', 'Posting is held for a person (Settings → Models and posting, or this repository’s settings). Check what will be posted, then post it below.') : ''}
-          <h2 class="tri-title">${sub ? (none ? 'Nothing new to post' : sub.auto ? 'Posted by prism' : 'Posted') : closed ? `Not posted: the pull request was ${r.pr_state}` : posting ? (r.deferred ? 'Waiting for the newer review' : '<span class="spin"></span> Posting on GitHub') : 'Post this review'}</h2>
-          <p class="muted">${lead}${sub?.url ? ` <a href="${esc(sub.url)}" target="_blank" rel="noopener">View on GitHub</a>` : ''}</p>
-          ${post.length ? `<div class="conv-h"><h4>${none ? 'Already on the pull request' : sub ? 'Posted' : closed ? 'Not posted' : 'Posting'}</h4>${r.submitted ? `<span class="muted">${r.watched_at ? `Replies and fixes checked ${agoHTML(r.watched_at)}` : 'Replies and fixes not checked yet'}</span>` : ''}</div><ul class="tri-list">${post.map(li).join('')}</ul>` : ''}
+          <h2 class="tri-title">${sub ? (none ? 'Nothing new to post' : sub.auto ? 'Posted by prism' : 'Posted') : closed ? `Not posted: the pull request was ${r.pr_state}` : stuck ? 'Not posted: needs attention' : posting ? (r.deferred ? 'Waiting for the newer review' : '<span class="spin"></span> Posting on GitHub') : 'Post this review'}</h2>
+          <p class="muted">${lead}${sub?.url ? ` <a href="${esc(sub.url)}" target="_blank" rel="noopener">View review</a>` : ''}${sub?.more?.length ? ` · Comments posted afterwards: ${sub.more.map((u, i) => `<a href="${esc(u)}" target="_blank" rel="noopener">${i + 1}</a>`).join(', ')}` : ''}</p>
+          ${post.length ? `<div class="conv-h"><h4>${none ? 'Already on the pull request' : sub ? 'Posted' : closed || stuck ? 'Not posted' : 'Posting'}</h4>${r.submitted ? `<span class="muted">${r.watched_at ? `Replies and fixes checked ${agoHTML(r.watched_at)}` : 'Replies and fixes not checked yet'}</span>` : ''}</div><ul class="tri-list">${post.map(li).join('')}</ul>` : ''}
           ${still.length ? `<h4>Already commented on earlier</h4><ul class="tri-list">${still.map(li).join('')}</ul>` : ''}
-          ${skipped.length ? `<h4>Skipped</h4><ul class="tri-list muted">${skipped.map(li).join('')}</ul>` : ''}
+          ${skipped.length && !sub ? `<h4>Skipped</h4><ul class="tri-list muted">${skipped.map(li).join('')}</ul>` : ''}
+          ${skipped.length && sub ? `<h4>Not posted</h4>${skipped.some(canMore) ? '<p class="hint">Tick the ones to post now. They go on the pull request as one more review comment each, without a summary.</p>' : ''}<ul class="tri-list">${skipped.map((f) => (canMore(f) ? li(f).replace('<div class="li-row">', () => `<div class="li-row"><input type="checkbox" data-more="${esc(f.id)}" aria-label="Post: ${esc(f.title)}"${E.more[f.id] ? ' checked' : ''}>`) : li(f))).join('')}</ul>
+          ${skipped.some(canMore) ? '<div class="tri-acts"><button class="btn primary" type="button" id="go-more"></button></div>' : ''}` : ''}
           ${withdrawn.length ? `<details class="tri-ver"><summary>${plural(withdrawn.length, 'finding')} withdrawn from the chat, not posted</summary><ul class="tri-list">${withdrawn.map((f) => `<li><s>${inline(esc(f.title))}</s> <span class="muted">${esc(f.path.split('/').pop())}:${lineRange(f).slice(1)}</span>${f.outcome === 'conceded' ? ' <span class="pill">prism agreed on GitHub</span>' : ''}<p class="muted">${esc(f.withdrawn?.by || '')}: ${inline(esc(f.withdrawn?.reason || ''))}</p></li>`).join('')}</ul></details>` : ''}
           ${refuted.length ? `<details class="tri-ver"><summary>${refuted.length} disproved by the verifier, not posted</summary><ul class="tri-list">${refuted.map((f) => `<li><s>${inline(esc(f.title))}</s></li>`).join('')}</ul></details>` : ''}
           ${byPerson ? `<h4>Summary comment</h4>
@@ -4472,51 +4990,62 @@ function renderReview(r, tab) {
           <button class="lnk" type="button" id="sum-reset"${E.body == null ? ' hidden' : ''}>Reset to generated summary</button>
           <h4>Review type</h4>
           <div class="seg" role="radiogroup" aria-label="Review type">${[['COMMENT', 'Comment'], ...(me.admin ? [['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']] : [])].map(([v, l]) => `<label><input type="radio" name="ev" value="${v}"${(E.event || 'COMMENT') === v ? ' checked' : ''}><span>${l}</span></label>`).join('')}</div>` : ''}
-          <div class="tri-acts"><button class="btn" type="button" data-go="${N - 1}"${N ? '' : ' hidden'}>← Back</button>${byPerson ? '<button class="btn primary" type="button" id="go-sub">Post review to GitHub</button>' : closed ? `<button class="btn primary" type="button" id="go-sub" disabled aria-describedby="closed-why">Post review to GitHub</button><span class="sr" id="closed-why">${esc(closedNote(r))}</span>` : ''}</div>
+          <div class="tri-acts"><button class="btn" type="button" data-go="${N - 1}"${N ? '' : ' hidden'}>← Back</button>${byPerson ? '<button class="btn primary" type="button" id="go-sub">Post review</button>' : closed ? `<button class="btn primary" type="button" id="go-sub" disabled aria-describedby="closed-why">Post review</button><span class="sr" id="closed-why">${esc(closedNote(r))}</span>` : ''}</div>
         </article>`;
       if (posting && !r.deferred) { // prism is posting it: look again shortly (bounded), then show what happened
         const my = NAV, tries = (submitStep.tries = (submitStep.tries || 0) + 1);
         if (tries <= 60) setTimeout(async () => { // ~2s, slowing to 15s: a big PR can take a minute to post
           if (my !== NAV || at < N) return;
-          try { Object.assign(r, await api(`/api/reviews/${rid}`, { quiet: true })); } catch { return; }
-          if (r.submitted) { $('.ph', app).outerHTML = reviewHeader(r); wireReviewHeader(r); refreshSummary(); }
+          let x; try { x = await api(`/api/reviews/${rid}`, { quiet: true }); } catch { return; }
+          if (x.submitted) { refreshSummary(); reloadReview(r, curTab); return; } // posted: draw it all again, the cards too
+          Object.assign(r, x);
           submitStep();
         }, Math.min(15000, 2000 * 1.15 ** tries));
+      }
+      const goMore = $('#go-more', box);
+      if (goMore) {
+        const picked = () => skipped.filter((f) => canMore(f) && E.more[f.id]);
+        const label = () => { const n = picked().length; goMore.textContent = n ? `Post ${plural(n, 'comment')}` : 'Post selected comments'; goMore.disabled = !n; };
+        label();
+        $$('input[data-more]', box).forEach((i) => (i.onchange = () => { if (i.checked) E.more[i.dataset.more] = true; else delete E.more[i.dataset.more]; save(); label(); }));
+        goMore.onclick = () => busy(goMore, 'Posting…', async () => { try { await postMore(picked()); } catch (err) { toast(err.message, true); } }, { lock: $$('input[data-more]', box) });
       }
       if (byPerson) {
         const ta = editor($('#sum-ed', box), body(), (v) => { E.body = v; save(); $('#sum-reset').hidden = false; }, 240, repo);
         $('#sum-reset').onclick = () => { delete E.body; save(); ta.value = r.summary_body; $('#sum-reset').hidden = true; };
         $$('input[name="ev"]', box).forEach((i) => (i.onchange = () => { E.event = i.value; save(); }));
       }
-      if (byPerson) $('#go-sub').onclick = (e) => busy(e.currentTarget, 'Posting to GitHub…', async () => {
+      if (byPerson) $('#go-sub').onclick = (e) => busy(e.currentTarget, 'Posting…', async () => {
         try {
           const ev = me.admin ? E.event || r.submitted?.event || 'COMMENT' : 'COMMENT'; // only an admin approves or blocks
-          const res = await api(`/api/reviews/${rid}/submit`, { method: 'POST', body: { event: ev, body: body(), comments: included().map((f) => ({ finding_id: f.id, body: text(f) })) } });
-          r.submitted = { url: res.url, at: new Date().toISOString(), event: ev };
-          toast('Review posted', { action: { label: 'View on GitHub', href: res.url } });
-          $('.ph', app).outerHTML = reviewHeader(r);
-          wireReviewHeader(r);
+          const sent = included();
+          const res = await api(`/api/reviews/${rid}/submit`, { method: 'POST', body: { event: ev, body: body(), comments: sent.map((f) => ({ finding_id: f.id, body: text(f) })) } });
+          toast('Review posted', { action: { label: 'View review', href: res.url } });
           refreshSummary();
-          submitStep();
+          // the whole page again, as the server has it: the cards lose their Include boxes and offer "Post comment"
+          await reloadReview(r, curTab);
           say('Review posted');
         } catch (err) { toast(err.message, true); }
       }, { lock: $$('button:not(#go-sub), textarea, input', box) });
     };
 
-    const render = () => { counts(); return at >= N ? submitStep() : step(items[at]); };
+    // only the step view moves through findings: the one-page view keeps the step view's place
+    const render = () => { counts(); if (!listView) REVIEW_AT.set(r.id, at >= N ? '#end' : items[at].id); return at >= N ? submitStep() : step(items[at]); };
     box.addEventListener('click', (e) => {
       const q = e.target.closest('[data-ask]');
       if (q) { const f = byId[q.dataset.ask]; if (f) askAbout(f); return; }
       const b = e.target.closest('[data-go]'); if (b && !b.disabled) go(+b.dataset.go);
     });
     triageKey = (e) => {
+      if (listView) return false;
       if (e.key === 'ArrowRight') { go(at + 1); return true; }
       if (e.key === 'ArrowLeft') { go(at - 1); return true; }
-      const k = { p: 'post', s: 'skip', e: 'edit' }[e.key];
+      const k = { p: 'post', s: 'skip', e: 'edit', d: 'bypass' }[e.key];
       if (k && at < N) { const b = $(`[data-a="${k}"]`, box); if (b) { e.preventDefault(); b.click(); return true; } }
       return false;
     };
-    render();
+    drawn = Promise.resolve(render());
+    if (showAt) drawn = drawn.then(() => (listView ? go(keep) : toStep())); // a switch of view: show that finding
   };
 
   // ----- files tab -----
@@ -4662,13 +5191,14 @@ function renderReview(r, tab) {
     if (e.key === 'x') { const cb = $('input[data-id]', card); if (cb) { cb.checked = !cb.checked; cb.dispatchEvent(new Event('change')); flash(card); } }
     else if (e.key === 'e') { const d = $('details[data-k="edit"]', card); if (d) { e.preventDefault(); d.open = true; setTimeout(() => $('textarea', d)?.focus(), 0); } }
     else if (e.key === 'a') { const f = byId[card.dataset.id]; if (f) { e.preventDefault(); askAbout(f); } }
-    else if (e.key === 'd') { e.preventDefault(); $('.cmt-foot .lnk', card)?.click(); }
+    else if (e.key === 'd') { const b = $('.cmt-foot [data-k="bypass"]', card); if (b) { e.preventDefault(); b.click(); } }
   };
   addEventListener('keydown', keys);
   current = { id: r.id, show };
   cleanup = () => { removeEventListener('keydown', keys); cleanupFiles(); };
   show(tab || 'findings');
   counts();
+  return drawn;
 }
 
 // Write / Preview editor. Preview is GitHub's own renderer, so it matches what gets posted.
@@ -4724,7 +5254,7 @@ function rvcCard(m, p, i, can, st, r) {
     : p.op === 'edit' ? (p.posted ? 'prism edits its comment on GitHub.' : 'The finding’s text changes before it is posted.')
     : p.op === 'add' ? 'A verified finding, posted with the review.' : 'A new review of this pull request at its latest commit, continuing from this one: every finding is verified again with these notes.';
   const res = p.result && p.op === 'rerun' ? ` · <a href="#/reviews/${enc(p.result)}">open the new review</a>` : '';
-  const learned = { held: 'lesson waits for the merge into the main branch', rule: 'learned a rule', proposal: 'proposed a rule for an admin', dropped: 'lesson not learned', asking: 'asking the PR’s people to confirm the lesson on GitHub', rejected: 'lesson dropped on GitHub' }[p.learned];
+  const learned = { held: 'lesson waits for the merge into the main branch', rule: 'learned a rule', proposal: 'proposed a rule for an admin', dropped: 'lesson not learned', asked: 'asked on the PR whether to remember the lesson', confirmed: 'lesson confirmed, waits for the merge into the main branch', asking: 'asking the PR’s people to confirm the lesson on GitHub', rejected: 'lesson dropped on GitHub' }[p.learned];
   return chatCard({
     k, label: `${RVC_VERB[p.op] || p.op}${f ? `: ${f.title}` : ''}`, op: RVC_VERB[p.op] || p.op, opCls: p.op, target,
     waiting: pending ? (can ? 'Waiting for you' : 'Waiting for someone who can post this review') : '', why: esc(p.why || ''),
@@ -4758,7 +5288,9 @@ function reviewChatSpec(r, can, { goFinding, changed, openFiles }) {
   const decide = async (ctx, el, action, confirm = false) => {
     const k = el.dataset.k, [mid, i] = k.split(':'), p = ctx.propOf(k);
     const edits = {};
-    if (action === 'apply') $$('[data-f]', el).forEach((inp) => (edits[inp.dataset.f] = inp.value));
+    // only what the person changed: the server has the proposal's own text (a big echo can be refused by a firewall)
+    const was = { ...(p?.was || {}), ...Object.fromEntries(Object.entries(p || {}).filter(([, v]) => v)) };
+    if (action === 'apply') $$('[data-f]', el).forEach((inp) => { if (inp.value !== (was[inp.dataset.f] ?? '')) edits[inp.dataset.f] = inp.value; });
     ctx.st.errs.delete(k);
     const end = busyFor($(`[data-a="${action}"]`, el), action === 'apply' ? (p?.op === 'rerun' ? 'Starting…' : 'Applying…') : 'Dismissing…', { lock: $$('button', el) });
     try {
@@ -4909,6 +5441,7 @@ function chatDock(spec) {
     DOCK.chat = chatPanel($('.dock-body', DOCK.el), spec);
   } else DOCK.chat.update(spec);
   dockShow(false);
+  dockBadge();
   return DOCK.chat;
 }
 // dockLeave: the page that claimed the dock is gone. keep holds the room (a skeleton of messages) while the next page,
@@ -4924,6 +5457,58 @@ function dockLeave(keep) {
 }
 const dockCount = (n, more) => { $('.dock-n', DOCK.el).textContent = n ? ` · ${n}${more ? '+' : ''} ${n === 1 && !more ? 'message' : 'messages'}` : ''; };
 
+// ----- what waits for you, and what's new (GET /api/attention, attention.go) -----
+// ATT is {chats: {thread: {waiting, unread, read, ids, repo}}, repos, learnings, total, unread}: waiting is what this
+// person has to decide (it clears when the item is decided, wherever), unread is prism's messages since they last
+// opened that chat (kept per person on the server). One request, read with the banner's polling, on a page change,
+// when a chat's messages change and after opening a chat (POST /api/attention/read answers with it).
+let ATT = null, ATT_AT = 0;
+function refreshAttention(force) {
+  if (SIGNIN || GATED || (!force && Date.now() - ATT_AT < 10000)) return;
+  ATT_AT = Date.now();
+  api('/api/attention', { quiet: true }).then(paintAttention, () => {});
+}
+const attOf = (thread) => ATT?.chats?.[thread] || { waiting: 0, unread: 0 };
+// a repository's count: its learnings chat and lesson asks (learn), or everything of it
+const attRepo = (repo, learn) => { const k = String(repo).toLowerCase(); return learn ? attOf(`repo:${k}`).waiting + attOf(`asks:${k}`).waiting : ATT?.repos?.[k] || 0; };
+// the placeholder a list row carries; paintAttention fills it
+const attSlot = (repo, learn) => `<span class="att-n num" data-att-repo="${esc(repo)}"${learn ? ' data-att="learn"' : ''} hidden></span>`;
+function paintAttention(a) {
+  if (a && !a.error) ATT = a;
+  if (!ATT) return;
+  const lc = $('[data-cnt="learnings"]');
+  if (lc) { lc.textContent = ATT.learnings || ''; lc.classList.toggle('att', !!ATT.learnings); lc.title = ATT.learnings ? `${plural(ATT.learnings, 'item')} waiting for you` : ''; }
+  $$('[data-att-repo]').forEach((el) => {
+    const n = attRepo(el.dataset.attRepo, el.dataset.att === 'learn');
+    el.textContent = n || ''; el.hidden = !n; el.title = n ? `${plural(n, 'item')} waiting for you` : '';
+  });
+  attTitle();
+  dockBadge();
+  DOCK.chat?.att();
+}
+// the tab's title starts with (N) while anything waits for you; pages set their titles as before
+function attTitle() {
+  const n = ATT?.total || 0, t = document.title.replace(/^\(\d+\) /, ''), want = n ? `(${n}) ${t}` : t;
+  if (document.title !== want) document.title = want;
+}
+new MutationObserver(() => attTitle()).observe($('title'), { childList: true });
+// the Chat button's badge: the number waiting for you in this page's chat, or a small dot when only something is new
+function dockBadge() {
+  const b = dockBtn();
+  if (!b) return;
+  const a = DOCK.chat ? attOf(DOCK.chat.thread) : { waiting: 0, unread: 0 };
+  let el = $('.chat-badge', b);
+  if (!a.waiting && !a.unread) { el?.remove(); b.removeAttribute('aria-label'); return; }
+  if (!el) { el = document.createElement('span'); el.setAttribute('aria-hidden', 'true'); b.append(el); }
+  el.className = `chat-badge${a.waiting ? ' n num' : ''}`;
+  el.textContent = a.waiting || '';
+  b.setAttribute('aria-label', a.waiting ? `Chat, ${a.waiting} waiting for you` : 'Chat, new messages');
+}
+// a chat was seen up to message id: the server records it and answers with the counts as they are now
+const attRead = (thread, id) => api('/api/attention/read', { method: 'POST', body: { chat: thread, id: String(id) }, quiet: true }).then(paintAttention, () => {});
+// tagMsg marks a message's element with its id and role, for the New divider and the Waiting for you pill
+const tagMsg = (html, m) => (m.id == null ? html : html.replace(/^\s*<[a-z]+/i, (x) => `${x} data-mid="${esc(String(m.id))}" data-role="${esc(m.role || '')}"`));
+
 // chatPanel draws one conversation into the dock and keeps it current. spec:
 //   key, title, reads (html), url (the history), intro (html, above the first message), empty (text)
 //   canSend, readOnly (html shown instead of the composer), attach (files allowed), placeholder, starters ([text] or
@@ -4935,9 +5520,14 @@ const dockCount = (n, more) => { $('.dock-n', DOCK.el).textContent = n ? ` · ${
 // ctx: st (drafts and errors by card key), h (the history), can, render(opt), reload(opt), propOf(key).
 // render(opt): force redraws and scrolls to the end; keep holds the reader's place; focus (a card's key) redraws
 // where the reader is and focuses that card, or the next one waiting; hold leaves the scrolling to the caller.
+// chatTail: how many drawn messages stay as they are when the only change is new messages at the end (an answer came
+// in, a poll brought more), so a long conversation isn't drawn again, with every message's markdown, for each one;
+// -1 when the log must be drawn again. drawn and now are each message's sig, with the paging state first.
+const chatTail = (drawn, now) => drawn.length > 1 && now.length > drawn.length && drawn.every((s, i) => s === now[i]) ? drawn.length - 1 : -1;
 function chatPanel(body, spec) {
   let S = spec, alive = true, started = false, loaded = false, paused = false, running = null, sending = null;
-  let sig = '', timer = null, tick = null, sendErr = '', pollErr = '', lastId = 0, c = null;
+  let sig = '', drawn = [], timer = null, tick = null, sendErr = '', pollErr = '', lastId = 0, c = null;
+  let newAfter, readSent = 0, catching = false; // where the New divider goes (fixed when the chat opens), the newest id marked read, and a read of what came in meanwhile
   const st = { drafts: new Map(), errs: new Map() }, h = historyOf(S.url);
   body.innerHTML = `<div class="dock-log" role="region" aria-label="Messages" tabindex="0" aria-busy="true">${skeleton('chat', 4, { now: !!$('.sk', body) && performance.now() - DOCK.skAt > WAIT })}</div>
     <div class="dock-f">${S.foot || ''}<div class="chat-starters"></div>${S.canSend ? composer(S.placeholder, S.attach) : `<p class="help dock-ro">${S.readOnly || ''}</p>`}</div>`;
@@ -4954,18 +5544,63 @@ function chatPanel(body, spec) {
     if (loaded && lastId) { const m = fresh.filter((x) => x.role !== 'user').at(-1); if (m) $('#dock-live').textContent = `prism: ${(m.error || m.text || 'answered').slice(0, 300)}`; }
     for (const m of fresh) lastId = Math.max(lastId, Number(m.id) || 0);
   };
+  // attMark draws what waits for you (a pill on the message, and Jump to waiting while it is above what you see) and
+  // the New divider, and marks the chat read while it is on screen; true when it asked the server (which answers
+  // with fresh counts)
+  const thread = () => S.thread || S.key;
+  const attMark = () => {
+    if (!alive || !loaded) return false;
+    const a = attOf(thread());
+    if (newAfter === undefined && ATT) newAfter = a.unread ? Number(a.read) || 0 : 0;
+    $$('.chat-new, .chat-wait, .chat-jump', log).forEach((x) => x.remove());
+    const fresh = newAfter && $$('[data-mid]', log).find((x) => x.dataset.role !== 'user' && Number(x.dataset.mid) > newAfter);
+    if (fresh) fresh.insertAdjacentHTML('beforebegin', '<div class="chat-new" role="separator" aria-label="New messages"><span>New</span></div>');
+    const waits = (a.ids || []).map((id) => $(`[data-mid="${CSS.escape(String(id))}"]`, log)).filter(Boolean);
+    waits.forEach((el) => $('.chat-w', el)?.insertAdjacentHTML('beforeend', ' <span class="pill accent chat-wait">Waiting for you</span>'));
+    if (waits.length) {
+      log.insertAdjacentHTML('afterbegin', '<button class="chat-jump" type="button" hidden>Jump to waiting</button>');
+      $('.chat-jump', log).onclick = () => { waits[0].scrollIntoView({ block: 'start' }); ($('[data-a="apply"]:not(:disabled)', waits[0]) || $('.cc', waits[0]))?.focus({ preventScroll: true }); };
+    }
+    jumpCheck();
+    const top = Math.max(0, ...h.items.map((m) => Number(m.id) || 0));
+    // the chat polls only while prism answers here: when the counts say something newer than what's drawn came in
+    // meanwhile (another person's question, prism's answer to it), read it (?after=)
+    const behind = (a.unread && Number(a.read) >= top) || (a.ids || []).some((id) => Number(id) > top);
+    if (behind && !running && !catching && !DOCK.el.hidden && !document.hidden && body.isConnected) { catching = true; load().finally(() => { catching = false; }); }
+    if (newAfter === undefined || top <= readSent || DOCK.el.hidden || document.hidden || !body.isConnected) return false;
+    readSent = top;
+    attRead(thread(), top);
+    return true;
+  };
+  const jumpCheck = () => {
+    const j = $('.chat-jump', log), w = $('.chat-wait', log)?.closest('[data-mid]');
+    if (j && w) j.hidden = w.getBoundingClientRect().bottom > log.getBoundingClientRect().top + j.offsetHeight;
+  };
+  log.addEventListener('scroll', jumpCheck, { passive: true });
   const render = ({ force, keep, focus, hold } = {}) => {
     if (!alive || !loaded) return;
-    const s2 = `${h.cursor}|${h.items.map(S.sig).join(',')}`;
+    const now = [`${h.cursor}|${h.more}`, ...h.items.map(S.sig)], s2 = now.join(',');
     const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80, fromEnd = log.scrollHeight - log.scrollTop, top = log.scrollTop;
     if (force || keep || focus || hold || s2 !== sig) {
-      sig = s2;
+      const changed = sig && s2 !== sig;
+      const kept = force || keep || focus || hold ? -1 : chatTail(drawn, now);
+      sig = s2; drawn = now;
       S.onPaint?.();
       h.items.forEach((m) => (m.proposals || []).forEach((p, i) => { if (p.status !== 'pending') st.errs.delete(`${m.id}:${i}`); }));
-      log.innerHTML = (h.more ? olderBtn() : S.intro ? `<p class="help dock-intro">${S.intro}</p>` : '')
-        + (h.items.length ? h.items.map((m) => S.msg(m, ctx)).join('') : `<p class="muted chat-empty">${S.empty || 'No messages yet.'}</p>`);
-      wireOlder(log, h, () => render({ hold: true }));
-      S.wire?.(log, ctx);
+      if (kept >= 0) { // only the new messages are drawn, before the live answer, and only their buttons wired
+        const t = document.createElement('template');
+        t.innerHTML = h.items.slice(kept).map((m) => tagMsg(S.msg(m, ctx), m)).join('');
+        const fresh = [...t.content.children];
+        log.insertBefore(t.content, $('[data-tmp]', log));
+        const within = (q) => fresh.flatMap((x) => [...(x.matches(q) ? [x] : []), ...x.querySelectorAll(q)]);
+        S.wire?.({ querySelectorAll: within, querySelector: (q) => within(q)[0] || null, contains: (x) => log.contains(x) }, ctx);
+      } else {
+        log.innerHTML = (h.more ? olderBtn() : S.intro ? `<p class="help dock-intro">${S.intro}</p>` : '')
+          + (h.items.length ? h.items.map((m) => tagMsg(S.msg(m, ctx), m)).join('') : `<p class="muted chat-empty">${S.empty || 'No messages yet.'}</p>`);
+        wireOlder(log, h, () => render({ hold: true }));
+        S.wire?.(log, ctx);
+      }
+      if (!attMark() && changed) refreshAttention(true); // a decision, or a new message: the counts follow
     }
     // The live answer stays the same element between polls and changes in place: re-inserting it every second
     // replayed its fade-in, and the answer and its steps flashed while prism worked.
@@ -5001,6 +5636,7 @@ function chatPanel(body, spec) {
       (next || card)?.scrollIntoView({ block: 'nearest' });
       (next || card)?.focus({ preventScroll: true });
     } else if (force || atEnd) log.scrollTop = log.scrollHeight;
+    jumpCheck();
     dockCount(h.items.length, h.more);
     announce();
     clearTimeout(timer);
@@ -5055,8 +5691,10 @@ function chatPanel(body, spec) {
   S.mounted?.();
   return {
     get spec() { return S; },
+    get thread() { return thread(); },
     load, take,
-    shown() { if (!started) load(); else if (paused) { paused = false; load(); } },
+    att: attMark,
+    shown() { if (!started || paused || loaded) { paused = false; load(); } attMark(); }, // reopened: what came in meanwhile
     hidden() { S.onHide?.(); },
     focus() { (c && !c.input.disabled ? c.input : $('#dock-t', DOCK.el)).focus(); },
     update(s2) { S = s2; if (S.reads) dockReads(S.reads); if (loaded) render(S.focus ? { focus: S.focus } : { keep: true }); },
@@ -5327,7 +5965,7 @@ function explainerTab(pane, r) {
   if (!ex) {
     const can = r.status === 'done';
     pane.innerHTML = (r.explaining ? explainProgress() : emptyState({ icon: 'book', title: 'No explainer for this review',
-      text: `${r.explain_error ? `<span title="${esc(r.explain_error)}">The model couldn’t write the explainer last time.</span>` : 'Quick reviews skip the Explainer.'} ${can ? 'Generate one to get a diagram of what changed and how the code runs after it, here and in the summary if it hasn’t been posted yet. It takes a minute or two.' : ''}`,
+      text: `${r.explain_error ? `<span title="${esc(r.explain_error)}">The model couldn’t write the explainer last time.</span>` : 'This review has no explainer.'} ${can ? 'Generate one to get a diagram of what changed and how the code runs after it, here and in the summary if it hasn’t been posted yet. It takes a minute or two.' : ''}`,
       action: can ? { label: r.explain_error ? 'Try again' : 'Generate explainer', attrs: 'data-gen-explain' } : null })) + (can ? chatLink(r) : '');
     const gen = $('[data-gen-explain]', pane);
     if (gen) gen.onclick = () => busy(gen, 'Starting…', async () => {
@@ -5341,7 +5979,13 @@ function explainerTab(pane, r) {
   const seq = ex.sequence ? `<section class="seq-sec"><div class="sec-h"><h2>How it runs after this change</h2><span class="muted">Who calls whom, in order. Highlighted notes mark what this pull request adds or changes.</span><button class="btn quiet sm" type="button" data-replay>Replay</button></div>
     <div class="seq-box" tabindex="0" aria-label="Sequence diagram"></div>
     <details class="howto"><summary>Mermaid source</summary><div class="seq-src"><pre><code>${esc(ex.sequence)}</code></pre><button class="btn quiet sm" type="button" data-copy>${ICON.copy}Copy</button></div></details></section>` : '';
-  pane.innerHTML = `<div class="ex"><div class="md">${md(ex.story)}</div>
+  // Post diagrams: the diagrams back on the pull request (a deleted note, a review from before them); from the
+  // newest review only, as the server checks too (hook_prism_own.go)
+  const canPost = r.status === 'done' && !r.replay && !prClosed(r) && (lenses.length || ex.sequence);
+  const postBar = !canPost ? '' : r.stale
+    ? `<p class="muted">A newer review of this pull request posts its diagrams${r.newer ? `: <a href="#/reviews/${enc(r.newer)}">open the newer review</a>` : ''}.</p>`
+    : `<div class="ex-post"><button class="btn sm" type="button" data-post-diagrams>Post diagrams</button> <span class="muted">Puts these diagrams on the pull request again, in prism’s summary comment when it has one.</span></div>`;
+  pane.innerHTML = `<div class="ex">${postBar}<div class="md">${md(ex.story)}</div>
     ${lenses.length ? `<h2 class="ex-h">What changed</h2>${lenses.length > 1 ? `<div class="lenses" role="group" aria-label="Lenses">${lenses.map((l, i) => `<button type="button" data-l="${i}" aria-pressed="false">${esc(l.title)}</button>`).join('')}</div>` : ''}
     <p class="ldesc"></p>
     <div class="ex-bar">
@@ -5352,6 +5996,13 @@ function explainerTab(pane, r) {
     </div>
     <div class="steps" hidden></div>
     <div class="ex-stage"><div class="canvas" tabindex="0" aria-label="Graph. Drag to pan, Cmd or Ctrl and scroll to zoom."></div><aside class="insp" aria-live="polite"></aside></div>` : ''}${seq}${r.status === 'done' ? chatLink(r) : ''}</div>`;
+  const pd = $('[data-post-diagrams]', pane);
+  if (pd) pd.onclick = () => busy(pd, 'Posting…', async () => {
+    try {
+      const out = await api(`/api/reviews/${enc(r.id)}/diagrams`, { method: 'POST', body: {} });
+      toast('Diagrams posted', out?.url ? { action: { label: 'View comment', href: out.url } } : {});
+    } catch (x) { toast(x.message, true); }
+  });
   if (seq) {
     const box = $('.seq-box', pane), draw = () => { box.innerHTML = seqSVG(ex.sequence); };
     draw();
@@ -5558,8 +6209,10 @@ async function viewLearnings(repo) {
   if (my !== NAV) return;
   if (!list.length && !repo) return mount(head + emptyState({ icon: 'book', title: 'No learnings yet', text: 'Learnings are created when you dismiss a finding and tell prism why, or you can write rules here after your first review.' }));
   if (!repo) repo = (list.find((x) => x.count) || list[0]).repo;
-  if (!list.some((x) => x.repo === repo)) list.push({ repo, count: 0 }); // named in the link (a repository chat's rule): show it even with no rules yet
-  mount(head + `<div class="learn"><nav class="l-list" aria-label="Repositories">${list.map((x) => `<a href="#/learnings/${esc(x.repo)}"${x.repo === repo ? ' aria-current="page"' : ''}><span class="mono">${esc(x.repo)}</span><span class="sub">${x.count ? `${num(x.count)} ${x.count === 1 ? 'rule' : 'rules'}` : 'No rules'}${x.updated ? ` · updated ${agoHTML(x.updated)}` : ''}</span></a>`).join('')}
+  const known = list.find((x) => sameRepo(x.repo, repo)); // names are case-insensitive: the list's spelling
+  if (known) repo = known.repo;
+  else list.push({ repo, count: 0 }); // named in the link (a repository chat's rule): show it even with no rules yet
+  mount(head + `<div class="learn"><nav class="l-list" aria-label="Repositories">${list.map((x) => `<a href="#/learnings/${esc(x.repo)}"${x.repo === repo ? ' aria-current="page"' : ''}><span class="mono">${esc(x.repo)}${attSlot(x.repo, true)}</span><span class="sub">${x.count ? `${num(x.count)} ${x.count === 1 ? 'rule' : 'rules'}` : 'No rules'}${x.updated ? ` · updated ${agoHTML(x.updated)}` : ''}</span></a>`).join('')}
       <select aria-label="Repository">${list.map((x) => `<option value="${esc(x.repo)}"${x.repo === repo ? ' selected' : ''}>${esc(x.repo)} (${x.count || 0})</option>`).join('')}</select></nav>
     <div class="lp" id="lp" aria-busy="true">${lpSk(true)}</div></div>`);
   $('.l-list select').onchange = (e) => { location.hash = `#/learnings/${e.target.value}`; };
@@ -5573,17 +6226,42 @@ async function viewLearnings(repo) {
     <section id="lasks" hidden aria-live="polite"></section>
     <section id="lrules"><div class="lp-sh"><h3>Your rules <span class="muted" id="lcount"></span></h3>${ME_ADMIN ? '<button class="btn sm" type="button" id="limp-open">Import from file</button><input type="file" id="limp-file" multiple hidden accept=".md,.markdown,.txt">' : ''}</div>
       <p class="help">One rule per line. Every review and verifier of this repo follows them.${ME_ADMIN ? ' To bring in guidelines your team already wrote, import the files or drop them here.' : ''}</p>
-      ${ME_ADMIN ? '' : '<p class="help">Only an admin can edit these. Teach prism with “Dismiss and teach” on a finding.</p>'}
-      ${ME_ADMIN ? '<div class="limp" id="limp" hidden></div><p class="help limp-edit" id="ledit-imp" hidden></p>' : ''}
+      ${ME_ADMIN ? '' : '<p class="help">Only an admin can edit these. Teach prism with “Bypass” on a finding.</p>'}
+      ${ME_ADMIN ? '<div class="limp" id="limp" hidden></div><p class="help limp-edit" id="ledit-imp" hidden></p><p class="help limp-edit" id="lstale" role="status" hidden></p>' : ''}
       <textarea id="ltext"${ME_ADMIN ? '' : ' readonly'} aria-label="Rules for ${esc(d.repo)}" placeholder="No rules yet. Example: - Do not flag missing await on logger.info calls: they are synchronous."></textarea>
-      <p class="help">Stored in the database (${esc(d.local_path)}).</p><div id="lvers"></div></section>
+      <p class="help">Stored in the database (${esc(d.local_path)}).</p><div id="lvers"></div><div id="lsrc"></div></section>
     <section><h3>Shared with the team</h3>
       <p class="help">Read from <code>${esc(d.shared_path)}</code> on the base branch. Commit that file to share rules with everyone who uses prism.</p>
       ${d.shared ? `<div class="md shared">${md(d.shared)}</div>` : '<p class="muted">This repo has no shared learnings file yet.</p>'}</section>
     <section id="ldream" hidden></section>
-    ${d.team ? `<section><details><summary>Built into prism</summary><div class="md">${md(d.team)}</div></details></section>` : ''}`;
+    <section id="lsec" hidden></section>
+    ${d.team ? `<section><details><summary>Team learnings</summary><p class="help">Built into prism, plus what admins kept from “Share learnings across repos”. Every repository’s reviews read them.</p><div class="md" id="lteam-md">${md(d.team)}</div><div id="lteam-auto"></div><div id="lteam-hist"></div></details></section>` : ''}`;
+  // Undo and Restore live in the team History (each sends the version it shows, so a change that landed meanwhile is
+  // never the one undone); after one, the team text above is read again too
+  const teamHist = () => ruleHistory($('#lteam-hist'), { url: '/api/learnings/team', admin: ME_ADMIN, my, team: true, done: async () => {
+    teamHist();
+    const t = await api(`/api/learnings/${repoPath(repo)}`, { quiet: true }).catch(() => null), box = $('#lteam-md');
+    if (t && box && my === NAV) box.innerHTML = md(t.team || '');
+  } });
+  if ($('#lteam-hist')) { teamHist(); teamAuto($('#lteam-auto'), ME_ADMIN); }
+  secFacts(repo, my);
+  // the rules that name the pull requests they came from ("from #12, #40"); ?rule= opens the list at one
+  const sources = (srcs = []) => {
+    const box = $('#lsrc'), want = lastQ.get('rule');
+    if (!box) return;
+    box.innerHTML = srcs.length ? `<details class="lsrc"${want ? ' open' : ''}><summary>Where rules came from <span class="muted">${plural(srcs.length, 'rule')} from pull requests</span></summary><ul class="lrn-l">${srcs.map((s) => `<li data-rule="${esc(s.key)}"><div>${inline(esc(s.rule))}</div><div class="sub muted">from ${prRefsHTML(s.prs, d.repo)}</div></li>`).join('')}</ul></details>` : '';
+    const li = want && $$('[data-rule]', box).find((x) => x.dataset.rule === want);
+    if (!li) return;
+    // the rules box, the asks and the history above it are still filling in and push it down: keep it in view while
+    // they grow, until they settle or the person scrolls
+    const go = () => li.isConnected && li.scrollIntoView({ block: 'center' }), ro = new ResizeObserver(go);
+    const stop = () => { ro.disconnect(); ['wheel', 'touchmove', 'keydown', 'mousedown'].forEach((t) => removeEventListener(t, stop)); };
+    ['wheel', 'touchmove', 'keydown', 'mousedown'].forEach((t) => addEventListener(t, stop, { passive: true }));
+    ro.observe($('#lp')); setTimeout(stop, 3000); go(); flash(li);
+  };
+  sources(d.sources);
   const ta = $('#ltext'), btn = $('#lsave') || document.createElement('button');
-  let saved = d.local || '';
+  let saved = d.local || '', base = d.base; // base: what a hand save edited, so the server refuses one over newer rules
   ta.value = saved;
   // count rules the way the server does (rulesList): "- " lines, not headings or prose
   const ruleCount = (t) => t.split('\n').filter((l) => /^-\s+\S/.test(l.trim())).length;
@@ -5612,11 +6290,11 @@ async function viewLearnings(repo) {
     ta.readOnly = true;
     try {
       await busy(btn, importEdit ? 'Applying…' : 'Saving…', async () => {
-        if (importEdit) {
-          await api(`/api/learnings/${repoPath(repo)}/chat/${enc(importEdit.id)}`, { method: 'POST', body: { action: 'apply', doc: ta.value } });
+        if (importEdit) { // the document only when the admin changed it ("" = as proposed: the server has it)
+          await api(`/api/learnings/${repoPath(repo)}/chat/${enc(importEdit.id)}`, { method: 'POST', body: { action: 'apply', doc: ta.value === importEdit.doc ? '' : ta.value } });
           setImportEdit(null); saved = ta.value; toast('Applied: the next review follows the new rules');
           chat.load({ fresh: true }); versions();
-        } else { await api(`/api/learnings/${repoPath(repo)}`, { method: 'PUT', body: { local: ta.value } }); saved = ta.value; toast('Learnings saved'); }
+        } else { const res = await api(`/api/learnings/${repoPath(repo)}`, { method: 'PUT', body: { local: ta.value, base } }); if (typeof res.local === 'string') ta.value = res.local; saved = ta.value; base = res.base; const st = $('#lstale'); if (st) st.hidden = true; toast('Learnings saved'); }
       }, { done: 'Saved' });
     }
     catch (e) { toast(e.message, true); }
@@ -5625,45 +6303,37 @@ async function viewLearnings(repo) {
   };
   btn.onclick = doSave;
   ta.onkeydown = (e) => { if ((e.metaKey || e.ctrlKey) && e.key === 's') { e.preventDefault(); doSave(); } };
+  // the rules on the server, into the text box: never over unsaved typing (an apply in the chat or a panel beside it, an
+  // Undo, a restore). Then the text and its old base stay, so a Save is refused over the newer rules, and Reload, after
+  // asking, shows them.
+  const showRules = (t) => {
+    setImportEdit(null);
+    saved = t.local || ''; base = t.base; ta.value = saved; sync();
+    const el = $('#lstale');
+    if (el) { el.hidden = true; el.innerHTML = ''; }
+  };
+  const staleNote = () => {
+    const el = $('#lstale');
+    if (!el) return;
+    el.hidden = false;
+    el.innerHTML = 'The rules changed while you were editing: Reload to see them. <button class="lnk" type="button">Reload</button>';
+    $('button', el).onclick = async () => {
+      if (!(await confirmDlg({ title: 'Discard your edits?', text: 'Reload replaces the text you haven’t saved with the rules as they are now.', action: 'Reload', danger: true }))) return;
+      try { showRules(await api(`/api/learnings/${repoPath(repo)}`)); } catch (e) { toast(e.message, true); }
+    };
+  };
   const reloadRules = async () => {
     const t = await api(`/api/learnings/${repoPath(repo)}`);
-    setImportEdit(null);
-    saved = t.local || ''; ta.value = saved; sync();
-    const sub = $('.l-list [aria-current] .sub'), n = ruleCount(saved);
+    if (ta.value !== saved) staleNote(); else showRules(t);
+    sources(t.sources);
+    const sub = $('.l-list [aria-current] .sub'), n = ruleCount(t.local || '');
     if (sub) sub.innerHTML = n ? `${num(n)} ${n === 1 ? 'rule' : 'rules'} · updated just now` : 'No rules';
     versions();
+    dreamPanel(repo, my, reloadRules); // its Undo names the newest version, which a keep in the chat just changed
   };
-  // Version history: each earlier version and what replaced it (an import, dreaming); the newest can be undone.
-  // Versions come a page at a time, newest first; "Show older" adds the page before the oldest shown.
-  const versions = async () => {
-    const box = $('#lvers');
-    let vs, next;
-    try { ({ versions: vs, next_cursor: next } = await api(`/api/learnings/${repoPath(repo)}/versions`, { quiet: true })); } catch { return; }
-    if (my !== NAV || !box?.isConnected) return;
-    const item = (v, i) => `<li><span>${esc(v.note || 'An earlier change')}</span> <span class="muted">· ${agoHTML(v.at)}</span>${i === 0 && ME_ADMIN ? ' <button class="btn quiet sm" type="button" data-undo>Undo</button>' : ''}</li>`;
-    const moreBtn = () => (next ? '<li class="older-row"><button class="btn quiet sm" type="button" data-vmore>Show older versions</button></li>' : '');
-    box.innerHTML = vs.length ? `<details class="lvers"><summary>Version history · ${num(vs.length)}${next ? '+' : ''}</summary><ul>${vs.map(item).join('')}${moreBtn()}</ul></details>` : '';
-    const wireMore = () => {
-      const b = $('[data-vmore]', box);
-      if (b) b.onclick = async () => {
-        let d;
-        try { d = await busy(b, 'Loading older…', api(`/api/learnings/${repoPath(repo)}/versions?before=${enc(next)}`)); } catch (x) { toast(x.message, true); return; }
-        const at = vs.length;
-        vs = vs.concat(d.versions); next = d.next_cursor;
-        b.closest('li').outerHTML = d.versions.map((v, i) => item(v, at + i)).join('') + moreBtn();
-        $('summary', box).innerHTML = `Version history · ${num(vs.length)}${next ? '+' : ''}`;
-        wireMore();
-        ($('[data-vmore]', box) || $('summary', box))?.focus();
-      };
-    };
-    wireMore();
-    const u = $('[data-undo]', box);
-    if (u) u.onclick = async () => {
-      if (!(await confirmDlg({ title: `Undo “${vs[0].note || 'the last change'}”?`, text: 'The rules go back to how they were before it. Edits made since are lost.', action: 'Undo' }))) return;
-      try { await busy(u, 'Restoring…', async () => { await api(`/api/dream/${repoPath(repo)}/restore`, { method: 'POST' }); toast('Restored'); await refreshing($('#lrules'), reloadRules()); }); dreamPanel(repo, my, reloadRules); chat.load({ fresh: true }); }
-      catch (x) { toast(x.message, true); }
-    };
-  };
+  // History: every change to the rules, newest first, a page at a time (ruleHistory).
+  const versions = () => ruleHistory($('#lvers'), { url: `/api/learnings/${repoPath(repo)}`, repo, admin: ME_ADMIN, my,
+    done: async () => { await refreshing($('#lrules'), reloadRules()); dreamPanel(repo, my, reloadRules); chat.load({ fresh: true }); } });
   // Import from file: .md, .markdown or .txt, picked or dropped on the rules, with the composer's limits.
   const imp = $('#limp'), picker = $('#limp-file');
   let impFiles = [], impInstr = '', impLast = null, impBusy = false, impNote = '', impOffer = false; // impOffer: show Append as is
@@ -5721,7 +6391,7 @@ async function viewLearnings(repo) {
   }
   const hooks = {
     // "Edit before applying": the proposed document goes into the editor; Save applies it.
-    editDoc: (id, x) => { setImportEdit({ id, label: x.label }); ta.value = x.doc; sync(); ta.focus(); ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); },
+    editDoc: (id, x) => { setImportEdit({ id, label: x.label, doc: x.doc }); ta.value = x.doc; sync(); ta.focus(); ta.scrollIntoView({ behavior: 'smooth', block: 'center' }); },
     // the fallback when the model couldn't do the import: the same files, appended as they are (still a proposal)
     appendAsIs: () => {
       if (impLast) return sendImp(true, impLast);
@@ -5736,25 +6406,106 @@ async function viewLearnings(repo) {
   asksPanel(repo, my, reloadRules);
 }
 
+// The history of a learnings document (a repository's rules, or the team's with o.team): every change, newest first,
+// with when, who, where it came from, its pull requests and its added and removed lines. An admin restores any
+// version (a new version: nothing is deleted) or undoes the newest change. Pages come with "Show older".
+async function ruleHistory(box, o) {
+  if (!box) return;
+  let vs, next;
+  try { ({ versions: vs, next_cursor: next } = await api(`${o.url}/versions`, { quiet: true })); } catch { return; }
+  if (o.my !== NAV || !box.isConnected) return;
+  const prs = (v) => (v.prs || []).map((n) => (o.repo ? ` <a href="https://github.com/${esc(o.repo)}/pull/${n}" target="_blank" rel="noopener noreferrer">#${n}</a>` : ` #${n}`)).join('');
+  const item = (v, i) => `<li class="lv" data-v="${v.id}"><div><b>${esc(v.note || v.source_label)}</b>${v.auto ? ' <span class="pill">Applied automatically</span>' : ''}${v.undone ? ' <span class="pill">Undone</span>' : ''}</div>
+    <p class="sub">${esc(v.source_label)} · ${esc(v.by)} · ${agoHTML(v.at)}${prs(v)}</p>
+    <details data-diff><summary>Changes</summary>${v.whole ? (v.before === v.after ? '<p class="muted">No change.</p>' : '') : '<p class="muted">Saved before prism kept whole versions: only the rules before it are known.</p>'}</details>
+    ${o.admin ? `<div class="row">${i === 0 && !v.undone && v.source !== 'restore' ? '<button class="btn quiet sm" type="button" data-undo>Undo</button>' : ''}${v.whole && i > 0 ? '<button class="btn quiet sm" type="button" data-restore>Restore this version</button>' : ''}</div>` : ''}</li>`;
+  const moreBtn = () => (next ? '<li class="older-row"><button class="btn quiet sm" type="button" data-vmore>Show older changes</button></li>' : '');
+  const title = () => `History · ${num(vs.length)}${next ? '+' : ''} ${vs.length === 1 && !next ? 'change' : 'changes'}`;
+  box.innerHTML = vs.length ? `<details class="lvers"><summary>${title()}</summary><ul>${vs.map(item).join('')}${moreBtn()}</ul></details>` : '';
+  // a version's line diff is worked out when its Changes is first opened: a closed History costs no diffs. The box is
+  // drawn again on every reload: one listener per box, reading the list it shows now (box._vs)
+  box._vs = vs;
+  if (!box._diffs) {
+    box._diffs = true;
+    box.addEventListener('toggle', (e) => {
+      const d = e.target;
+      if (!d.matches?.('details[data-diff]') || !d.open || d.dataset.done) return;
+      d.dataset.done = '1';
+      const v = (box._vs || []).find((x) => String(x.id) === d.closest('li')?.dataset.v);
+      if (v?.whole && v.before !== v.after) d.insertAdjacentHTML('beforeend', diffHTML(v.before, v.after));
+    }, true);
+  }
+  const wire = () => {
+    const b = $('[data-vmore]', box);
+    if (b) b.onclick = async () => {
+      let d;
+      try { d = await busy(b, 'Loading older…', api(`${o.url}/versions?before=${enc(next)}`)); } catch (x) { toast(x.message, true); return; }
+      const at = vs.length;
+      vs = vs.concat(d.versions); next = d.next_cursor; box._vs = vs;
+      b.closest('li').outerHTML = d.versions.map((v, i) => item(v, at + i)).join('') + moreBtn();
+      $('summary', box).innerHTML = title();
+      wire();
+      ($('[data-vmore]', box) || $('summary', box))?.focus();
+    };
+    $$('[data-undo], [data-restore]', box).forEach((u) => (u.onclick = async () => {
+      const v = vs.find((x) => String(x.id) === u.closest('li').dataset.v), undo = u.hasAttribute('data-undo');
+      const ok = await confirmDlg(undo
+        ? { title: `Undo “${v.note || v.source_label}”?`, text: `${o.team ? 'The team’s learnings go' : 'The rules go'} back to how they were before it. It is saved as a new change, so you can restore it again.`, action: 'Undo' }
+        : { title: 'Restore this version?', text: `${o.team ? 'The team’s learnings become' : 'The rules become'} what they were after this change. Changes made since are replaced, and kept in the history.`, action: 'Restore' });
+      if (!ok) return;
+      try {
+        await busy(u, 'Restoring…', api(`${o.url}/restore`, { method: 'POST', body: undo ? { version: v.id } : { id: v.id, to: 'after' } }));
+        toast('Restored');
+        await o.done?.();
+      } catch (x) { toast(x.message, true); }
+    }));
+  };
+  wire();
+}
+// The team's "Apply learnings automatically" switches, on the Learnings page.
+async function teamAuto(box, admin) {
+  if (!box) return;
+  let a;
+  try { a = await api('/api/learnings/team/auto', { quiet: true }); } catch { return; }
+  if (!box.isConnected) return;
+  const ro = admin ? '' : ' disabled';
+  box.innerHTML = `<label class="chk"><input type="checkbox" data-ta="on"${a.on ? ' checked' : ''}${ro}><span>Apply learnings automatically</span></label>
+    <p class="hint">Suggestions that change the team’s learnings (“Share learnings across repos”) are applied when they are made, and shown in the learnings chat with Undo.</p>
+    <label class="chk"><input type="checkbox" data-ta="all"${a.all ? ' checked' : ''}${ro}><span>Also apply security, data and changes to people’s own rules</span></label>
+    <p class="hint">Needs the switch above. Off: those still wait for an admin.</p>`;
+  if (admin) $$('[data-ta]', box).forEach((c) => (c.onchange = async () => {
+    const body = { on: $('[data-ta="on"]', box).checked, all: $('[data-ta="all"]', box).checked };
+    try { await api('/api/learnings/team/auto', { method: 'PUT', body }); toast('Saved'); } catch (x) { toast(x.message, true); c.checked = !c.checked; }
+  }));
+}
+
 // The learnings chat, in the chat dock beside the Learnings page: tell prism what it missed, ask about a rule, have it
 // tidy them. Its answer shows what it read and thought; proposed rule changes wait for an admin, who can untick or
 // reword each before applying them. An import from file is answered here too, as a proposal with its line diff.
 const LC_STARTERS = [{ label: 'Report something prism missed', fill: 'In #' }, { label: 'Find rules that overlap or contradict' }, { label: 'Explain these rules in plain words' }];
-const LC_OP = { add: 'Add', edit: 'Edit', remove: 'Remove' };
+const LC_OP = { add: 'Add', edit: 'Edit', remove: 'Remove', repoint: 'Repoint link', unlink: 'Remove link', role: 'Repository summary', catalog: 'Security helper',
+  'explain-contract': 'Link contract', 'explain-stale': 'Stop reading link', 'explain-link': 'New link', 'explain-rule': 'Cross-repo rule', share_move: 'Move to team learnings', share_conflict: 'Conflicting learnings' };
 // An import's proposal (learnimport.go): what happened to each part of the files, then the rules as a line diff.
 const IMP_KIND = [['conflict', 'Conflicts with a current rule: you decide'], ['removed', 'Removed'], ['added', 'Added'], ['merged', 'Merged into a current rule'], ['appended', 'Appended as is'], ['duplicate', 'Skipped: already a rule'], ['not_rule', 'Skipped: not a review rule'], ['refused', 'Not done']];
 function lineDiff(a, b) {
-  const A = a ? a.replace(/\n$/, '').split('\n') : [], B = b ? b.replace(/\n$/, '').split('\n') : [], n = A.length, m = B.length, W = m + 1;
+  const AA = a ? a.replace(/\n$/, '').split('\n') : [], BB = b ? b.replace(/\n$/, '').split('\n') : [];
+  // the lines both share at the start and the end are left out of the table: a small edit to a long document costs
+  // about the size of the edit
+  let pre = 0, suf = 0;
+  while (pre < AA.length && pre < BB.length && AA[pre] === BB[pre]) pre++;
+  while (suf < AA.length - pre && suf < BB.length - pre && AA[AA.length - 1 - suf] === BB[BB.length - 1 - suf]) suf++;
+  const A = AA.slice(pre, AA.length - suf), B = BB.slice(pre, BB.length - suf), n = A.length, m = B.length, W = m + 1;
   if (n * m > 4e6) return null;
   const L = new Uint32Array((n + 1) * W);
   for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i * W + j] = A[i] === B[j] ? L[(i + 1) * W + j + 1] + 1 : Math.max(L[(i + 1) * W + j], L[i * W + j + 1]);
-  const out = [];
+  const out = AA.slice(0, pre).map((t) => [' ', t]);
   let i = 0, j = 0;
   while (i < n && j < m) {
     if (A[i] === B[j]) { out.push([' ', A[i++]]); j++; } else if (L[(i + 1) * W + j] >= L[i * W + j + 1]) out.push(['-', A[i++]]); else out.push(['+', B[j++]]);
   }
   while (i < n) out.push(['-', A[i++]]);
   while (j < m) out.push(['+', B[j++]]);
+  for (const t of AA.slice(AA.length - suf)) out.push([' ', t]);
   return out;
 }
 function diffHTML(a, b) {
@@ -5790,54 +6541,158 @@ function lcImport(m, p, admin, st) {
     aside: 'Nothing changes until you apply.',
   });
 }
+// Security helpers an admin kept from "Learn security helpers" (dream_security.go): reviews use only these; an admin
+// takes one back and reviews stop using it at once. Every one is listed: a long list stays collapsed.
+const FACT_KIND = { sanitizer: 'Cleans data', sink: 'Risky call', data_class: 'Sensitive data', allow: 'Allowed', not_sensitive: 'Not sensitive' };
+async function secFacts(repo, my) {
+  const box = $('#lsec');
+  let c;
+  try { c = await api(`/api/dream/${repoPath(repo)}/catalog`, { quiet: true }); } catch { return; }
+  const me = await ME_P, ME_ADMIN = me.error ? true : !!me.admin; // as viewLearnings decides it (its own is out of reach here)
+  if (my !== NAV || !box?.isConnected) return;
+  const kept = (c.confirmed || []).filter((f) => f.status !== 'removed');
+  box.hidden = !kept.length;
+  if (!kept.length) return;
+  const where = (f) => (f.evidence?.[0] ? ` <span class="mono muted">${esc(f.evidence[0].path)}:${f.evidence[0].line}</span>` : '');
+  box.innerHTML = `<details${kept.length <= 10 ? ' open' : ''}><summary>Security helpers prism learned · ${num(kept.length)}</summary>
+    <p class="help">Kept by an admin from “Learn security helpers”. Reviews use them when they follow data to risky calls.</p>
+    <ul class="lvers">${kept.map((f) => `<li><span class="pill">${esc(FACT_KIND[f.kind] || cap(f.kind))}</span> <span class="mono">${esc(f.name)}</span>${f.object ? ` → <span class="mono">${esc(f.object)}</span>` : ''}${where(f)}${f.attrs?.note ? ` <span class="muted">· ${esc(f.attrs.note)}</span>` : ''}${ME_ADMIN ? ` <button class="btn quiet sm" type="button" data-fact="${esc(f.id)}">Take back</button>` : ''}</li>`).join('')}</ul></details>`;
+  $$('[data-fact]', box).forEach((b) => (b.onclick = async () => {
+    if (!(await confirmDlg({ title: 'Take this back?', text: 'Reviews stop using it at once. prism won’t suggest it again.', action: 'Take back' }))) return;
+    try { await busy(b, 'Taking back…', api(`/api/dream/${repoPath(repo)}/catalog/${enc(b.dataset.fact)}/remove`, { method: 'POST' })); toast('Taken back'); secFacts(repo, my); }
+    catch (x) { toast(x.message, true); }
+  }));
+}
+
+// Nightly dreaming's message (dream_passes.go): every item is kept (as written, or reworded) or discarded on its own.
+// Open items come a page at a time ("Show more"); decided ones fold away below them.
+const DREAM_NAMES = { links: 'Check repo links', summaries: 'Refresh repo summaries', retire: 'Retire outdated learnings', tidy: 'Clean up learnings', explain: 'Explain repo links', habits: 'Learn new team habits', security: 'Learn security helpers', share: 'Share learnings across repos' };
+const DREAM_ITEMS = 20;
+function lcDreamItems(m, p, admin, st) {
+  const k = String(m.id), all = (p.changes || []).map((c, i) => [c, i]);
+  const open = all.filter(([c]) => !c.status || c.status === 'pending'), done = all.filter(([c]) => c.status && c.status !== 'pending');
+  const shown = st.drafts.get(`${k}:page`) || DREAM_ITEMS, rw = (i) => st.drafts.has(`${k}:${i}`);
+  const item = ([c, i]) => `<div class="lc-ch ${esc(c.op)}"><div>
+      <span class="cc-op ${esc(c.op)}">${esc(LC_OP[c.op] || cap(c.op))}</span>${c.pass ? ` <span class="pill">${esc(DREAM_NAMES[c.pass] || c.pass)}</span>` : ''}
+      ${c.old ? `<p class="lc-old">${esc(c.old)}</p>` : ''}
+      ${c.op === 'remove' ? '' : rw(i) ? `<textarea rows="2" data-t="${i}" aria-label="Reworded">${esc(st.drafts.get(`${k}:${i}`))}</textarea>` : `<p>${esc(c.text)}</p>`}
+      ${c.why ? `<p class="help">${inline(esc(c.why), false)}</p>` : ''}${(c.proof || []).length ? `<p>${dreamProof(c.proof)}</p>` : ''}
+      ${admin ? `<div class="cc-a"><button class="btn primary sm" type="button" data-keep="${i}">${rw(i) ? 'Keep reworded' : 'Keep'}</button>${c.op === 'remove' || rw(i) ? '' : `<button class="btn quiet sm" type="button" data-rw="${i}">Reword</button>`}<button class="btn quiet sm" type="button" data-drop="${i}">Discard</button></div>` : ''}</div></div>`;
+  const decided = ([c]) => `<li><span class="cc-op ${esc(c.op)}">${esc(LC_OP[c.op] || cap(c.op))}</span> ${esc(c.op === 'remove' ? c.old : c.text)} <span class="muted">· ${c.status === 'kept' ? 'kept' : c.status === 'undone' ? 'kept, then undone' : 'discarded'}${c.by ? ` by ${esc(c.by)}` : ''}${c.at ? ` · ${agoHTML(c.at)}` : ''}</span></li>`;
+  return chatCard({
+    k, label: 'Nightly dreaming', op: 'Dreaming', opCls: 'edit', target: plural(all.length, 'item'), done: !open.length,
+    waiting: open.length ? `${open.length} waiting for ${admin ? 'you' : 'an admin'}` : '',
+    status: (open.length ? '' : chatDone(p, '', m.auto ? 'Applied automatically' : p.status === 'applied' ? `Kept ${plural((p.kept || []).length, 'item')}` : 'Discarded')) + lcAuto(m, admin),
+    body: `${open.slice(0, shown).map(item).join('')}${open.length > shown ? `<button class="btn quiet sm" type="button" data-dpage>Show more (${num(open.length - shown)} left)</button>` : ''}
+      ${done.length ? `<details class="lc-kept"><summary>Decided · ${num(done.length)}</summary><ul>${done.map(decided).join('')}</ul></details>` : ''}`,
+    note: admin ? '' : 'An admin keeps or discards each one.', err: st.errs.get(k),
+    actions: admin && open.length ? [['discard', `Discard the ${open.length === 1 ? 'open one' : `${open.length} open`}`]] : [], aside: 'Nothing changes until you keep it.',
+  });
+}
+// the pull requests a proposal's rules will name ("from #12"), each to what it taught
+const lcFrom = (p) => { const rs = prRefsOf(p.from); return rs.length ? `<p class="help">From ${prRefsHTML(rs, rs[0].repo)}</p>` : ''; };
+// lcAuto is a proposal applied automatically ("Apply learnings automatically"): Undo puts the rules back as they were
+// before it; one that couldn't be applied says why and waits like any other.
+function lcAuto(m, admin) {
+  const a = m.auto;
+  if (!a) return '';
+  if (a.failed && m.proposal?.status === 'pending') return `<p class="help warn">Couldn’t apply this automatically (${esc(a.failed)}): it waits for ${admin ? 'you' : 'an admin'}.</p>`;
+  if (a.undone) return `<p class="cc-st muted">Undone${a.undone_by ? ` by ${esc(a.undone_by)}` : ''} · ${agoHTML(a.undone)}</p>`;
+  return admin ? `<div class="cc-a"><button class="btn quiet sm" type="button" data-undo-auto>Undo</button><span class="muted">Puts the rules back as they were before this change.</span></div>` : '';
+}
 function lcProposal(m, admin, st) {
   const p = m.proposal;
   if (!p) return '';
   if (p.import) return lcImport(m, p, admin, st);
+  if (p.per_item) return lcDreamItems(m, p, admin, st);
+  if (m.auto && p.status === 'applied') {
+    const kept = p.kept || [];
+    return chatCard({
+      k: String(m.id), label: 'Applied automatically', op: 'Rules', opCls: 'edit', target: plural(kept.length, 'change'), done: true,
+      status: chatDone(p, '', `Applied automatically${p.eval_case ? ' with a regression case' : ''}`) + lcAuto(m, admin),
+      body: `<ul class="lc-kept">${kept.map((c) => `<li><span class="cc-op ${esc(c.op)}">${LC_OP[c.op]}</span> ${esc(c.op === 'remove' ? c.old : c.text)}</li>`).join('')}</ul>`,
+    });
+  }
   const g = p.regression, where = g ? `${g.path}:${g.start_line && g.start_line < g.end_line ? `${g.start_line}-` : ''}${g.end_line}` : '';
-  const k = String(m.id), n = p.changes.length + (g ? 1 : 0);
+  const k = String(m.id), n = (p.changes || []).length + (g ? 1 : 0);
   if (p.status !== 'pending') {
     const kept = p.kept || [];
     return chatCard({
       k, label: 'Proposed rule changes', op: 'Rules', opCls: 'edit', target: plural(n, 'proposed change'), done: true,
       status: chatDone(p, '', p.status === 'applied' ? `Applied${kept.length ? ` ${plural(kept.length, 'change')}` : ''}${p.eval_case ? ' and a regression case' : ''}` : 'Discarded'),
-      body: kept.length ? `<ul class="lc-kept">${kept.map((c) => `<li><span class="cc-op ${esc(c.op)}">${LC_OP[c.op]}</span> ${esc(c.op === 'remove' ? c.old : c.text)}</li>`).join('')}</ul>` : '',
+      body: lcFrom(p) + (kept.length ? `<ul class="lc-kept">${kept.map((c) => `<li><span class="cc-op ${esc(c.op)}">${LC_OP[c.op]}</span> ${esc(c.op === 'remove' ? c.old : c.text)}</li>`).join('')}</ul>` : ''),
     });
   }
   const ro = admin ? '' : ' disabled';
   return chatCard({
     k, label: 'Proposed rule changes', op: 'Rules', opCls: 'edit', target: plural(n, 'proposed change'), waiting: `Waiting for ${admin ? 'you' : 'an admin'}`,
-    body: `${p.changes.map((c, i) => `<div class="lc-ch ${esc(c.op)}"><label class="chk"><input type="checkbox" data-i="${i}" checked${ro}><span class="sr">Keep this change</span></label><div>
+    body: `${lcFrom(p)}${(p.changes || []).map((c, i) => `<div class="lc-ch ${esc(c.op)}"><label class="chk"><input type="checkbox" data-i="${i}" checked${ro}><span class="sr">Keep this change</span></label><div>
       <span class="cc-op ${esc(c.op)}">${LC_OP[c.op]}</span>${c.old ? `<p class="lc-old">${esc(c.old)}</p>` : ''}
       ${c.op === 'remove' ? '' : `<textarea rows="2" data-t="${i}" aria-label="Rule"${admin ? '' : ' readonly'}>${esc(st.drafts.get(`${k}:${i}`) ?? c.text)}</textarea>`}
-      ${c.why ? `<p class="help">${inline(esc(c.why))}</p>` : ''}</div></div>`).join('')}
+      ${c.why ? `<p class="help">${inline(esc(c.why), false)}</p>` : ''}</div></div>`).join('')}
     ${g ? `<label class="chk lc-eval"><input type="checkbox" data-eval checked${ro}><span>Add a regression case: replaying prism’s review of #${g.pr} must find something at <span class="mono">${esc(where)}</span></span></label>` : ''}`,
-    note: admin ? '' : 'An admin reviews and applies these.', err: st.errs.get(k),
+    note: (admin ? '' : 'An admin reviews and applies these.') + lcAuto(m, admin), err: st.errs.get(k),
     actions: admin ? [['apply', 'Apply', 'primary'], ['discard', 'Discard']] : [], aside: 'Nothing changes until you apply.',
   });
 }
 function lcMsg(m, admin, st) {
   if (m.role === 'user') return chatMsg(m);
-  const from = m.source === 'merged' ? ` · <span class="pill">From merged #${m.pr}</span>` : m.source === 'reply' ? ` · <span class="pill">From a reply on #${m.pr}</span>` : m.source === 'repochat' ? ' · <span class="pill">From the repository chat</span>' : m.source === 'import' ? ` · <span class="pill">${esc(`Imported from ${(m.files || []).join(', ')}`)}</span>` : '';
+  const from = m.source === 'dream' ? ' · <span class="pill">Nightly dreaming</span>' : m.source === 'merged' ? ` · <span class="pill">From merged #${m.pr}</span>` : m.source === 'reply' ? ` · <span class="pill">From a reply on #${m.pr}</span>` : m.source === 'repochat' ? ' · <span class="pill">From the repository chat</span>' : m.source === 'ask' ? ` · <span class="pill">Asked on #${m.pr}</span>` : m.source === 'import' ? ` · <span class="pill">${esc(`Imported from ${(m.files || []).join(', ')}`)}</span>` : '';
   const asIs = m.error && m.source === 'import' && admin ? '<div class="cc-a"><button class="btn sm" type="button" data-asis>Append as is</button><span class="muted">Adds the files’ text under “Imported from” headings, as a proposal you confirm.</span></div>' : '';
   const prop = lcProposal(m, admin, st);
   return prismMsg(m, asIs + (prop ? `<div class="cc-ps">${prop}</div>` : ''), from);
+}
+// keptChange is one kept change of a proposal for the confirm route: its index, and its text only when the admin
+// edited it (compared as the server cleans it, whitespace folded). The server has the proposal's text; sending it
+// back made big requests that a firewall in front of prism could refuse (a WAF's body-size or code-in-body rules).
+const foldWS = (t) => String(t ?? '').trim().split(/\s+/).filter(Boolean).join(' ');
+function keptChange(el, p, i) {
+  const t = $(`[data-t="${i}"]`, el);
+  return t && foldWS(t.value) !== foldWS(p.changes[i]?.text) ? { i, text: t.value } : { i };
 }
 // learnChatSpec is the repository's learnings chat for the dock. reloadRules reads the rules again after an apply;
 // hooks.editDoc puts an import's document in the editor, hooks.appendAsIs imports the same files as they are.
 function learnChatSpec(repo, admin, reloadRules, hooks = {}) {
   return {
-    key: `learn:${repo.toLowerCase()}`, title: `Learnings chat · ${repo}`, reads: 'reads the rules, and the code and pull requests you name', url: `/api/learnings/${repoPath(repo)}/chat`,
-    intro: `Tell prism what a review missed and in which pull request, paste a reviewer’s comment, ask why a rule exists or ask it to tidy the rules. It reads the code, shows what it’s thinking and proposes changes. Nothing changes until ${admin ? 'you apply them' : 'an admin applies them'}. When a pull request merges, prism also posts here the points from resolved review threads that its review missed.`,
+    key: `learn:${repo.toLowerCase()}`, thread: `repo:${repo.toLowerCase()}`, title: `Learnings chat · ${repo}`, reads: 'reads the rules, and the code and pull requests you name', url: `/api/learnings/${repoPath(repo)}/chat`,
+    intro: `Tell prism what a review missed and in which pull request, paste a reviewer’s comment, ask why a rule exists or ask it to tidy the rules. It reads the code, shows what it’s thinking and proposes changes. Nothing changes until ${admin ? 'you apply them' : 'an admin applies them'}, unless “Apply learnings automatically” is on for this repository. When a pull request merges, prism also posts here the points from resolved review threads that its review missed.`,
     canSend: true, attach: true, placeholder: 'What did prism miss? e.g. “In #42, deleting a missing user still said ok”', starters: LC_STARTERS,
     empty: 'No conversation yet. Start with one of these, or write your own.',
-    sig: (m) => `${m.id}:${m.proposal?.status || ''}${m.proposal?.import?.undone ? ':u' : ''}`,
+    sig: (m) => `${m.id}:${m.proposal?.status || ''}${m.proposal?.import?.undone ? ':u' : ''}${m.auto?.undone ? ':x' : ''}${m.proposal?.per_item ? `:${(m.proposal.changes || []).map((c) => c.status || '').join('')}` : ''}`,
     msg: (m, ctx) => lcMsg(m, admin, ctx.st),
     wire: (log, ctx) => {
       $$('[data-asis]', log).forEach((b) => (b.onclick = () => hooks.appendAsIs?.()));
       $$('.cc', log).forEach((el) => {
         const k = el.dataset.k, p = ctx.propOf(k), btn = $('[data-a="apply"]', el), isImp = !!p?.import;
+        const undo = $('[data-undo-auto]', el);
+        if (undo) undo.onclick = async () => {
+          if (!(await confirmDlg({ title: 'Undo this change?', text: 'Only this change is taken back: the rules it added go and the rules it removed come back. Changes made since stay.', action: 'Undo' }))) return;
+          try { await busy(undo, 'Undoing…', api(`/api/learnings/${repoPath(repo)}/chat/${enc(k)}/undo`, { method: 'POST' })); toast('Undone'); await reloadRules(); }
+          catch (x) { toast(x.message, true); return; }
+          ctx.reload({ id: k, focus: k });
+        };
         if (p?.status !== 'pending') return;
+        if (p.per_item) { // nightly dreaming: one item at a time
+          const decide = async (b, body, label, kept) => {
+            ctx.st.errs.delete(k);
+            const end = busyFor(b, label, { lock: $$('button', el) });
+            try {
+              await api(`/api/learnings/${repoPath(repo)}/chat/${enc(k)}`, { method: 'POST', body }).finally(end);
+              toast(kept ? 'Kept: the next review follows it' : 'Discarded');
+              if (kept) await reloadRules();
+            } catch (x) { ctx.st.errs.set(k, x.message); ctx.render({ focus: k }); return; }
+            ctx.reload({ id: k, focus: k });
+          };
+          $$('[data-keep]', el).forEach((b) => (b.onclick = () => { const i = +b.dataset.keep; decide(b, { action: 'apply', changes: [keptChange(el, p, i)] }, 'Keeping…', true); }));
+          $$('[data-drop]', el).forEach((b) => (b.onclick = () => decide(b, { action: 'apply', changes: [{ i: +b.dataset.drop, discard: true }] }, 'Discarding…', false)));
+          $$('[data-rw]', el).forEach((b) => (b.onclick = () => { const i = +b.dataset.rw; ctx.st.drafts.set(`${k}:${i}`, p.changes[i].text || ''); ctx.render({ focus: k }); }));
+          $$('textarea', el).forEach((t) => (t.oninput = () => ctx.st.drafts.set(`${k}:${t.dataset.t}`, t.value)));
+          const more = $('[data-dpage]', el);
+          if (more) more.onclick = () => { ctx.st.drafts.set(`${k}:page`, (ctx.st.drafts.get(`${k}:page`) || DREAM_ITEMS) + DREAM_ITEMS); ctx.render({ focus: k }); };
+          const all = $('[data-a="discard"]', el);
+          if (all) all.onclick = () => decide(all, { action: 'discard' }, 'Discarding…', false);
+          return;
+        }
         const count = () => { if (isImp) return; const n = $$('[data-i]', el).filter((c) => c.checked).length + ($('[data-eval]', el)?.checked ? 1 : 0); if (btn) { btn.disabled = !n; btn.textContent = n ? `Apply ${plural(n, 'change')}` : 'Apply'; } };
         $$('input[type=checkbox]', el).forEach((c) => (c.onchange = count));
         $$('textarea', el).forEach((t) => { const fit = () => { t.style.height = 'auto'; t.style.height = `${t.scrollHeight + 2}px`; }; fit(); t.oninput = () => { fit(); ctx.st.drafts.set(`${k}:${t.dataset.t}`, t.value); }; });
@@ -5846,7 +6701,7 @@ function learnChatSpec(repo, admin, reloadRules, hooks = {}) {
           const action = b.dataset.a, body = { action };
           if (action === 'edit') { hooks.editDoc?.(k, p.import); return; }
           if (action === 'apply' && !isImp) {
-            body.changes = $$('[data-i]', el).filter((c) => c.checked).map((c) => ({ i: +c.dataset.i, text: $(`[data-t="${c.dataset.i}"]`, el)?.value || '' }));
+            body.changes = $$('[data-i]', el).filter((c) => c.checked).map((c) => keptChange(el, p, +c.dataset.i));
             body.eval = !!$('[data-eval]', el)?.checked;
           }
           ctx.st.errs.delete(k);
@@ -5864,47 +6719,73 @@ function learnChatSpec(repo, admin, reloadRules, hooks = {}) {
   };
 }
 
-// Dreaming on the Learnings page: the last night's report, a preview an admin can apply or discard, and undo.
+// Dreaming's report, shared by Settings → Dreaming and the Learnings page: one switch's section (what it did, with
+// the proof Go checked, what Go refused, what it cost). Long lists show a page and "Show all": nothing is cut.
+const DREAM_TRIG = { nightly: 'at night', merge: 'on merge', admin: 'run now' }, DREAM_PAGE = 10;
+const dreamProof = (ps) => (ps || []).map((x) => `<span class="pill mono dproof">${esc(x)}</span>`).join(' ');
+const dreamCounts = (c) => Object.entries(c || {}).map(([k, n]) => `<span class="pill">${esc(k)} ${num(n)}</span>`).join(' ');
+function dreamSecHTML(s) {
+  if (!s) return '<p class="muted">Not run yet.</p>';
+  const items = s.items || [], refused = s.refused || [];
+  return `<p class="dsec-h muted">${agoHTML(s.at)} · ${esc(DREAM_TRIG[s.trigger] || s.trigger)}${s.dry ? ' · preview, nothing changed' : ''}${s.by && s.trigger !== 'nightly' ? ` · ${esc(s.by)}` : ''} · ≈ $${(s.cost_usd || 0).toFixed(2)}${s.undone ? ` · undone ${agoHTML(s.undone)}` : ''}</p>
+    ${s.summary ? `<p>${esc(s.summary)}</p>` : ''}${s.error ? `<p class="err">${esc(s.error)}</p>` : ''}${s.carried ? `<p class="hint">Stopped early: ${esc(s.carried)}.</p>` : ''}
+    ${Object.keys(s.counts || {}).length ? `<p class="dcounts">${dreamCounts(s.counts)}</p>` : ''}
+    ${items.length ? `<ul class="dops">${items.map((x, i) => `<li${i >= DREAM_PAGE ? ' hidden' : ''}><span class="pill">${esc(x.kind)}</span> ${esc(x.text)} ${dreamProof(x.proof)}</li>`).join('')}</ul>${items.length > DREAM_PAGE ? `<button class="btn quiet sm" type="button" data-dmore>Show all ${num(items.length)}</button>` : ''}` : ''}
+    ${refused.length ? `<details><summary>Refused by prism’s checks · ${num(refused.length)}</summary><ul class="dops">${refused.map((r) => `<li class="muted">${esc(r.what)}<br><span class="sub">${esc(r.why)}</span></li>`).join('')}</ul></details>` : ''}`;
+}
+const wireDreamMore = (box) => $$('[data-dmore]', box).forEach((b) => (b.onclick = () => { $$('li[hidden]', b.previousElementSibling).forEach((l) => (l.hidden = false)); b.remove(); }));
+
+// Dreaming on the Learnings page: each switch's last run for this repository, what ran on merges since the night,
+// tidy's preview an admin can apply or discard, Run now per switch, and Undo, which names what it restores.
 async function dreamPanel(repo, my, reload) {
   const box = $('#ldream'), me = await ME_P;
   if (!box) return;
   let d;
   try { d = await api(`/api/dream/${repoPath(repo)}`, { quiet: true }); } catch { return; } // the panel appears when it has something to show
-  // undo restores the newest backup: offer it here only while that backup is the dream's (not an import made since)
-  const vs = (await api(`/api/learnings/${repoPath(repo)}/versions?limit=1`, { quiet: true }).catch(() => null))?.versions || [], dreamLast = !vs.length || vs[0].note === 'Dreaming' || !vs[0].note;
+  // Undo restores the newest backup, whatever made it: the button says which (dreaming or an import)
+  const vs = (await api(`/api/learnings/${repoPath(repo)}/versions?limit=1`, { quiet: true }).catch(() => null))?.versions || [];
   if (my !== NAV) return;
-  const rep = d.pending || d.last;
-  if (!rep && !me.admin) return;
+  const note = vs[0]?.note || '', undo = note.startsWith('Dreaming') ? 'dreaming' : note.startsWith('Imported from') ? 'import' : '';
+  const ps = (d.passes || []).filter((p) => p.per_repo), since = d.since_night || [], pend = d.pending;
+  if (!ps.some((p) => p.section) && !pend && !since.length && !me.admin) return;
   const opLine = (o) => `<li class="${o.applied ? '' : 'muted'}"><b>${esc(o.op)}</b> ${esc((o.ids || []).join(', '))} ${o.text ? `→ “${esc(o.text)}”` : ''}<br><span class="sub">${esc(o.reason || '')}${o.rejected ? ` · <b>refused:</b> ${esc(o.rejected)}` : ''}</span></li>`;
-  const changed = rep ? (rep.ops || []).filter((o) => o.op !== 'KEEP') : [];
+  const changed = pend ? (pend.ops || []).filter((o) => o.op !== 'KEEP') : [];
   box.hidden = false;
   box.innerHTML = `<h3>Dreaming</h3>
-    <p class="help">Overnight, prism merges duplicate rules, sharpens ones reviewers keep missing, marks contradictions and retires rules the team's decisions go against. It proposes changes; strict checks decide what is applied, and retired rules move to an archive.</p>
-    ${rep ? `<p>${d.pending ? '<b>Proposal, not applied yet.</b> ' : rep.applied ? `Last applied ${agoHTML(rep.at)}. ` : `Last run ${agoHTML(rep.at)}. `}${esc(rep.rejected ? `Refused: ${rep.rejected}.` : rep.summary || '')}</p>
-      ${changed.length ? `<details${d.pending ? ' open' : ''}><summary>${num(changed.length)} proposed ${changed.length === 1 ? 'change' : 'changes'} · ${num(rep.evidence)} decisions considered</summary><ul class="dops">${changed.map(opLine).join('')}</ul></details>` : ''}
-      ${d.pending ? `<details open><summary>Rules after this change</summary><pre class="adm-pre">${esc(rep.after)}</pre></details>` : ''}` : '<p class="muted">Not run for this repository yet.</p>'}
-    ${me.admin ? `<div class="row">${d.pending ? '<button class="btn primary sm" data-d="apply">Apply</button><button class="btn quiet sm" data-d="discard">Discard</button>' : '<button class="btn sm" data-d="preview">Preview a dream now</button>'}${rep?.applied && dreamLast ? '<button class="btn quiet sm" data-d="restore">Undo last dream</button>' : ''}</div>` : ''}`;
-  $$('[data-d]', box).forEach((b) => b.onclick = async () => {
-    const a = b.dataset.d;
-    if (a === 'restore' && !(await confirmDlg({ title: 'Undo the last dream?', text: 'The rules go back to how they were before it. Edits made since are lost.', action: 'Undo' }))) return;
-    // a preview is a model run of a minute or two: a strip under the buttons shows it working, with the time so far
+    <p class="help">Each night prism runs the dreaming switches that are on for this repository (Settings → Dreaming). It changes only what its checks prove; changes to a rule a person wrote, or about security, wait for an admin in the learnings chat.</p>
+    ${pend ? `<div class="dsec"><p><b>Clean up learnings: a preview, not applied yet.</b> ${esc(pend.rejected ? `Refused: ${pend.rejected}.` : pend.summary || '')}</p>
+      ${changed.length ? `<details open><summary>${plural(changed.length, 'proposed change')} · ${num(pend.evidence)} decisions considered</summary><ul class="dops">${changed.map(opLine).join('')}</ul></details>` : ''}
+      <details><summary>Rules after this change</summary><pre class="adm-pre">${esc(pend.after)}</pre></details>
+      ${me.admin ? '<div class="row"><button class="btn primary sm" data-d="apply">Apply</button><button class="btn quiet sm" data-d="discard">Discard</button></div>' : ''}</div>` : ''}
+    <div class="dpass-list">${ps.map((p) => `<details class="dpass" data-k="${esc(p.key)}"><summary><b>${esc(p.name)}</b>${p.on ? '' : ' <span class="pill">Off</span>'} <span class="muted">· ${p.section ? `${agoHTML(p.section.at)}${(p.section.items || []).length ? ` · ${plural(p.section.items.length, 'item')}` : ''}${p.section.error ? ' · failed' : ''}` : 'not run yet'}</span></summary>
+      ${dreamSecHTML(p.section)}
+      ${p.key === 'tidy' && p.section?.tidy && (p.section.tidy.ops || []).some((o) => o.op !== 'KEEP') ? `<details><summary>Operations</summary><ul class="dops">${p.section.tidy.ops.filter((o) => o.op !== 'KEEP').map(opLine).join('')}</ul></details>` : ''}
+      ${me.admin ? `<div class="row"><button class="btn sm" type="button" data-run="${esc(p.key)}">${ICON.play}<span>Run now</span></button>${p.key === 'tidy' && !pend ? '<button class="btn quiet sm" type="button" data-d="preview">Preview</button>' : ''}</div>` : ''}</details>`).join('')}</div>
+    ${since.length ? `<details class="dpass"><summary><b>Since last night</b> <span class="muted">· ${plural(since.length, 'run')} on merge</span></summary>${since.slice().reverse().map((s) => `<div class="dsec"><b>${esc(s.name)}</b>${dreamSecHTML(s)}</div>`).join('')}</details>` : ''}
+    ${me.admin && undo ? `<div class="row"><button class="btn quiet sm" data-d="restore">Undo ${undo}</button></div>` : ''}`;
+  wireDreamMore(box);
+  const run = async (b, a, body) => {
+    if (a === 'restore' && !(await confirmDlg({ title: `Undo the last ${undo}?`, text: `The rules go back to how they were before “${note}”. Edits made since are lost.`, action: 'Undo' }))) return;
+    // a run is a model call of a minute or two: a strip under the buttons shows it working, with the time so far
     let stop = () => {};
-    if (a === 'preview') { const w = document.createElement('div'); w.className = 'dream-live'; b.closest('.row').after(w); stop = live(w, { title: 'Dreaming', hint: 'usually a minute or two' }); say('Dreaming. This usually takes a minute or two.'); }
+    if (body) { const w = document.createElement('div'); w.className = 'dream-live'; b.closest('.row').after(w); stop = live(w, { title: 'Dreaming', hint: 'usually a minute or two' }); say('Dreaming. This usually takes a minute or two.'); }
     try {
-      await busy(b, { preview: 'Dreaming…', apply: 'Applying…', discard: 'Discarding…', restore: 'Restoring…' }[a], async () => {
-        if (a === 'preview') await api(`/api/dream/${repoPath(repo)}`, { method: 'POST', body: { dry: true } });
-        else await api(`/api/dream/${repoPath(repo)}/${a}`, { method: 'POST' });
-        toast({ apply: 'Applied', discard: 'Discarded', restore: 'Restored', preview: 'Proposal ready' }[a]);
-        if (a === 'apply' || a === 'restore') await refreshing($('#lrules'), reload());
-      }, { lock: $$('[data-d]', box), elapsed: a === 'preview' });
+      await busy(b, { run: 'Running…', preview: 'Dreaming…', apply: 'Applying…', discard: 'Discarding…', restore: 'Restoring…' }[a], async () => {
+        if (body) await api(`/api/dream/${repoPath(repo)}`, { method: 'POST', body });
+        else await api(`/api/dream/${repoPath(repo)}/${a}`, { method: 'POST', ...(a === 'restore' ? { body: { version: vs[0]?.id } } : {}) }); // Undo restores the version it named
+        toast({ run: 'Done', apply: 'Applied', discard: 'Discarded', restore: 'Restored', preview: 'Preview ready' }[a]);
+        if (a !== 'discard' && a !== 'preview') await refreshing($('#lrules'), reload());
+      }, { lock: $$('[data-d], [data-run]', box), elapsed: !!body });
     } catch (x) { toast(x.message, true); }
     stop();
     dreamPanel(repo, my, reload);
-  });
+  };
+  $$('[data-d]', box).forEach((b) => (b.onclick = () => run(b, b.dataset.d, b.dataset.d === 'preview' ? { passes: ['tidy'], dry: true } : null)));
+  $$('[data-run]', box).forEach((b) => (b.onclick = () => run(b, 'run', { passes: [b.dataset.run] })));
 }
 
-// Lessons the PR's people are asked to confirm on GitHub after a merge (asks.go): open questions with what people
-// said so far, and those decided in the last 30 days. Admins can send a held question, skip asking, or decide.
+// Lessons the PR's people are asked to confirm on GitHub, in prism's reply or at the merge (asks.go): open questions
+// with what people said so far, those confirmed that wait for the merge, and those decided in the last 30 days. Admins can send a held question, skip asking, or decide.
 async function asksPanel(repo, my, reload) {
   const box = $('#lasks'), me = await ME_P;
   if (!box) return;
@@ -5915,16 +6796,17 @@ async function asksPanel(repo, my, reload) {
   const admin = !!me.admin;
   const STATE = {
     queued: ['Not sent: posting is held for a person', 'amber'], posting: ['Posting to GitHub…', ''], asking: ['Waiting for an answer', ''],
-    admin: ['Needs your decision', 'red'], confirmed: ['Kept', 'green'], rejected: ['Dropped', ''], skipped: ['Learned without asking', ''],
+    admin: ['Needs your decision', 'red'], waiting: ['Confirmed: used once the PR merges', 'green'], confirmed: ['Kept', 'green'], rejected: ['Dropped', ''], skipped: ['Learned without asking', ''],
   };
   const who = (l) => `<span class="mono">${esc(l)}</span>`;
-  const evLine = (e) => {
+  const evLine = (e, a) => {
     const at = e.at ? ` <span class="muted">· ${agoHTML(e.at)}</span>` : '';
     const link = (t) => (e.url ? `<a href="${esc(e.url)}" target="_blank" rel="noopener">${t}</a>` : t);
     const no = e.eligible ? '' : ` <span class="pill">didn’t count${e.note ? `: ${esc(e.note)}` : ''}</span>`;
     const read = { up: 'keep', down: 'drop', change: 'a correction', pending: 'not read yet', none: 'not about the lesson', unread: 'couldn’t be read' }[e.vote];
     switch (e.kind) {
-      case 'asked': return `<li>${link(esc(e.text || 'Asked on GitHub'))}${e.note ? ` · mentioned ${esc(e.note)}` : ' · nobody mentioned'}${at}</li>`;
+      case 'asked': return `<li>${link(esc(e.text || 'Asked on GitHub'))}${e.note ? ` · mentioned ${esc(e.note)}` : a.early ? '' : ' · nobody mentioned'}${at}</li>`;
+      case 'reworded': return `<li>The lesson changed, so prism asks again: “${esc((e.text || '').slice(0, 300))}”${at}</li>`;
       case 'reaction': return `<li>${e.vote === 'up' ? '👍' : '👎'} by ${who(e.by)}${no}${at}</li>`;
       case 'comment': return `<li>${who(e.by)} ${link('replied')}: “${esc((e.text || '').slice(0, 300))}”${read && e.eligible ? ` <span class="muted">(${read})</span>` : ''}${no}${at}</li>`;
       case 'update': return `<li>${link('prism posted the corrected lesson')}${at}</li>`;
@@ -5935,12 +6817,12 @@ async function asksPanel(repo, my, reload) {
   };
   const votes = (a) => `${a.up.length ? `👍 ${a.up.map(who).join(', ')}` : '👍 —'} · ${a.down.length ? `👎 ${a.down.map(who).join(', ')}` : '👎 —'}${a.ignored ? ` · <span class="muted">${plural(a.ignored, 'answer')} didn’t count</span>` : ''}`;
   const item = (a, open) => {
-    const [label, tone] = STATE[a.state] || [a.state, ''];
+    const [label, tone] = a.state === 'rejected' && (a.outcome === 'closed' || a.outcome === 'gone') ? ['Not learned', ''] : a.state === 'waiting' && a.needs_admin ? ['Confirmed: an admin adds it once the PR merges', 'amber'] : a.state === 'waiting' && a.outcome === 'skipped' ? ['Not asked: used once the PR merges', ''] : a.state === 'asking' && a.before_merge ? ['Asked on the PR, which hasn’t merged yet', ''] : STATE[a.state] || [a.state, ''];
     const left = a.state === 'asking' && a.days_left != null ? ` · ${plural(a.days_left, 'day')} left` : '';
     const btns = !admin ? '' : open ? [a.state === 'queued' && '<button class="btn primary sm" data-a="send">Send now</button>', (a.state === 'queued' || a.state === 'posting') && '<button class="btn quiet sm" data-a="skip" title="Don’t ask on GitHub: learn it as before">Skip asking</button>',
-      '<button class="btn sm" data-a="keep">Keep</button>', '<button class="btn quiet sm" data-a="drop">Drop</button>'].filter(Boolean).join('')
-      : a.state === 'rejected' ? '<button class="btn quiet sm" data-a="keep">Restore</button>' : '';
-    const evs = (a.events || []).map(evLine).filter(Boolean);
+      !(a.state === 'waiting' && a.outcome === 'admin_keep') && '<button class="btn sm" data-a="keep">Keep</button>', '<button class="btn quiet sm" data-a="drop">Drop</button>'].filter(Boolean).join('')
+      : a.state === 'rejected' && !a.never_merged ? '<button class="btn quiet sm" data-a="keep">Restore</button>' : '';
+    const evs = (a.events || []).map((e) => evLine(e, a)).filter(Boolean);
     return `<li class="ask" data-id="${a.id}">
       <p class="ask-l">“${esc(a.lesson)}”${a.original && a.original !== a.lesson ? ` <span class="muted">(was “${esc(a.original)}”)</span>` : ''}</p>
       <p class="ask-m sub"><span class="pill ${tone}">${esc(label)}${esc(left)}</span> <a href="${esc(a.pr_url)}" target="_blank" rel="noopener">#${a.number}${a.pr_title ? ` ${esc(a.pr_title)}` : ''}</a>${a.url ? ` · <a href="${esc(a.update?.url || a.url)}" target="_blank" rel="noopener">${a.top_id ? 'the thread' : `lesson ${a.item} in the conversation`}</a>` : ''}${a.asked?.length ? ` · asked ${a.asked.map(who).join(', ')}` : ''}</p>
@@ -5951,19 +6833,83 @@ async function asksPanel(repo, my, reload) {
   };
   box.hidden = false;
   box.innerHTML = `<h3>Waiting for the PR’s people <span class="muted">${num(d.open.length)}</span></h3>
-    <p class="help">When a pull request merges, prism asks the people on it to confirm what it learned, on GitHub, where the discussion happened: a 👍 keeps a lesson, a 👎 drops it, a reply corrects it. Only people with write access decide${d.ask_days ? `; after ${plural(d.ask_days, 'day')} without an answer ${d.auto_apply ? 'prism applies it' : 'it waits for you here'}` : ''}.${d.held ? ' Posting is held for this repository: send each question when you’re ready.' : ''}${d.listed && !d.ask_lessons ? ' Asking is off for this repository (Settings → Repositories).' : ''}</p>
+    <p class="help">${d.held ? 'Posting is held for this repository, so prism’s replies carry no question: after the merge its questions wait here for you to send. On GitHub' : 'prism asks on GitHub, in its own reply, whether to remember what it learned:'} a 👍 keeps a lesson, a 👎 drops it, a reply corrects it. People who can write to the repository and the pull request’s reviewers can answer. Nothing is used before the pull request merges into the main branch; ${d.held ? 'a question you send is open' : 'what wasn’t asked by then is asked at the merge'}${d.ask_days ? d.held ? ` for ${plural(d.ask_days, 'day')}, then ${d.auto_apply ? 'prism applies the lesson' : 'the lesson waits for you here'}` : `, and ${plural(d.ask_days, 'day')} after the merge without an answer ${d.auto_apply ? 'prism applies it' : 'it waits for you here'}` : ''}.${d.listed && !d.ask_lessons ? ' Asking is off for this repository (Settings → Repositories).' : ''}</p>
     ${d.open.length ? `<ul class="asks">${d.open.map((a) => item(a, true)).join('')}</ul>` : '<p class="muted">Nothing is waiting.</p>'}
     ${d.recent.length ? `<details class="conv"><summary>Decided in the last 30 days · ${num(d.recent.length)}</summary><ul class="asks">${d.recent.map((a) => item(a, false)).join('')}</ul></details>` : ''}`;
   $$('[data-a]', box).forEach((b) => (b.onclick = async () => {
     const li = b.closest('[data-id]'), act = b.dataset.a;
     if (act === 'drop' && !(await confirmDlg({ title: 'Drop this lesson?', text: 'prism won’t learn it. It stays in the history here, where you can restore it.', action: 'Drop' }))) return;
     try {
-      await busy(b, { send: 'Sending…', skip: 'Learning…', keep: 'Keeping…', drop: 'Dropping…' }[act], api(`/api/learnings/${repoPath(repo)}/asks/${li.dataset.id}`, { method: 'POST', body: { action: act } }), { lock: $$('button', li) });
-      toast({ send: 'Asked on GitHub', skip: 'Learned without asking', keep: 'Kept: the next review follows it', drop: 'Dropped' }[act]);
+      const a = await busy(b, { send: 'Sending…', skip: 'Learning…', keep: 'Keeping…', drop: 'Dropping…' }[act], api(`/api/learnings/${repoPath(repo)}/asks/${li.dataset.id}`, { method: 'POST', body: { action: act } }), { lock: $$('button', li) });
+      toast({ send: 'Asked on GitHub', skip: a.needs_admin ? 'Not asked: an admin adds it once the PR merges' : a.state === 'waiting' ? 'Not asked: used once the PR merges' : 'Learned without asking', keep: a.state === 'waiting' ? 'Kept: used once the PR merges' : 'Kept: the next review follows it', drop: 'Dropped' }[act]);
       if (act === 'keep' || act === 'skip') await refreshing($('#lrules'), reload());
     } catch (x) { toast(x.message, true); }
     asksPanel(repo, my, reload);
   }));
+}
+
+// ---------- problems ----------
+// The Problems page (recovery.go, admins): what is paused and until when, what prism retries by itself (its next
+// attempt, the attempts so far, the last error) and what needs a person, with Retry, Resume now and Dismiss. Needs
+// attention comes first. Every item is listed: a long list shows its first PROB_PAGE and a button for the rest.
+const PROB_PAGE = 50;
+const PROB_ST = { needs_attention: ['red', 'Needs attention'], retrying: ['accent', 'Retrying'], paused: ['', 'Paused'] };
+const WORK_KIND = { review: 'Review', post: 'Posting a review', webhook: 'GitHub delivery', job: 'Background job', decisions: 'Saving decisions', thread: 'Reply in a thread', mention: 'Answering a question', asks: 'Lesson questions', repo: 'Repository', poll: 'Checking for edits' };
+async function viewProblems() {
+  const my = NAV;
+  const head = (meta = []) => pageHeader({ top: true, title: 'Problems', meta });
+  mount(head() + skeleton('rows', 6, { compact: true }));
+  let data;
+  try { data = await pace(api('/api/problems')); } catch (e) { if (my === NAV) mount(head() + loadError('the problems', e)); return; }
+  if (my !== NAV) return;
+  const items = data.items || [], pauses = data.pauses || [];
+  const att = items.filter((w) => w.status === 'needs_attention').length;
+  const row = (w) => {
+    const [dot, st] = PROB_ST[w.status] || ['', esc(w.status)];
+    const act = w.status === 'paused' ? 'Resume now' : 'Retry';
+    const next = w.next_at ? `${w.status === 'paused' ? 'Continues' : 'Next try'} ${untilHTML(w.next_at)}` : w.reason === 'budget' ? 'Continues when the budget allows' : '';
+    const title = w.link ? `<a class="t" href="${esc(w.link)}">${esc(w.title || w.target)}</a>` : `<span class="t">${esc(w.title || w.target)}</span>`;
+    return `<li class="pb" data-id="${esc(w.id)}"><div class="pb-b">
+      <span class="sub"><span class="st"><span class="dot${dot ? ` ${dot}` : ''}"></span><span>${st}</span></span><span>${esc(WORK_KIND[w.kind] || w.kind)}</span>${w.attempts ? `<span>Attempt ${num(w.attempts)}</span>` : ''}${next ? `<span>${next}</span>` : ''}<span>${agoHTML(w.updated_at)}</span></span>
+      ${title}
+      ${w.message ? `<p>${esc(w.message)}.${w.fix ? ` <span class="muted">${esc(w.fix)}</span>` : ''}</p>` : ''}
+      ${w.detail ? `<details><summary>Details</summary><p class="mono muted">${esc(w.detail)}</p></details>` : ''}</div>
+      <div class="pb-acts">${w.reason === 'repo_deleted' ? '<button class="btn" type="button" data-pact="remove">Remove</button><button class="btn" type="button" data-pact="keep">Keep</button>'
+        : `<button class="btn" type="button" data-pact="retry">${act}</button><button class="btn" type="button" data-pact="dismiss">Dismiss</button>`}</div></li>`;
+  };
+  const meta = [`${plural(att, 'item')} need${att === 1 ? 's' : ''} attention`, `${plural(items.length - att, 'item')} waiting`, '<a href="#/schedules">Schedules</a>'];
+  const list = (n) => `<ul class="pb-list" aria-label="Problems">${items.slice(0, n).map(row).join('')}</ul>${items.length > n ? `<button class="btn" type="button" id="pb-more">Show all ${num(items.length)}</button>` : ''}`;
+  mount(head(meta) + `<div id="pb-pauses">${pauses.map((p) => banner('warning', `<b>Paused: ${esc(p.label)}</b>${p.until ? `<p>prism continues by itself ${untilHTML(p.until)}.</p>` : ''}${p.scope ? `<p><button class="btn" type="button" data-scope="${esc(p.scope)}">Resume now</button></p>` : ''}`)).join('')}</div>`
+    + (items.length ? `<div id="pb-box">${list(PROB_PAGE)}</div>` : emptyState({ icon: 'check', title: 'Nothing needs attention', text: 'prism retries what fails by itself. Anything it can’t fix, or that keeps failing, shows here.' })));
+  // Resume now on a pause: the admin says the limit is gone; one still in force pauses again at the first call
+  $('#pb-pauses', app).onclick = (e) => {
+    const b = e.target.closest('[data-scope]');
+    if (!b) return;
+    busy(b, 'Resuming…', api(`/api/problems/pauses/${enc(b.dataset.scope)}/clear`, { method: 'POST' }))
+      .then(() => { toast('Resumed'); refreshMe(); route(); }, (x) => toast(x.message, true));
+  };
+  const box = $('#pb-box', app);
+  if (!box) return;
+  box.onclick = async (e) => {
+    if (e.target.closest('#pb-more')) { box.innerHTML = list(items.length); return; }
+    const b = e.target.closest('[data-pact]'), li = b?.closest('.pb');
+    if (!li) return;
+    const what = b.dataset.pact, w = items.find((x) => x.id === li.dataset.id) || {};
+    const name = w.title || w.target || 'this item';
+    // Remove deletes a repository's settings, Dismiss drops the work for good: both ask first
+    if (what === 'remove' && !(await confirmDlg({ title: `Remove ${name} from prism?`, text: 'Its settings and links are deleted; its reviews stay.', action: 'Remove', danger: true }))) return;
+    if (what === 'dismiss' && !(await confirmDlg({ title: 'Dismiss this item?', text: `prism stops retrying “${name}”. It isn’t done again unless it happens again.`, action: 'Dismiss', danger: true }))) return;
+    const [doing, done] = { retry: ['Starting…', 'Started again'], remove: ['Removing…', 'Removed from prism'], keep: ['Keeping…', 'Kept'] }[what] || ['Dismissing…', 'Dismissed'];
+    busy(b, doing, api(`/api/problems/${enc(li.dataset.id)}/${what}`, { method: 'POST' }))
+      .then(() => {
+        toast(done); refreshMe();
+        // the list stays as it is (Show all, where it was scrolled to): the one item changes
+        if (what === 'retry') { $('.pb-acts', li).innerHTML = `<span class="muted">${done}</span>`; return; }
+        const i = items.indexOf(w);
+        if (i >= 0) items.splice(i, 1);
+        li.remove();
+      }, (x) => toast(x.message, true));
+  };
 }
 
 // ---------- schedules ----------
@@ -6141,7 +7087,7 @@ async function viewSchedules(m, q) {
   try { data = await pace(api('/api/schedules')); } catch (e) { if (my === NAV) mount(head() + loadError('the schedules', e)); return; }
   if (my !== NAV) return;
   const admin = !!data.admin, zone = data.server_zone, jobs = new Map(data.jobs.map((j) => [j.id, j]));
-  const meta = () => [`${num(jobs.size)} background jobs`, `Server time zone ${mono(zone)}`, admin ? '' : 'Read only: an admin changes these'];
+  const meta = () => [`${num(jobs.size)} background jobs`, `Server time zone ${mono(zone)}`, admin ? '<a href="#/problems">Problems</a>' : 'Read only: an admin changes these'];
   mount(head(meta()) + `<div class="sj-list" role="list" aria-label="Background jobs">
     <div class="sj-hd" aria-hidden="true"><span></span><span>Job</span><span>Runs</span><span>Last run</span><span>Next</span><span>On</span><span></span></div>
     ${data.jobs.map((j) => jobRow(j, admin)).join('')}</div>`);

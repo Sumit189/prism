@@ -125,6 +125,9 @@ type ghThreadComment struct {
 	Author     struct {
 		Login string `json:"login"`
 	} `json:"author"`
+	// EditedAt: when its text was last edited (GitHub's lastEditedAt, "" when never): an edit since prism answered
+	// is new input (hook_threads_edit.go)
+	EditedAt string `json:"lastEditedAt"`
 }
 
 // line is where the thread sits on the PR head, or where it was when the code has moved on.
@@ -139,12 +142,14 @@ type prThreads struct {
 	State   string // OPEN | CLOSED | MERGED
 	HeadSHA string
 	Base    string // the branch it targets
+	Title   string // its title and description now: polling notices an edit (hook_prdesc.go)
+	Body    string
 	Threads []ghThread
 }
 
 const threadsQuery = `query($owner:String!,$name:String!,$num:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$num){
-state headRefOid baseRefName reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}
-nodes{id isResolved isOutdated path line originalLine resolvedBy{login} comments(first:30){nodes{databaseId body url createdAt author{login}}}}}}}}`
+state headRefOid baseRefName title body reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}
+nodes{id isResolved isOutdated path line originalLine resolvedBy{login} comments(first:30){nodes{databaseId body url createdAt lastEditedAt author{login}}}}}}}}`
 
 // fetchThreads is a variable so tests never reach GitHub.
 var fetchThreads = func(owner, name string, num int) (prThreads, error) {
@@ -158,6 +163,8 @@ var fetchThreads = func(owner, name string, num int) (prThreads, error) {
 					State         string `json:"state"`
 					HeadRefOid    string `json:"headRefOid"`
 					BaseRefName   string `json:"baseRefName"`
+					Title         string `json:"title"`
+					Body          string `json:"body"`
 					ReviewThreads struct {
 						PageInfo struct {
 							HasNextPage bool   `json:"hasNextPage"`
@@ -172,7 +179,7 @@ var fetchThreads = func(owner, name string, num int) (prThreads, error) {
 			return out, err
 		}
 		pr := res.Repository.PullRequest
-		out.State, out.HeadSHA, out.Base = pr.State, pr.HeadRefOid, pr.BaseRefName
+		out.State, out.HeadSHA, out.Base, out.Title, out.Body = pr.State, pr.HeadRefOid, pr.BaseRefName, pr.Title, pr.Body
 		out.Threads = append(out.Threads, pr.ReviewThreads.Nodes...)
 		if !pr.ReviewThreads.PageInfo.HasNextPage {
 			break
@@ -235,21 +242,24 @@ func threadOutcome(t ghThread, changed, known bool, me string) (outcome, reason,
 	return "", "", ""
 }
 
-var watchMu sync.Mutex // one PR at a time: webhook bursts and the poll must not double-record
+// watchLocks: one pass per pull request at a time (prLock), so webhook bursts and the poll never double-record a
+// PR's outcomes; passes over different pull requests run side by side, and a slow GitHub read on one holds up no other.
+var watchLocks [64]sync.Mutex
 
 // watchPR refreshes the outcomes of prism's comments on one PR and returns how many changed.
 func watchPR(owner, name string, num int) (int, error) {
 	return watchPRWith(owner, name, num, false)
 }
 
-// watchPRWith: manual is a person pressing "Refresh from GitHub": it runs even when watching is off for the repo
+// watchPRWith: manual is a person pressing "Sync comments": it runs even when watching is off for the repo
 // (or the watcher is stuck), as long as the repository is listed or the review was posted from prism.
 func watchPRWith(owner, name string, num int, manual bool) (int, error) {
 	if c, ok := repoConfig(owner, name); !manual && (!ok || !c.Watch) {
 		return 0, nil
 	}
-	watchMu.Lock()
-	defer watchMu.Unlock()
+	lk := prLock(watchLocks[:], owner, name, num)
+	lk.Lock()
+	defer lk.Unlock()
 	var runs []*Review
 	for _, rv := range doneRunsOf(owner, name, num, "") {
 		rv.mu.Lock()
@@ -271,6 +281,7 @@ func watchPRWith(owner, name string, num int, manual bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	pollPRChange(owner, name, num, pt) // without a webhook: a title, description or base edited since the review
 	byFP := prismThreads(pt.Threads, me)
 	// follow-up jobs read the threads without the replies prism answers as mentions (mention.go): one answer each
 	forJobs, writers := map[string]ghThread{}, map[string]bool{}
@@ -414,6 +425,10 @@ type ThreadInfo struct {
 	ByWriter bool          `json:"resolved_by_writer,omitempty"`
 	URL      string        `json:"url,omitempty"`
 	Replies  []ThreadReply `json:"replies,omitempty"`
+	// Comment and Node: the top comment's id and the thread's, so prism answers and resolves it without reading
+	// every thread on the pull request again (answerThread)
+	Comment int64  `json:"comment_id,omitempty"`
+	Node    string `json:"node_id,omitempty"`
 }
 
 type ThreadReply struct {
@@ -440,7 +455,7 @@ func threadInfo(t ghThread, f *Finding, me string) *ThreadInfo {
 	}
 	for i, c := range t.Comments.Nodes {
 		if i == 0 {
-			ti.URL = c.URL
+			ti.URL, ti.Comment, ti.Node = c.URL, c.DatabaseID, t.ID
 			continue
 		}
 		ti.Replies = append(ti.Replies, ThreadReply{By: c.Author.Login, At: c.CreatedAt, Body: clipRunes(strings.TrimSpace(stripComments(c.Body)), 1000),
@@ -458,8 +473,15 @@ func postedOutcome(o string) bool {
 	return false
 }
 
+// setAsideOutcome: a person set the finding aside before it was posted (Bypass: dismissed as wrong, or accepted as
+// is). It is never preselected or posted again, in this review or one that carries it.
+func setAsideOutcome(o string) bool { return o == "dismissed" || o == "accepted" }
+
 // watchable: a finding prism posted as an inline comment, whose fate isn't settled. Addressed is final.
 func watchable(f *Finding) bool {
+	if f.Accepted && bypassSettles(f) { // bypassed by a person: settled, and its "accepted" decision keeps teaching
+		return false
+	}
 	switch f.Outcome {
 	case "posted", "posted_edited", "resolved", "disputed":
 		return f.InDiff
@@ -472,9 +494,11 @@ func watchable(f *Finding) bool {
 // proposeFromReply posts a lesson from someone with write access (the caller checked: learnFromThread) in the
 // repository's learnings chat, as a rule waiting for an admin (once per finding and reply). It runs when the pull
 // request merges into the main branch (applyLesson), or at once when it already has.
-func proposeFromReply(owner, name string, num int, f *Finding, reply, by string) {
+// It reports whether the proposal is in the chat (asked now, or already waiting): a reply too short to be a rule is
+// not proposed, and the caller must not say it was.
+func proposeFromReply(owner, name string, num int, f *Finding, reply, by string) bool {
 	if len([]rune(reply)) < 15 {
-		return
+		return false
 	}
 	key := "reply:" + hashID(f.Fingerprint + "|" + reply)[:12]
 	var dup bool
@@ -482,17 +506,20 @@ func proposeFromReply(owner, name string, num int, f *Finding, reply, by string)
 		log.Printf("proposing %s's lesson on %s/%s#%d: checking for a duplicate: %v", by, owner, name, num, err)
 	}
 	if dup {
-		return
+		return true
 	}
 	lesson := strings.Join(strings.Fields(reply), " ")
-	text := fmt.Sprintf("**%s** disagreed with my finding “%s” on #%d, and the thread was resolved:\n\n> %s\n\nIt’s about %s, so I won’t learn it on one person’s word. Keep it as a rule?",
+	text := fmt.Sprintf("**%s** disagreed with my finding “%s” on #%d:\n\n> %s\n\nIt’s about %s, so I won’t learn it on one person’s word. Keep it as a rule?",
 		by, f.Title, num, clipRunes(lesson, 600), map[bool]string{true: "security or data", false: "a check that protects users"}[f.Category == "security" || f.Category == "data"])
 	m := LearnMsg{Role: "prism", At: time.Now().Format(time.RFC3339), PR: num, Source: "reply", Key: key, Text: text,
 		Proposal: &RuleProposal{Status: "pending", From: fmt.Sprintf("https://github.com/%s/%s/pull/%d (reply by %s)", owner, name, num, by),
-			Changes: []RuleChange{{Op: "add", Text: clipRunes(lesson, 600), Why: fmt.Sprintf("%s’s reply on #%d", by, num), Category: f.Category, Fingerprint: f.Fingerprint}}}}
-	if _, err := appendLearnChat(owner, name, m); err != nil {
+			Changes: []RuleChange{{Op: "add", Text: clipRunes(lesson, 600), Why: fmt.Sprintf("%s’s reply on #%d", by, num), Category: f.Category,
+				Severity: f.Severity, Fingerprint: f.Fingerprint, Protected: true}}}} // every caller asks because it is protected
+	if _, err := postProposal(owner, name, m); err != nil {
 		log.Printf("proposing %s's lesson on %s/%s#%d: %v", by, owner, name, num, err)
+		return false
 	}
+	return true
 }
 
 // ---- poll: PRs with posted comments in watched repositories, until they close ----

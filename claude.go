@@ -42,7 +42,11 @@ func lastRateLimit() *RateLimit {
 	if activeProvider() != provClaudeCode {
 		return nil
 	}
-	return lastRL.Load()
+	rl := lastRL.Load()
+	if rl != nil && rl.ResetsAt > 0 && time.Unix(rl.ResetsAt, 0).Before(time.Now()) {
+		return nil // that window has reset: the reading says nothing about now
+	}
+	return rl
 }
 
 func parseRateLimit(line []byte) *RateLimit {
@@ -120,41 +124,10 @@ func addStats(s *RunStats, res *resultLine, rl *RateLimit) {
 	}
 }
 
-// classifyResult maps the stream's terminal signals to a class. Text in the model's reply never decides it:
-// "rate limit" in an assistant message is a code review comment, not a quota.
-// A retried 429 (api_retry rate_limit) the CLI recovered from does not outrank the run's real terminal subtype:
-// otherwise a max_turns run would stop every remaining verifier as "usage limit".
-func classifyResult(res *resultLine, rl *RateLimit, lastRetry string) string {
-	if (rl != nil && rl.Status == "rejected") || (res != nil && res.APIErrorStatus == 429) {
-		return "usage_limit"
-	}
-	if res == nil {
-		if lastRetry == "rate_limit" {
-			return "usage_limit"
-		}
-		return "transient" // no result line: the process died or the stream broke
-	}
-	switch res.Subtype {
-	case "error_max_turns":
-		return "max_turns"
-	case "error_max_budget_usd":
-		return "max_budget"
-	case "error_max_structured_output_retries":
-		return "structured_retries"
-	}
-	if lastRetry == "rate_limit" && res.IsError {
-		return "usage_limit" // an API error after rate-limit retries ran out
-	}
-	if res.APIErrorStatus >= 500 || lastRetry == "overloaded" || lastRetry == "server_error" ||
-		strings.Contains(strings.ToLower(res.Result), "overloaded") {
-		return "transient"
-	}
-	return "other"
-}
-
 // maxInteractiveRuns caps the model runs people start by hand (Ask, the review chat, "Generate explainer",
-// the learnings chat, rule import, the map chat): each is a Node process of a few hundred MB for minutes, and
-// without a cap one signed-in member could start dozens across reviews. Reviews have their own slot.
+// the learnings chat, rule import, the map chat) on the Claude Code provider: each is a Node process of a few hundred
+// MB for minutes, and without a cap one signed-in member could start dozens across reviews. On the API providers a
+// run is a goroutine and an HTTP call: no cap, money and time-outs bound them. Reviews have their own slot.
 const maxInteractiveRuns = 3
 
 var interactiveRuns = make(chan struct{}, maxInteractiveRuns)
@@ -162,6 +135,9 @@ var interactiveRuns = make(chan struct{}, maxInteractiveRuns)
 // startInteractive takes one of the interactive slots without waiting, or answers 429 when all are in use (better
 // than holding the request open for minutes). release is safe to call more than once.
 func startInteractive() (release func(), err error) {
+	if activeProvider() != provClaudeCode {
+		return func() {}, nil
+	}
 	select {
 	case interactiveRuns <- struct{}{}:
 		var once sync.Once
@@ -209,15 +185,24 @@ func claudeInstalled() bool { _, err := exec.LookPath("claude"); return err == n
 
 // runClaudeReal runs Claude Code headless with read-only tools and returns its schema-validated output.
 // It never loads project settings, hooks or MCP from the PR checkout: a PR must not run code on this machine.
-// Only transient failures are retried, once: a usage limit, max turns or budget would just burn the same again.
+// Only a blip is retried (retryBlip): a usage limit, max turns, a timeout or the budget would just burn the same again.
+// A retry gets only what is left of the run's money cap: a try that spent and then failed has spent it.
 func runClaudeReal(ctx context.Context, r ModelRun, out any) error {
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		if err = runClaudeOnce(ctx, r, out); err == nil || errClass(err) != "transient" || ctx.Err() != nil {
-			return err
-		}
+	if r.Stats == nil {
+		r.Stats = &RunStats{}
 	}
-	return err
+	limit, start := r.MaxBudgetUSD, r.Stats.CostUSD
+	var last error
+	return retryBlip(ctx, func() error {
+		try := r
+		if limit > 0 && last != nil {
+			if try.MaxBudgetUSD = limit - (r.Stats.CostUSD - start); try.MaxBudgetUSD < 0.01 {
+				return &ModelError{Class: "max_budget", Msg: fmt.Sprintf("the $%.2f cap was spent before a retry: %v", limit, last)}
+			}
+		}
+		last = runClaudeOnce(ctx, try, out)
+		return last
+	})
 }
 
 var cliFeatures struct {
@@ -277,7 +262,8 @@ func claudeArgs(r ModelRun, schema []byte, safeMode, excludeDyn, restricted bool
 	tools, mode := runTools(r)
 	args = []string{"-p", "--output-format", "stream-json", "--verbose", "--json-schema", string(schema),
 		"--model", m, "--max-turns", fmt.Sprint(r.MaxTurns), "--no-session-persistence",
-		"--setting-sources", "user", "--strict-mcp-config", "--permission-mode", mode, "--tools", tools}
+		"--setting-sources", "user", "--strict-mcp-config", "--permission-mode", mode, "--tools", tools,
+		"--append-system-prompt", untrustedDataRule} // the rule every provider's runs get (agent.go)
 	if restricted || mode == "acceptEdits" {
 		// Every run reads untrusted PR content: --restricted ignores the user's settings files, whose permission
 		// rules (allow Read(~/**), allow Edit(~/...), additionalDirectories) would otherwise let it read or write
@@ -345,7 +331,7 @@ func runClaudeOnce(parent context.Context, r ModelRun, out any) error {
 		recordSpend(result.TotalCostUSD, result.Usage.In+result.Usage.CacheRead+result.Usage.CacheWrite, result.Usage.Out)
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		return &ModelError{Class: "other", Msg: fmt.Sprintf("timed out after %s", r.Timeout)} // the time is already spent: no retry
+		return &ModelError{Class: "timeout", Msg: fmt.Sprintf("timed out after %s", r.Timeout)} // the time is already spent: no retry here
 	}
 	if parent.Err() != nil {
 		return parent.Err()

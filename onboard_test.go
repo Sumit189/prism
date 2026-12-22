@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -294,5 +296,40 @@ func TestNormalEmail(t *testing.T) {
 		if got != want || ok != (want != "") {
 			t.Errorf("%q: %q %v", in, got, ok)
 		}
+	}
+}
+
+// The repository picker reads every page of the installation's repositories (the endpoint has no sort, so the newest
+// may come last), then sorts by push: a repository on the fourth page is still offered.
+func TestAppReposReadsEveryPage(t *testing.T) {
+	testHome(t)
+	useTestApp(t, "prism-acme")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/installation/repositories" {
+			w.WriteHeader(404)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		n := 100
+		if page == 4 {
+			n = 50
+		}
+		var rs []string
+		for i := range n {
+			pushed := "2026-01-01T00:00:00Z"
+			if page == 4 && i == 0 {
+				pushed = "2026-12-01T00:00:00Z" // last month's service, on the last page
+			}
+			rs = append(rs, fmt.Sprintf(`{"full_name":"acme/r%d-%d","pushed_at":%q}`, page, i, pushed))
+		}
+		fmt.Fprintf(w, `{"total_count":350,"repositories":[%s]}`, strings.Join(rs, ","))
+	}))
+	t.Cleanup(srv.Close)
+	old := ghAPIBase
+	ghAPIBase = srv.URL + "/"
+	t.Cleanup(func() { ghAPIBase = old })
+	rs, more, err := githubRepos()
+	if err != nil || more || len(rs) != 350 || rs[0].Repo != "acme/r4-0" {
+		t.Fatalf("repos: %d more=%v err=%v first=%+v", len(rs), more, err, rs[0])
 	}
 }

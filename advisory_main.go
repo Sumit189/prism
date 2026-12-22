@@ -136,7 +136,7 @@ func startAdvisoryScan(owner, name, reason string, admin bool, job string) {
 					Link: "#/repos/" + owner + "/" + name}, err
 			}
 			if job != "" {
-				sched.record(job, reason+" in "+owner+"/"+name, scan)
+				sched.record(job, reason+" in "+owner+"/"+name, owner+"/"+name, scan)
 			} else {
 				scan()
 			}
@@ -497,7 +497,7 @@ func advisoryPassAll() (int, []string) {
 	var failed []string
 	for _, c := range getSettings().Repos {
 		o, nm, _ := strings.Cut(c.Repo, "/")
-		if !advisoriesOn(o, nm) || advisoryRunning(repoKey(o, nm)) {
+		if !advisoriesOn(o, nm) || advisoryRunning(repoKey(o, nm)) || repoStopped(c) != "" { // archived or deleted (hook_repo.go)
 			continue
 		}
 		if _, err := scanAdvisories(o, nm, "scheduled scan", false); err != nil {

@@ -58,10 +58,11 @@ type replayInput struct {
 	Dismissed []Decision              `json:"dismissed,omitempty"`
 }
 
-func saveReplay(dir, mergeBase string, env GateEnv) {
+// replayJSON is replay.json, checkpointed with the review's other files (review.checkpoint).
+func replayJSON(mergeBase string, env GateEnv) []byte {
 	b, _ := json.Marshal(replayInput{MergeBase: mergeBase, Preset: env.Preset.Name, PostedFPs: env.PostedFPs, Previous: env.Previous,
 		KeepCats: env.KeepCats, Catalog: env.Catalog, Priors: env.Priors, Dismissed: env.Dismissed})
-	os.WriteFile(filepath.Join(dir, "replay.json"), b, privFile)
+	return b
 }
 
 type CaseResult struct {
@@ -411,7 +412,7 @@ func metrics(cs []CaseResult) EvalMetrics {
 
 // recorded adds what the original run cost, from review.json (replay itself costs nothing).
 func recorded(res *CaseResult, rv *Review, st Stats) {
-	res.VerifierSaved = st.Merged + st.Gated + st.LowConfidence + st.OverCap
+	res.VerifierSaved = st.Merged + st.Gated + st.LowConfidence
 	for _, r := range rv.Runs {
 		res.CostUSD += r.CostUSD
 		res.Turns += r.Turns
@@ -629,7 +630,7 @@ func casesFromDecisions(repo, dir string) (int, error) {
 			switch d.Outcome {
 			case "posted", "posted_edited", "addressed":
 				e.MustFind = true
-			case "dismissed":
+			case "dismissed", "accepted": // accepted: right, but the team doesn't want it raised here either
 				e.Category = d.Category // "this kind of finding here is noise", not "nothing here is a bug"
 			default:
 				continue // skipped is not a label either way

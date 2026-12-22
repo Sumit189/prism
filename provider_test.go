@@ -359,7 +359,7 @@ func TestAgentMaxTurnsAndTimeout(t *testing.T) {
 func TestAgentErrors(t *testing.T) {
 	for _, p := range apiProviders {
 		t.Run(p, func(t *testing.T) {
-			f := newFakeLLM(t, p, step{status: 429, errMsg: "slow down", retryAfter: "0.2"}, step{status: 503, errMsg: "busy"},
+			f := newFakeLLM(t, p, step{status: 429, errMsg: "slow down", retryAfter: "0.05"}, step{status: 503, errMsg: "busy"},
 				step{calls: []fakeCall{{"submit", `{"answer":"ok"}`}}})
 			useProvider(t, p, f)
 			t0 := time.Now()
@@ -367,7 +367,7 @@ func TestAgentErrors(t *testing.T) {
 			if err != nil || out.Answer != "ok" || len(f.bodies()) != 3 {
 				t.Fatalf("retries: %v %+v %d", err, out, len(f.bodies()))
 			}
-			if time.Since(t0) < 200*time.Millisecond {
+			if time.Since(t0) < 50*time.Millisecond {
 				t.Fatalf("Retry-After not honoured: %s", time.Since(t0))
 			}
 			if log, _ := os.ReadFile(r.Log); !strings.Contains(string(log), `"subtype":"api_retry"`) {
@@ -495,6 +495,18 @@ func TestProviderSelection(t *testing.T) {
 	if vp, vm := verifierRoute(fastTier); vp != "" || vm != fastTier {
 		t.Fatalf("same provider: %s %s", vp, vm)
 	}
+	// PRISM_VERIFY_PROVIDER alone, for a provider with no default model: the reviewer's provider verifies, rather
+	// than every verifier failing with "no model is chosen"
+	updateSettings(func(s *Settings) { s.Provider.Name = provAnthropic })
+	t.Setenv("PRISM_VERIFY_PROVIDER", provLiteLLM)
+	t.Setenv("PRISM_VERIFY_MODEL", "")
+	if vp, vm := verifierRoute(fastTier); vp != "" || vm != fastTier || verifierNoModel() != provLiteLLM {
+		t.Fatalf("no verifier model: %s %s (%s)", vp, vm, verifierNoModel())
+	}
+	t.Setenv("PRISM_VERIFY_MODEL", "my-model")
+	if vp, vm := verifierRoute(fastTier); vp != provLiteLLM || vm != "my-model" || verifierNoModel() != "" {
+		t.Fatalf("with a model: %s %s", vp, vm)
+	}
 }
 
 // engineVersion changes with the provider and each model, so verdicts are never reused across them.
@@ -545,6 +557,16 @@ func TestProviderSettingsAPI(t *testing.T) {
 	}
 	if w := do(t, h, "PUT", "/api/settings", `{"provider":{"name":"bogus"}}`, tok); w.Code != 400 {
 		t.Fatal("bogus provider accepted")
+	}
+	// a second opinion on Ollama needs its model: Ollama has no default, so every verifier would fail
+	if w := do(t, h, "PUT", "/api/settings", `{"provider":{"name":"openai","verifier_provider":"ollama"}}`, tok); w.Code != 400 || !strings.Contains(w.Body.String(), "verifier's model") {
+		t.Fatalf("verifier on Ollama without a model: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, h, "PUT", "/api/settings", `{"provider":{"name":"openai","verifier_provider":"ollama","verifier_model":"qwen3-coder:30b"}}`, tok); w.Code != 200 {
+		t.Fatalf("verifier on Ollama with a model: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, h, "PUT", "/api/settings", `{"provider":{"name":"openai","openai_base_url":"https://openrouter.ai/api/v1","openai_org":"org-1"}}`, tok); w.Code != 200 {
+		t.Fatalf("provider: %d %s", w.Code, w.Body)
 	}
 	if w := do(t, h, "PUT", "/api/settings", `{"provider":{"name":"openai","openai_base_url":"file:///etc"}}`, tok); w.Code != 400 {
 		t.Fatal("bad base URL accepted")

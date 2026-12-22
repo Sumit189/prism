@@ -23,15 +23,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 )
 
 // RunOptions is how a re-run is asked for. startRun is the one entry point for every run a person starts: New review,
-// Run again, Re-check findings only, Resume, and the review chat's "Run again with guidance".
+// Review latest code, Re-check findings only, Resume, and the review chat's "Run again with guidance".
 type RunOptions struct {
 	Fresh       bool      // review from scratch: no base, nothing reused
 	RecheckOnly bool      // verify the base's findings again with the current engine; the reviewer doesn't run
@@ -337,6 +335,9 @@ func (cp *contPlan) carryFocus() string {
 // refsPaths is every file a finding points at in this repository: its anchor, its evidence and its flow.
 func refsPaths(f *Finding) []string {
 	out := []string{f.Path}
+	for _, e := range checkRefs(f.Checks) { // the code its verdict cited (a guard elsewhere): changed, it is judged again
+		out = append(out, e.Path)
+	}
 	for _, e := range f.Evidence {
 		out = append(out, e.Path)
 	}
@@ -353,9 +354,39 @@ func refsPaths(f *Finding) []string {
 // usageLimitNote is what a finding the verifier never got to says (verifyAll).
 const usageLimitNote = "Not verified: the model's usage limit was reached."
 
-// unverifiedForLimit: the finding was left unverified by a usage limit (the note's earlier wording counts too).
+// budgetNote is what a finding says when the monthly budget ran out before its verifier started (verifyAll).
+const budgetNote = "Not verified: this month's model budget was used up."
+
+// authNote is what a finding says when a verifier's credentials were rejected before its own verdict (verifyAll).
+const authNote = "Not verified: the verifier's model provider rejected its credentials."
+
+// stoppedNote: why the verifiers stopped before this finding, the budget or the usage limit.
+func stoppedNote() string {
+	if overBudget() != "" {
+		return budgetNote
+	}
+	return usageLimitNote
+}
+
+// stopNote is the note for a stop of class (verifyStop): the budget, the usage limit or rejected credentials;
+// stoppedNote when the class isn't known.
+func stopNote(class string) string {
+	switch class {
+	case "budget":
+		return budgetNote
+	case "usage_limit":
+		return usageLimitNote
+	case "auth":
+		return authNote
+	}
+	return stoppedNote()
+}
+
+// unverifiedForLimit: the finding was left unverified by a usage limit, the budget or rejected credentials (the
+// note's earlier wording counts too): the resume verifies it.
 func unverifiedForLimit(f *Finding) bool {
-	return f.VerifierReason == usageLimitNote || f.VerifierReason == "Not verified: Claude usage limit reached."
+	return f.VerifierReason == usageLimitNote || f.VerifierReason == budgetNote || f.VerifierReason == authNote ||
+		f.VerifierReason == "Not verified: Claude usage limit reached."
 }
 
 // wasVerified: the verifier judged this finding in the base (a gate stopped the rest, and the gates gave their status).
@@ -407,10 +438,14 @@ func (r *Review) carryFindings(cp *contPlan, files []*DiffFile, posted map[strin
 			dropped = append(dropped, DroppedFinding{ID: f.ID, Path: f.Path, Title: f.Title})
 			continue
 		}
-		ok := true
+		ok, stale := true, false
 		if f.Repo == "" {
-			for _, p := range refsPaths(f) {
-				ok = ok && !cp.removed[p] && (!inDiff[p] || cp.keep[p])
+			// its own file changed: the reviewer reads that file again and raises it anew. Another file it points at
+			// changed (evidence, a flow step, the code its verdict cited): nobody reads its own file again, so it is
+			// carried and verified again rather than dropped without a word
+			ok = !inDiff[f.Path] || cp.keep[f.Path]
+			for _, p := range refsPaths(f)[1:] {
+				stale = stale || (p != f.Path && (cp.removed[p] || (inDiff[p] && !cp.keep[p])))
 			}
 		} else { // another repository: the PR as a whole decides it
 			ok = len(cp.review) == 0
@@ -423,39 +458,14 @@ func (r *Review) carryFindings(cp *contPlan, files []*DiffFile, posted map[strin
 		ids[f.ID] = fmt.Sprintf("f%d", n)
 		g.ID = ids[f.ID]
 		if g.Repo == "" {
-			d := shift(g.Path, g.Line)
-			g.Line += d
-			if g.StartLine > 0 {
-				g.StartLine += d
-			}
-			g.Evidence = slices.Clone(g.Evidence)
-			for i := range g.Evidence {
-				if g.Evidence[i].Side != "base" && inDiff[g.Evidence[i].Path] {
-					g.Evidence[i].Line += shift(g.Evidence[i].Path, g.Evidence[i].Line)
-				}
-			}
-			if g.Flow != nil {
-				fl := *g.Flow
-				fl.Hops = slices.Clone(fl.Hops)
-				move := func(s *FlowStep) {
-					if s.Repo == "" && inDiff[s.Path] {
-						s.Line += shift(s.Path, s.Line)
-					}
-				}
-				move(&fl.Source)
-				move(&fl.Sink)
-				for i := range fl.Hops {
-					move(&fl.Hops[i])
-				}
-				g.Flow = &fl
-			}
+			shiftFinding(&g, shift, inDiff)
 		}
 		g.CarriedFrom = cp.base.ID
 		v, hasV := lookupVerdict(cp.verdicts, f)
 		person := g.Status == "withdrawn" || g.Source == "chat"                            // a person's decision in the review chat stands
 		moved := !person && g.Repo == "" && len(g.Evidence) > 0 && !checkEvidence(&g, env) // E1 again, at the new lines
 		g.InDiff = g.Repo == "" && canComment(diff, g.Path, g.Line, g.StartLine)
-		g.Selected = g.Selected && g.InDiff && !posted[g.Fingerprint] && !postedOutcome(g.Outcome) && g.Outcome != "dismissed"
+		g.Selected = keepSelected(&g, posted)
 		switch {
 		case person:
 			if g.Status == "withdrawn" {
@@ -463,7 +473,7 @@ func (r *Review) carryFindings(cp *contPlan, files []*DiffFile, posted map[strin
 			}
 		case moved:
 			g.Status, g.VerifierReason = "uncertain", "Cited code not found at the given lines after the rebase: not verified."
-		case (cp.recheck && wasVerified(f, cp.verdicts)) || unverified(f, cp.verdicts):
+		case stale || (cp.recheck && wasVerified(f, cp.verdicts)) || unverified(f, cp.verdicts):
 			g.Status, g.Checks = "pending", nil
 			again = append(again, &g)
 		default:
@@ -581,17 +591,17 @@ type savedShard struct {
 	From  string     `json:"from,omitempty"` // reused from this review
 }
 
-// shardSaver writes shards.json as shards finish.
+// shardSaver checkpoints shards.json (to the scratch folder and the database) as shards finish.
 type shardSaver struct {
 	mu     sync.Mutex
-	dir    string
+	r      *Review
 	offset int // the reused shards come first
 	cp     shardCheckpoint
 }
 
 func newShardSaver(r *Review, preset string, done []savedShard, shards [][]*DiffFile) *shardSaver {
 	r.mu.Lock()
-	s := &shardSaver{dir: r.dir(), offset: len(done), cp: shardCheckpoint{Head: r.PR.HeadSHA, Engine: r.Engine, Preset: preset}}
+	s := &shardSaver{r: r, offset: len(done), cp: shardCheckpoint{Head: r.PR.HeadSHA, Engine: r.Engine, Preset: preset}}
 	r.mu.Unlock()
 	s.cp.Shards = append(s.cp.Shards, done...)
 	for _, sf := range shards {
@@ -619,8 +629,7 @@ func (s *shardSaver) finish(i int, raw rawReview) {
 
 func (s *shardSaver) write() {
 	b, _ := json.Marshal(s.cp)
-	os.MkdirAll(s.dir, privDir)
-	os.WriteFile(filepath.Join(s.dir, "shards.json"), b, privFile)
+	s.r.checkpoint("shards.json", b)
 }
 
 func loadShards(rv *Review) shardCheckpoint {
@@ -682,7 +691,7 @@ func ptrs[T any](s []T) []*T {
 
 // ---- starting a run ----
 
-// noNewCommits is the answer to Run again when the PR's head is the one its last review saw.
+// noNewCommits is the answer to Review latest code when the PR's head is the one its last review saw.
 type noNewCommits struct{ base *Review }
 
 func (e noNewCommits) Error() string { return "no new commits since review " + e.base.ID }
@@ -718,7 +727,7 @@ func listedRepoSpelling(owner, name string) (string, string, bool) {
 }
 
 // startRun starts a run a person (or the review chat) asked for. Without fresh, recheck or guidance, a PR whose head
-// a finished review already saw answers noNewCommits instead of spending: Run again offers Re-check findings only and
+// a finished review already saw answers noNewCommits instead of spending: Review latest code offers Re-check findings only and
 // Review again from scratch. RecheckOnly without a base re-checks the newest finished review.
 func startRun(o reviewOpts) (*Review, error) {
 	owner, name, num, err := parsePRRef(o.URL)
@@ -817,7 +826,7 @@ func resumeReview(rv *Review, confirm bool, t *Trigger) (*Review, error) {
 	rv.mu.Lock()
 	rv.resuming = false
 	if err == nil {
-		rv.ResumedBy = nr.ID
+		rv.ResumedBy, rv.Recovery = nr.ID, nil // the resume carries its recovery on (recovery.go)
 	}
 	rv.mu.Unlock()
 	if err != nil {
@@ -825,49 +834,6 @@ func resumeReview(rv *Review, confirm bool, t *Trigger) (*Review, error) {
 	}
 	rv.save()
 	return nr, nil
-}
-
-// resumeInterrupted resumes reviews a restart cut off (recoverReviews): each the newest of its PR, and never past the
-// usage limit. One cut off at work is resumed once (a resume that is itself cut off waits for a person, so a review that
-// takes prism down can't do it forever); one still waiting in the queue goes back to it after every restart.
-func resumeInterrupted(ids []string) {
-	for _, id := range ids {
-		rv := getReview(id)
-		if rv == nil {
-			continue
-		}
-		rv.mu.Lock()
-		owner, name, num, replay, auto, trig := rv.PR.Owner, rv.PR.Repo, rv.PR.Number, rv.Replay, rv.AutoResume, rv.Trigger
-		started := rv.StartedAt != ""
-		rv.mu.Unlock()
-		if owner == "" || num == 0 || replay || auto && started {
-			continue
-		}
-		if revs := reviewsOfPR(owner, name, num); len(revs) == 0 || revs[len(revs)-1].ID != id {
-			continue // a newer review of the PR took over
-		}
-		if why := overBudget(); why != "" {
-			rv.emit(Event{Message: "Not resumed after the restart: " + why})
-			continue
-		}
-		var t *Trigger
-		if trig != nil {
-			c := *trig
-			t = &c
-		}
-		nr, err := resumeLaunch(rv, t)
-		if err != nil {
-			rv.emit(Event{Message: "Not resumed after the restart: " + err.Error()})
-			rv.save()
-			continue
-		}
-		nr.mu.Lock()
-		nr.AutoResume = auto || started
-		nr.mu.Unlock()
-		nr.save()
-		rv.emit(Event{Message: "Resumed after the restart in review " + nr.ID})
-		rv.save()
-	}
 }
 
 // resumeLaunch starts the resume of an interrupted review; a variable so tests capture it.

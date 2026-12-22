@@ -243,14 +243,14 @@ func TestGrantsAccess(t *testing.T) {
 // Every prompt is sorted into the review side (hashed into engineVersion) or the non-review side, and the files of
 // the review pipeline load only review prompts. A new chat prompt must not invalidate every incremental review.
 func TestReviewPromptsListed(t *testing.T) {
-	nonReview := []string{"change.md", "dream.md", "index.md", "learnchat.md", "learnimport.md", "mapchat.md", "mention.md", "merged.md", "reply.md", "repochat.md", "talk.md", "lessonfix.md"}
+	nonReview := []string{"change.md", "dream.md", "index.md", "learnchat.md", "learnimport.md", "mapchat.md", "mention.md", "merged.md", "reply.md", "repochat.md", "talk.md", "lessonfix.md", "samechange.md", "prdesc.md"}
 	ents, err := assets.ReadDir("prompts")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range ents {
 		n := e.Name()
-		if slices.Contains(reviewPrompts, n) == slices.Contains(nonReview, n) {
+		if slices.Contains(reviewPrompts, n) == (slices.Contains(nonReview, n) || strings.HasPrefix(n, "dream_")) { // dreaming's switches: never review prompts
 			t.Errorf("prompts/%s must be in exactly one of reviewPrompts and the non-review list", n)
 		}
 	}
@@ -315,5 +315,30 @@ func TestTriggerWithoutHeadDuringFirstReview(t *testing.T) {
 	again, err := triggerReview(Trigger{Source: "mention"}, "acme", "api", 12, "")
 	if err != nil || again != first || stopped || len(*got) != 1 {
 		t.Fatalf("no head, same PR head: %v same=%v stopped=%v launches=%d", err, again == first, stopped, len(*got))
+	}
+}
+
+// A checkpoint the database refuses isn't dropped: the files wait in ckPending for the next round (or the review's
+// end), so what a shard produced still reaches the database once it takes writes again.
+func TestCheckpointWriteFailureKept(t *testing.T) {
+	testHome(t)
+	r := &Review{ID: "o-r-2-ck", CreatedAt: "2026-01-01T00:00:00Z", PR: PRInfo{Owner: "o", Repo: "r", Number: 2}}
+	putReview(t, r)
+	r.checkpoint("shard-1.json", []byte(`{"ok":1}`))
+	r.checkpoint("bad\x00name", []byte(`{}`)) // the database refuses the whole statement
+	r.storeCheckpoints()
+	r.ckWrite.Lock() // the background round checkpoint started may be writing: it takes the files out meanwhile
+	r.ckMu.Lock()
+	_, kept := r.ckPending["shard-1.json"]
+	delete(r.ckPending, "bad\x00name") // the database takes writes again
+	r.ckMu.Unlock()
+	r.ckWrite.Unlock()
+	if !kept {
+		t.Fatal("a checkpoint the database refused was dropped")
+	}
+	r.storeCheckpoints()
+	var n int
+	if err := dbScan(`SELECT count(*) FROM review_files WHERE review_id = $1 AND name = 'shard-1.json'`, []any{r.ID}, &n); err != nil || n != 1 {
+		t.Fatalf("the kept checkpoint wasn't written on the next round: %d %v", n, err)
 	}
 }

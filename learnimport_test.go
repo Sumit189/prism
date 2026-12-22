@@ -114,13 +114,14 @@ func TestImportRulesAdminOnlyAndLimits(t *testing.T) {
 	}
 
 	// Discarding leaves the rules alone; a member can't decide an import either.
+	n0 := versionCount("acme", "api")
 	if w := do(t, h, "POST", "/api/learnings/acme/api/chat/"+m.ID, `{"action":"apply"}`, member); w.Code != 403 {
 		t.Fatalf("member applied: %d", w.Code)
 	}
 	if w := do(t, h, "POST", "/api/learnings/acme/api/chat/"+m.ID, `{"action":"discard"}`, tok); w.Code != 200 {
 		t.Fatalf("discard: %d %s", w.Code, w.Body)
 	}
-	if _, imp := lastImport("acme", "api"); imp == nil || rulesOf("acme", "api") != "- Keep this. <!-- from x fp=abc cat=bug at=t -->\n" || versionCount("acme", "api") != 0 {
+	if _, imp := lastImport("acme", "api"); imp == nil || rulesOf("acme", "api") != "- Keep this. <!-- from x fp=abc cat=bug at=t -->\n" || versionCount("acme", "api") != n0 {
 		t.Fatal("discard changed something")
 	}
 	if p := loadLearnChat("acme", "api")[1].Proposal; p.Status != "discarded" {
@@ -213,7 +214,7 @@ func TestImportRulesWithClaude(t *testing.T) {
 		t.Fatalf("rules after apply:\n%s", rulesOf("acme", "api"))
 	}
 	vs := ruleVersions("acme", "api")
-	if len(vs) != 1 || vs[0].Note != "Imported from GUIDE.md" {
+	if len(vs) == 0 || vs[0].Note != "Imported from GUIDE.md" || vs[0].Source != srcImport || vs[0].After != imp.Doc {
 		t.Fatalf("versions: %+v", vs)
 	}
 	if w := do(t, h, "GET", "/api/learnings/acme/api/versions", "", tok); !strings.Contains(w.Body.String(), "Imported from GUIDE.md") {
@@ -222,7 +223,7 @@ func TestImportRulesWithClaude(t *testing.T) {
 	if w := do(t, h, "POST", "/api/learnings/acme/api/chat/"+m.ID, `{"action":"apply"}`, tok); w.Code != 409 {
 		t.Fatalf("applied twice: %d", w.Code)
 	}
-	if err := restoreDream("acme", "api"); err != nil || rulesOf("acme", "api") != before {
+	if _, err := restoreDream("acme", "api", "admin"); err != nil || rulesOf("acme", "api") != before {
 		t.Fatalf("undo: %v\n%s", err, rulesOf("acme", "api"))
 	}
 	if _, imp := lastImport("acme", "api"); imp == nil || imp.Undone == "" {
@@ -298,7 +299,7 @@ func TestImportRulesBudgetAndFailure(t *testing.T) {
 	if got := rulesOf("acme", "api"); got != imp.Doc || !strings.HasPrefix(got, "## Imported from a.md\n\n- Rule. <!-- from import:a.md at=") {
 		t.Fatalf("rules: %q", got)
 	}
-	if vs := ruleVersions("acme", "api"); len(vs) != 1 || vs[0].Note != "Imported from a.md" {
+	if vs := ruleVersions("acme", "api"); len(vs) == 0 || vs[0].Note != "Imported from a.md" || vs[0].Source != srcImport {
 		t.Fatalf("versions: %+v", vs)
 	}
 

@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/rand/v2"
 	"strings"
 	"sync"
 	"time"
@@ -51,11 +50,7 @@ var slackSock = struct {
 
 // Knobs tests turn: how long to wait before reconnecting, how often to ping, and how long an acknowledgement may take.
 var (
-	slackBackoff = func(attempt int) time.Duration {
-		d := time.Second << min(attempt, 6) // 1s, 2s, 4s … 64s
-		d = min(d, time.Minute)
-		return d/2 + time.Duration(rand.Int64N(int64(d/2)+1)) // half to all of it: many prisms don't come back at once
-	}
+	slackBackoff   = func(attempt int) time.Duration { return jitter(backoff(attempt, time.Second, time.Minute)) } // recovery.go
 	slackPingEvery = 30 * time.Second
 	slackAckWithin = 3 * time.Second
 )

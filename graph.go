@@ -92,19 +92,29 @@ func scanGraphState(r pgx.Row) (*GraphState, error) {
 	return &s, err
 }
 
-// loadGraphState is the repository's row, nil when it has no graph yet.
+// loadGraphState is the repository's row, nil when it has no graph yet (or the database can't say: logged).
 func loadGraphState(repo string) *GraphState {
+	s, err := graphStateOf(repo)
+	if err != nil {
+		log.Printf("graph state of %s: %v", repo, err)
+	}
+	return s
+}
+
+// graphStateOf is the repository's row, nil with no error when it has no graph yet; a database error is returned,
+// for a review, which must not take "the database dropped" for "no graph" (it fails and is retried instead).
+func graphStateOf(repo string) (*GraphState, error) {
 	dbQueries.Add(1)
 	ctx, cancel := dbCtx()
 	defer cancel()
 	s, err := scanGraphState(pool().QueryRow(ctx, `SELECT `+graphStateCols+` FROM graph_state WHERE repo = $1`, strings.ToLower(repo)))
 	if err != nil {
-		if !noRows(err) {
-			log.Printf("graph state of %s: %v", repo, err)
+		if noRows(err) {
+			err = nil
 		}
-		return nil
+		return nil, err
 	}
-	return s
+	return s, nil
 }
 
 // graphStates is every repository's row, by key.
@@ -402,6 +412,18 @@ func buildGraph(owner, name string, o graphOpts) (*graphResult, error) {
 	d := graphDelta(before, after)
 	d.First = prev == nil || prev.BuiltAt == nil
 	d.Changed, d.Total = st.Changed, st.Files
+	if incremental { // what the description reads: files the graph holds or held, not a NOTES.md it never read
+		read := map[string]bool{}
+		for _, fg := range parsed {
+			read[fg.Path] = true
+		}
+		d.Changed = 0
+		for p := range changed {
+			if before.paths[p] || read[p] {
+				d.Changed++
+			}
+		}
+	}
 	log.Printf("code graph %s at %s: %s, %d files read (%d in the graph), %d symbols, %d interfaces in %s%s", full, shortSHA(head), st.Mode,
 		len(parsed), st.Files, st.Symbols, st.Ifaces, time.Since(t0).Round(time.Millisecond), map[bool]string{true: " (partial: " + note + ")", false: ""}[partial])
 	if err := matchEdgesFor(full); err != nil {
@@ -483,7 +505,14 @@ func readAndParse(dir string, fs []treeFile) ([]*FileGraph, bool) {
 				if err != nil || graphSkipContent(f.path, b) != "" {
 					continue
 				}
-				out[i] = res{extractFile(f.path, b), f.sha, len(b)}
+				func() { // an extractor's panic on an odd file skips that file, never the process
+					defer func() {
+						if p := recover(); p != nil {
+							log.Printf("code graph: reading %s panicked: %v", f.path, p)
+						}
+					}()
+					out[i] = res{extractFile(f.path, b), f.sha, len(b)}
+				}()
 			}
 		}()
 	}
@@ -587,6 +616,7 @@ func fileSetChanged(before, after map[string]bool) bool {
 type refRow struct {
 	path, from, to, kind, spec string
 	line                       int
+	id                         int64 // the row's id (staleImports): its to_name is updated in place
 }
 
 // writeGraph replaces the rows of the files read (all of the repository's, on a full build) in one transaction.
@@ -612,12 +642,13 @@ func writeGraph(key string, parsed []*FileGraph, incremental bool, drop []string
 				return err
 			}
 		}
-		if len(reresolve) > 0 {
-			var ps []string
-			for _, r := range reresolve {
-				ps = append(ps, r.path)
+		if len(reresolve) > 0 { // only the imports whose target changed, each updated in place
+			ids, tos := make([]int64, len(reresolve)), make([]string, len(reresolve))
+			for i, r := range reresolve {
+				ids[i], tos[i] = r.id, clipRunes(validText(r.to), 300)
 			}
-			if _, err := tx.Exec(ctx, `DELETE FROM code_refs WHERE repo = $1 AND kind = 'import' AND path = ANY($2)`, key, ps); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE code_refs SET to_name = u.to_name FROM unnest($2::bigint[], $3::text[]) AS u(id, to_name)
+				WHERE code_refs.repo = $1 AND code_refs.id = u.id`, key, ids, tos); err != nil {
 				return err
 			}
 		}
@@ -651,9 +682,6 @@ func writeGraph(key string, parsed []*FileGraph, incremental bool, drop []string
 		for _, x := range fg.Ifaces {
 			ifaces = append(ifaces, []any{key, x.Kind, validText(x.Key), fg.Path, x.Line, idOf(x.Sym), clipRunes(validText(x.Detail), 120)})
 		}
-	}
-	for _, r := range reresolve {
-		refs = append(refs, []any{key, r.path, r.line, r.from, r.to, r.kind, r.spec})
 	}
 	for _, c := range []struct {
 		table string
@@ -973,22 +1001,27 @@ func (ix *fileIndex) bySuffix(p string) string {
 	return ""
 }
 
-// staleImports re-resolves the imports of the files a build didn't read again (files came or went).
+// staleImports re-resolves the imports of the files a build didn't read again (files came or went), and returns those
+// whose target changed: only they are written (writeGraph), not every import of the repository. The read touches
+// import rows only (code_refs_import).
 func staleImports(key string, ix *fileIndex, changed map[string]bool) []refRow {
 	var out []refRow
-	dbRows(`SELECT r.path, r.line, r.from_symbol, r.to_name, r.spec, f.lang FROM code_refs r JOIN code_files f ON f.repo = r.repo AND f.path = r.path
+	dbRows(`SELECT r.id, r.path, r.line, r.from_symbol, r.to_name, r.spec, f.lang FROM code_refs r JOIN code_files f ON f.repo = r.repo AND f.path = r.path
 		WHERE r.repo = $1 AND r.kind = 'import'`, []any{key}, func(r pgx.Rows) error {
 		var x refRow
 		var lang string
-		if err := r.Scan(&x.path, &x.line, &x.from, &x.to, &x.spec, &lang); err != nil {
+		if err := r.Scan(&x.id, &x.path, &x.line, &x.from, &x.to, &x.spec, &lang); err != nil {
 			return err
 		}
 		if changed[x.path] {
 			return nil
 		}
 		x.kind = "import"
+		was := x.to
 		x.to, _ = ix.resolve(lang, x.path, x.spec)
-		out = append(out, x)
+		if clipRunes(validText(x.to), 300) != was {
+			out = append(out, x)
+		}
 		return nil
 	})
 	return out

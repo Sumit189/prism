@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -105,20 +106,34 @@ func TestRecoverReviews(t *testing.T) {
 func TestSweepStore(t *testing.T) {
 	testHome(t)
 	old := time.Now().Add(-time.Hour)
-	for _, r := range []*Review{{ID: "idle", Status: "done"}, {ID: "busy", Status: "running"}, {ID: "fresh", Status: "done"}} {
+	var held *Review
+	for _, r := range []*Review{{ID: "idle", Status: "done"}, {ID: "busy", Status: "running"}, {ID: "fresh", Status: "done"}, {ID: "held", Status: "done"}} {
 		r.CreatedAt = old.Format(time.RFC3339)
 		putReview(t, r)
 		r.used = old
+		if r.ID == "held" {
+			held = r
+		}
 	}
-	getReview("fresh") // just used
+	release := held.hold() // background work (a description re-check) holds it across model runs
+	getReview("fresh")     // just used
 	sweepStore()
 	store.Lock()
 	_, idle := store.m["idle"]
 	_, busy := store.m["busy"]
 	_, fresh := store.m["fresh"]
+	_, kept := store.m["held"]
 	store.Unlock()
-	if idle || !busy || !fresh {
-		t.Fatalf("idle %v busy %v fresh %v", idle, busy, fresh)
+	if idle || !busy || !fresh || !kept {
+		t.Fatalf("idle %v busy %v fresh %v held %v", idle, busy, fresh, kept)
+	}
+	release()
+	sweepStore()
+	store.Lock()
+	_, kept = store.m["held"]
+	store.Unlock()
+	if kept {
+		t.Fatal("a review let go of stays in memory")
 	}
 	if getReview("idle") == nil {
 		t.Fatal("a swept review is gone from the database")
@@ -204,5 +219,62 @@ func TestEvalCaseFromDatabase(t *testing.T) {
 		if readFile(filepath.Join(cases[0].ReviewDir, f)) == "" {
 			t.Errorf("%s not written for the replay", f)
 		}
+	}
+}
+
+// A database a 1.0 prism made has rule_versions and repo_edges without the columns added since: opening it adds them
+// (CREATE TABLE IF NOT EXISTS alone leaves the old tables as they are, and the rule_versions_batch index then failed).
+func TestOpenDBUpgradesOldTables(t *testing.T) {
+	testHome(t)
+	var schema string
+	if err := dbScan(`SELECT current_schema()`, nil, &schema); err != nil {
+		t.Fatal(err)
+	}
+	old := `DROP TABLE rule_versions; DROP TABLE repo_edges CASCADE;
+CREATE TABLE rule_versions (
+  id   bigserial PRIMARY KEY,
+  repo text NOT NULL,
+  at   timestamptz NOT NULL DEFAULT now(),
+  body text NOT NULL,
+  note text NOT NULL DEFAULT ''
+);
+CREATE TABLE repo_edges (
+  id             bigserial PRIMARY KEY,
+  from_repo      text NOT NULL,
+  to_repo        text NOT NULL,
+  kind           text NOT NULL,
+  status         text NOT NULL,
+  note           text NOT NULL DEFAULT '',
+  evidence       jsonb NOT NULL DEFAULT '[]',
+  evidence_count integer NOT NULL DEFAULT 0,
+  strength       integer NOT NULL DEFAULT 0,
+  created_by     text NOT NULL DEFAULT '',
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO rule_versions (repo, body, note) VALUES ('acme/api', '- old rule', 'Dreaming');`
+	if err := dbExec(old); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(testDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := openDB(ctx, u.String()); err != nil {
+		t.Fatalf("a 1.0 database doesn't open: %v", err)
+	}
+	var who, batch string
+	var auto bool
+	if err := dbScan(`SELECT who, batch, auto FROM rule_versions WHERE repo = 'acme/api'`, nil, &who, &batch, &auto); err != nil {
+		t.Fatalf("the old row with the new columns: %v", err)
+	}
+	if err := dbExec(`INSERT INTO repo_edges (from_repo, to_repo, kind, status, contract, stale_nights, stale_reason)
+		VALUES ('acme/web', 'acme/api', 'admin', 'active', 'c', 1, 'r')`); err != nil {
+		t.Fatalf("repo_edges lacks its new columns: %v", err)
 	}
 }

@@ -27,6 +27,9 @@ const listFrom = ` FROM reviews r LEFT JOIN pull_requests p ON p.repo = r.repo A
 // closedSQL: the pull request merged or closed, so the review can't be posted (prClosed).
 const closedSQL = `coalesce(p.state IN ('merged', 'closed'), false)`
 
+// resumedSQL: the review stopped and another continued it (resumed_by): that one carries on, so this one isn't failed.
+const resumedSQL = `r.card->>'resumed_by' IS NOT NULL`
+
 // listTabs are the Reviews page's tabs as SQL on reviews r joined to pull_requests p, the single source of the tab
 // rules (STATUS_TABS in ui/app.js holds only their keys and labels): a review of a merged or closed pull request is
 // only under Closed (and All), and Waiting to post is a finished, unposted review whose posting waits for a person
@@ -36,7 +39,7 @@ var listTabs = map[string]string{
 	"triage":    `r.status = 'done' AND NOT r.submitted AND r.held AND NOT ` + closedSQL,
 	"running":   `r.status = 'running' AND NOT ` + closedSQL,
 	"submitted": `r.submitted AND NOT ` + closedSQL,
-	"failed":    `r.status = 'error' AND NOT ` + closedSQL,
+	"failed":    `r.status = 'error' AND NOT ` + resumedSQL + ` AND NOT ` + closedSQL,
 	"closed":    closedSQL,
 }
 
@@ -44,7 +47,7 @@ var listTabs = map[string]string{
 var tabKeys = []string{"", "triage", "running", "submitted", "failed", "closed"}
 
 // tabMatch is listTabs for a review's own fields.
-func tabMatch(tab, status string, submitted, held bool, prState string) bool {
+func tabMatch(tab, status string, submitted, held, resumed bool, prState string) bool {
 	closed := prClosed(prState)
 	switch tab {
 	case "triage":
@@ -54,7 +57,7 @@ func tabMatch(tab, status string, submitted, held bool, prState string) bool {
 	case "submitted":
 		return submitted && !closed
 	case "failed":
-		return status == "error" && !closed
+		return status == "error" && !resumed && !closed
 	case "closed":
 		return closed
 	}
@@ -198,7 +201,7 @@ func listReviews(q listQuery) (listPage, error) {
 		}
 		if rv != nil { // live: it may have moved tab since it was saved
 			rv.mu.Lock()
-			ok := tabMatch(q.Status, rv.Status, rv.Submitted != nil, rv.heldLocked(), prState)
+			ok := tabMatch(q.Status, rv.Status, rv.Submitted != nil, rv.heldLocked(), rv.ResumedBy != "", prState)
 			rv.mu.Unlock()
 			if !ok {
 				return nil
@@ -318,12 +321,12 @@ var repoSummarySQL = `SELECT r.repo, max(r.repo_name), count(*),
 	coalesce(sum(r.refuted) FILTER (WHERE r.created_at > $1), 0)` + listFrom + `
 	GROUP BY r.repo ORDER BY max(r.created_at) DESC, r.repo`
 
-// summaryCardsSQL is Needs attention (waiting to post by risk then newest: tag 0; failed, not stopped, since $1: tag
-// 1), the newest reviews (tag 2) and the reviews whose ids are $2 (tag 3), in one statement.
+// summaryCardsSQL is Needs attention (waiting to post by risk then newest: tag 0; failed, not stopped or continued,
+// since $1: tag 1), the newest reviews (tag 2) and the reviews whose ids are $2 (tag 3), in one statement.
 var summaryCardsSQL = strings.Join([]string{
 	fmt.Sprintf(`(SELECT 0 AS tag, %s%s WHERE %s ORDER BY CASE r.risk WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
 		r.created_at DESC, r.id DESC LIMIT %d)`, cardSel, listFrom, listTabs["triage"], summaryAttention),
-	fmt.Sprintf(`(SELECT 1, %s%s WHERE r.status = 'error' AND NOT r.stopped AND r.created_at > $1 ORDER BY r.created_at DESC, r.id DESC LIMIT %d)`,
+	fmt.Sprintf(`(SELECT 1, %s%s WHERE r.status = 'error' AND NOT r.stopped AND NOT `+resumedSQL+` AND r.created_at > $1 ORDER BY r.created_at DESC, r.id DESC LIMIT %d)`,
 		cardSel, listFrom, summaryAttention),
 	fmt.Sprintf(`(SELECT 2, %s%s ORDER BY r.created_at DESC, r.id DESC LIMIT %d)`, cardSel, listFrom, summaryLatest),
 	fmt.Sprintf(`(SELECT 3, %s%s WHERE r.id = ANY($2))`, cardSel, listFrom),

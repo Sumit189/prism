@@ -5,10 +5,14 @@ package main
 // from apiRoutes (server.go) through the same api wrapper as every other area.
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -79,8 +83,17 @@ func reviewRoutes(api registrar) {
 		if !replay {
 			prStateRefresh(owner, name, num, st)
 		}
+		fields := reviewPRFields(owner, name, num, st)
+		rv.mu.Lock()
+		posted := rv.Status == "done" && rv.Submitted != nil
+		rv.mu.Unlock()
+		if posted { // the page offers "Post comment" only on the newest review of the pull request (postMore)
+			if newer := newerReview(rv); newer != "" {
+				fields["stale"], fields["newer"] = true, newer
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Write(withFields(rv.snapshot(), reviewPRFields(owner, name, num, st)))
+		w.Write(withFields(rv.snapshot(), fields))
 		return nil, nil
 	})
 
@@ -198,11 +211,52 @@ func reviewRoutes(api registrar) {
 		for _, c := range in.Comments {
 			bodies[c.FindingID] = c.Body
 		}
+		// the PR's posting lock, as autoPost and postMore take it: two reviews of one PR posted at once (or this and
+		// a postMore) must not both put the same finding on the same lines (autoPost holds it around submitReview)
+		defer lockPRPosts(rv.PR.Owner, rv.PR.Repo, rv.PR.Number)()
 		url, err := submitReview(rv, in.Event, in.Body, bodies, false)
 		if err != nil {
 			return nil, err
 		}
+		noteAudit(r, "", "github", url, "findings", slices.Sorted(maps.Keys(bodies))) // what this person posted as prism (bodies: what was posted), and where
 		return map[string]string{"url": url}, nil
+	})
+
+	// findings ticked after the review was posted (by prism or a person), posted as one more comment review
+	api("POST /api/reviews/{id}/more", func(w http.ResponseWriter, r *http.Request) (any, error) {
+		rv, err := find(r)
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			Comments []struct {
+				FindingID string `json:"finding_id"`
+				Body      string `json:"body"`
+			} `json:"comments"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		if !mayPost(whoFrom(r)) {
+			return nil, codeErr{403, "sign in to post a review"}
+		}
+		if len(in.Comments) == 0 {
+			return nil, codeErr{400, "choose at least one comment to post"}
+		}
+		bodies := map[string]string{}
+		for _, c := range in.Comments {
+			if strings.TrimSpace(c.Body) == "" {
+				return nil, codeErr{400, "a comment can't be empty"}
+			}
+			bodies[c.FindingID] = c.Body
+		}
+		noteAudit(r, "", "pr", fmt.Sprintf("%s/%s#%d", rv.PR.Owner, rv.PR.Repo, rv.PR.Number), "comments", len(bodies))
+		url, n, err := postMore(rv, bodies)
+		if err != nil {
+			return nil, err
+		}
+		noteAudit(r, "", "github", url, "findings", slices.Sorted(maps.Keys(bodies))) // what this person posted as prism (bodies: what was posted), and where
+		return map[string]any{"url": url, "posted": n}, nil
 	})
 
 	api("POST /api/reviews/{id}/learn", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -211,39 +265,51 @@ func reviewRoutes(api registrar) {
 			return nil, err
 		}
 		var in struct {
-			Text      string `json:"text"`
-			FindingID string `json:"finding_id"` // optional: also records the finding as dismissed
+			FindingID string `json:"finding_id"` // "Bypass": set this finding aside
+			Kind      string `json:"kind"`       // why, accepted | notours | na | wrong (bypassKinds)
+			Note      string `json:"note"`       // optional: said in the thread, and the repo's new rule
 		}
 		if err := decode(r, &in); err != nil {
 			return nil, err
 		}
-		text := strings.TrimSpace(in.Text)
-		if text == "" && in.FindingID == "" {
-			return nil, codeErr{400, "empty learning"}
+		if in.FindingID == "" { // rules are written by an admin (PUT /api/learnings) or taught through a finding
+			return nil, codeErr{400, "finding_id is required"}
 		}
-		out := map[string]any{"ok": true}
-		var f *Finding
-		if in.FindingID != "" {
-			proposed, err := recordDismiss(rv, in.FindingID, text)
-			if err != nil {
-				return nil, err
-			}
-			if proposed != "" {
-				out["proposed"] = proposed
-			}
-			rv.mu.Lock()
-			for _, x := range rv.Findings {
-				if x.ID == in.FindingID {
-					c := *x
-					f = &c
-				}
-			}
-			rv.mu.Unlock()
+		me := whoFrom(r)
+		if !mayPost(me) { // a bypass may reply on the pull request
+			return nil, codeErr{403, "sign in to bypass a finding"}
 		}
-		if text == "" {
-			return out, nil
+		noteAudit(r, "", "pr", fmt.Sprintf("%s/%s#%d", rv.PR.Owner, rv.PR.Repo, rv.PR.Number), "finding", in.FindingID, "kind", in.Kind)
+		// the reply on GitHub is the server's (bypassReply), from the reason and the note: the page sends no reply text
+		said, f, proposed, protected, err := bypassFinding(rv, in.FindingID, in.Kind, in.Note, cmp.Or(me.Name, auditActor(r)), me.Admin)
+		if said != "" {
+			noteAudit(r, "", "github", said, "posted_reply", true) // kept even if what follows fails (runAudited)
 		}
-		return out, addLearning(rv.PR.Owner, rv.PR.Repo, text, rv.PR.URL, f)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"ok": true, "finding": f}
+		if said != "" {
+			out["github"] = said
+		}
+		if proposed != "" {
+			out["proposed"] = proposed
+		}
+		rule := bypassRule(in.Note)
+		switch {
+		case rule == "":
+		case (protected || protectedNote(rule)) && !me.Admin: // security, data and high-severity bugs are taught only through an admin, whatever finding the note is on
+			out["learned"] = "none" // too short to be a rule: nothing goes to an admin, and nothing says it did
+			if proposeFromReply(rv.PR.Owner, rv.PR.Repo, rv.PR.Number, &f, rule, cmp.Or(me.Name, auditActor(r))) {
+				noteAudit(r, "", "rule", rule)
+				out["learned"] = "proposal"
+			}
+		default:
+			noteAudit(r, "", "rule", rule)
+			out["learned"] = "rule"
+			return out, addLearningAs(rv.PR.Owner, rv.PR.Repo, rule, rv.PR.URL, &f, ruleMeta{By: cmp.Or(me.Name, requester(r)), Source: srcBypass, PRs: []int{rv.PR.Number}, Note: "Bypass note on a finding"})
+		}
+		return out, nil
 	})
 	// Check GitHub now: refreshes what happened to this PR's posted comments without waiting for the poll.
 	api("POST /api/reviews/{id}/watch", func(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -306,4 +372,26 @@ func find(r *http.Request) (*Review, error) {
 		return rv, nil
 	}
 	return nil, codeErr{404, "review not found"}
+}
+
+// newerReview is the review that took over from rv for posting: the one it was run again as, the one that replaced
+// it, or the newest finished or running review of its pull request created after it ("" when rv is the newest). One
+// query, not every review of the pull request loaded: the page asks on every open and redraw. postMore keeps the
+// full check (reviewStale) under the pull request's lock.
+func newerReview(rv *Review) string {
+	rv.mu.Lock()
+	owner, name, num, at, id, repl, again := rv.PR.Owner, rv.PR.Repo, rv.PR.Number, rv.created, rv.ID, rv.ReplacedBy, rv.GuidedRerun
+	if at.IsZero() {
+		at, _ = time.Parse(time.RFC3339, rv.CreatedAt)
+	}
+	rv.mu.Unlock()
+	if s := cmp.Or(again, repl); s != "" {
+		return s
+	}
+	var newer string
+	if err := dbScan(`SELECT id FROM reviews WHERE repo = $1 AND number = $2 AND NOT replay AND id <> $4 AND status IN ('done', 'running')
+		AND (created_at, id) > ($3::timestamptz, $4) ORDER BY created_at DESC, id DESC LIMIT 1`, []any{repoKey(owner, name), num, at, id}, &newer); err != nil && !noRows(err) {
+		log.Printf("newer review of %s: %v", id, err)
+	}
+	return newer
 }

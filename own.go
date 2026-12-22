@@ -13,7 +13,7 @@ package main
 // A comment without a marker by the same login is a person's. Every comment prism posts carries a marker: findings
 // (prism:fp=), the summary comment (prism:sticky), review bodies (prism:summary), answers to mentions (prism:mention,
 // budget and failure notices and change replies included), thread replies (prism:reply) and the questions about a
-// merged PR's lessons (prism:ask, asks.go). Text prism posts for a
+// PR's lessons (prism:ask, asks.go; in its reply before the merge, asks_early.go). Text prism posts for a
 // model or a person has the marker syntax broken (safeText, defuseMarkers: markerRe covers every marker), so no one
 // can make prism post a marker. The limit: the person whose login prism shares can write a marker line in their own
 // comment by hand, and prism then reads it as its own after a restart (in this process postedIDs decides). That only
@@ -37,7 +37,7 @@ const (
 // ownMarker is one of prism's identity markers, alone on its line, as prism writes it. Anchored to the line start, a
 // quoted marker ("> <!-- prism:...") never counts; read on the raw body, a marker after a code block the model left
 // open still does. sfp markers are data inside prism's comments, not identity: the "u" one sits mid-line.
-var ownMarker = regexp.MustCompile(`(?m)^<!-- prism:(?:fp=[0-9a-f]{12}(?: [^>\n]*)?|sticky|summary|mention id=[0-9]+|reply fp=[0-9a-f]{12}|ask key=[0-9a-f]{12}) -->[ \t]*\r?$`)
+var ownMarker = regexp.MustCompile(`(?m)^<!-- prism:(?:fp=[0-9a-f]{12}(?: [^>\n]*)?|sticky|summary|diagrams|mention id=[0-9]+|reply fp=[0-9a-f]{12}|ask key=[0-9a-f]{12}) -->[ \t]*\r?$`)
 
 // summaryMarker marks a review body prism posted.
 const summaryMarker = "<!-- prism:summary -->"
@@ -114,6 +114,50 @@ func notePosted(kind string, id int64) {
 	postedIDs.put(postedKey(kind, id), struct{}{})
 }
 
+// ---- posting prism's comments: the one place that writes a comment or a reply to GitHub ----
+//
+// Every comment and thread reply prism posts, and every edit of one, goes through these three, and each new post is
+// recorded as prism's (notePosted) the same way. The callers keep their own variables (askReply, askComment, askEdit,
+// replyToThread, postIssueComment, editReviewComment, upsertSticky) as test seams. A review goes through postReview
+// (server.go), and an edit that recovery.go must retry through editOwnComment (hookevents.go).
+
+// ghPosted is GitHub's answer to a post: id is 0 (and the link "") when GitHub accepted it but its answer was lost.
+type ghPosted struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url"`
+}
+
+// postThreadReply posts a reply in a review thread (top is the thread's first comment).
+func postThreadReply(owner, name string, num int, top int64, body string) (ghPosted, error) {
+	var out ghPosted
+	path := fmt.Sprintf("repos/%s/%s/pulls/%d/comments/%d/replies", owner, name, num, top)
+	err := newGH().write("POST", path, map[string]any{"body": body}, &out)
+	if err == nil {
+		notePosted(kindReviewComment, out.ID)
+	}
+	return out, err
+}
+
+// postConversationComment posts a comment in the pull request's conversation.
+func postConversationComment(owner, name string, num int, body string) (ghPosted, error) {
+	var out ghPosted
+	path := fmt.Sprintf("repos/%s/%s/issues/%d/comments", owner, name, num)
+	err := newGH().write("POST", path, map[string]any{"body": body}, &out)
+	if err == nil {
+		notePosted(kindIssueComment, out.ID)
+	}
+	return out, err
+}
+
+// editCommentText replaces the text of one of prism's own comments (kind: kindIssueComment or kindReviewComment).
+func editCommentText(owner, name, kind string, id int64, body string) error {
+	path := fmt.Sprintf("repos/%s/%s/issues/comments/%d", owner, name, id)
+	if kind == kindReviewComment {
+		path = fmt.Sprintf("repos/%s/%s/pulls/comments/%d", owner, name, id)
+	}
+	return newGH().write("PATCH", path, map[string]any{"body": body}, nil)
+}
+
 func postedByPrism(kind string, id int64) bool {
 	_, ok := postedIDs.get(postedKey(kind, id))
 	return ok
@@ -163,11 +207,11 @@ var fpMarkerLine = regexp.MustCompile(`(?m)^<!-- prism:fp=([0-9a-f]{12})(?: [^>\
 // last one in the body (prism appends it), never from text above it.
 func threadFP(first ghThreadComment, me string) string {
 	if !isPrismComment(kindReviewComment, first.DatabaseID, first.Author.Login, first.Body, me) {
-		return ""
+		return editedFP(first, me) // a person edited prism's comment and took its marker out (hook_prism_own.go)
 	}
 	ms := fpMarkerLine.FindAllStringSubmatch(first.Body, -1)
 	if len(ms) == 0 {
-		return ""
+		return editedFP(first, me)
 	}
 	return ms[len(ms)-1][1]
 }

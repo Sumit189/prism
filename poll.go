@@ -19,7 +19,7 @@ package main
 //     goes through the webhook's own decision (handleGitHubEvent, mentionHook): the same call-word parsing, write
 //     access, own-comment and dedupe rules (firstTimeKept, kept in the database so webhook and poll, and a restart,
 //     answer each comment once). The cursor starts at the first poll: old comments are never answered.
-//   - Every poll gives way to the rate-limit guard (ratelimit.go) and spreads its repositories across its interval,
+//   - Every poll gives way to the rate-limit guard (recovery.go) and spreads its repositories across its interval,
 //     with ±10% jitter, instead of asking about all of them at once.
 //
 // prism never creates webhooks and never needs admin rights: an admin adds the webhook by hand (Settings >
@@ -31,6 +31,7 @@ import (
 	"log"
 	"maps"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -241,6 +242,7 @@ type repoWork struct {
 	States      *prPollTarget // pull requests whose state is asked (prstate.go)
 	Merged      *RepoCfg      // recently merged PRs are read (merged.go)
 	Watch       []int         // pull requests whose posted comments are followed (watch.go)
+	Changes     bool          // edited and deleted comments are looked for (hook_repo_poll.go)
 }
 
 // watchWork gathers the pass's work by repository.
@@ -267,8 +269,15 @@ func watchWork() []*repoWork {
 			w.Watch = append(w.Watch, t.Num)
 		}
 	}
+	for _, c := range getSettings().Repos {
+		get(c.repoOwner(), c.repoName()).Changes = true
+	}
 	out := make([]*repoWork, 0, len(by))
 	for _, k := range slices.Sorted(maps.Keys(by)) {
+		// an archived or deleted repository is not polled (hook_repo.go); its data stays
+		if c, ok := repoConfig(by[k].Owner, by[k].Name); ok && repoStopped(c) != "" {
+			continue
+		}
 		out = append(out, by[k])
 	}
 	return out
@@ -284,6 +293,10 @@ func pollRepo(w *repoWork) bool {
 	if paused, _ := pollPaused(); paused {
 		return false
 	}
+	if _, listed := repoConfig(w.Owner, w.Name); listed && !repoGoneCheck(w.Owner, w.Name) {
+		markSwept(key, now) // in Problems now; the next pass asks again
+		return true
+	}
 	if w.States != nil {
 		pollPRStatesOf(*w.States) // unposted and running reviews whose PR closed without a webhook
 	}
@@ -294,6 +307,9 @@ func pollRepo(w *repoWork) bool {
 		if _, err := watchPR(w.Owner, w.Name, num); err != nil {
 			log.Printf("watch %s/%s#%d: %v", w.Owner, w.Name, num, err)
 		}
+	}
+	if w.Changes {
+		pollChangesOf(w.Owner, w.Name) // edits and deletions a webhook would have delivered
 	}
 	markSwept(key, now)
 	return true
@@ -318,10 +334,19 @@ func watchPass() int {
 	return n
 }
 
-// pruneHandled forgets handled comments older than 30 days: the mention poll never looks back that far.
+// pruneHandled forgets handled comments older than 30 days: the mention poll never looks back that far. Facts that
+// must outlive that are kept: a review command already handled is never started again (editNow), a comment a person
+// edited is never edited over by prism (personEdited), and a summary a person edited is still found (editedSummaryIDs),
+// however long the pull request stays open. They are one small row per command or edit.
 func pruneHandled() {
-	if err := dbExec(`DELETE FROM handled_comments WHERE at < $1`, pollClock().AddDate(0, 0, -handledKeepDays)); err != nil {
+	if err := dbExec(`DELETE FROM handled_comments WHERE at < $1 AND key NOT LIKE 'review:%'`, pollClock().AddDate(0, 0, -handledKeepDays)); err != nil {
 		log.Printf("handled comments: %v", err)
+	}
+	if err := dbExec(`DELETE FROM hook_handled WHERE at < $1 AND kind NOT IN ('prism_edited', 'summary_edited')`, pollClock().AddDate(0, 0, -handledKeepDays)); err != nil {
+		log.Printf("handled events: %v", err)
+	}
+	if err := dbExec(`DELETE FROM mention_answers WHERE at < $1`, pollClock().AddDate(0, 0, -handledKeepDays)); err != nil {
+		log.Printf("answers to questions: %v", err)
 	}
 }
 
@@ -388,38 +413,119 @@ type polledPR struct {
 	Number    int       `json:"number"`
 	UpdatedAt time.Time `json:"updatedAt"`
 	Comments  struct {
-		Nodes []polledComment `json:"nodes"`
+		TotalCount int             `json:"totalCount"`
+		Nodes      []polledComment `json:"nodes"`
 	} `json:"comments"`
+	Reviews struct { // review bodies, which may ask prism something too (hook_mentions_edit.go)
+		TotalCount int             `json:"totalCount"`
+		Nodes      []polledComment `json:"nodes"`
+	} `json:"reviews"`
 	ReviewThreads struct {
-		Nodes []struct {
+		TotalCount int `json:"totalCount"`
+		Nodes      []struct {
 			DiffSide string `json:"diffSide"`
 			Comments struct {
-				Nodes []polledComment `json:"nodes"`
+				TotalCount int             `json:"totalCount"`
+				Nodes      []polledComment `json:"nodes"`
 			} `json:"comments"`
 		} `json:"nodes"`
 	} `json:"reviewThreads"`
 }
 
 // mentionPollQuery reads, in one request, the recent comments of the 30 open pull requests updated last (after the
-// page cursor): the last 20 of each conversation, and the last 10 comments of each of its last 20 review threads
-// (about 7 points of GraphQL cost).
+// page cursor): the last 20 of each conversation, the bodies of its last 20 reviews, and the last 10 comments of each
+// of its last 20 review threads (about 8 points of GraphQL cost), with how many there are of each. A pull request
+// with more than that is read in full from the REST lists (polledRest), so no comment is skipped by a count.
 const mentionPollQuery = `query($owner:String!,$name:String!,$after:String){rateLimit{limit remaining resetAt cost}
 repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:30,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{
 number updatedAt
-comments(last:20){nodes{databaseId body url createdAt author{login __typename}}}
-reviewThreads(last:20){nodes{diffSide comments(last:10){nodes{databaseId body url createdAt author{login __typename}
+comments(last:20){totalCount nodes{databaseId body url createdAt author{login __typename}}}
+reviews(last:20){totalCount nodes{databaseId body url createdAt author{login __typename}}}
+reviewThreads(last:20){totalCount nodes{diffSide comments(last:10){totalCount nodes{databaseId body url createdAt author{login __typename}
 path line startLine originalLine diffHunk replyTo{databaseId}}}}}}}}}`
 
-// mentionPollPages bounds the pages of 30 pull requests one poll reads: more than 30 updated since the cursor (a
-// busy repository, or the look back after prism was down) are read on, not skipped by moving the cursor past them.
-const mentionPollPages = 4
+// polledItem is a comment (or a review body) the poll found, with the event it is handed on as.
+type polledItem struct {
+	event string // issue_comment | pull_request_review_comment | pull_request_review
+	c     polledComment
+	side  string // a review comment's diff side
+}
 
-// fetchPolledPRs runs mentionPollQuery, page after page while the pull requests were updated after since. A variable
-// so tests can stand in for GitHub.
+// polledRest reads in full, from GitHub's REST lists, what mentionPollQuery cut short on one pull request: its
+// conversation (conv), its review comments (threads) or its reviews, each since lower. A variable so tests can stand
+// in for GitHub.
+var polledRest = func(owner, name string, num int, lower time.Time, conv, threads, reviews bool) ([]polledItem, error) {
+	type restComment struct {
+		ID          int64     `json:"id"`
+		Body        string    `json:"body"`
+		HTMLURL     string    `json:"html_url"`
+		CreatedAt   time.Time `json:"created_at"`
+		SubmittedAt time.Time `json:"submitted_at"` // a review
+		User        *struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"user"`
+		Path         string `json:"path"`
+		Line         int    `json:"line"`
+		StartLine    int    `json:"start_line"`
+		OriginalLine int    `json:"original_line"`
+		DiffHunk     string `json:"diff_hunk"`
+		InReplyTo    int64  `json:"in_reply_to_id"`
+		Side         string `json:"side"`
+	}
+	since := url.QueryEscape(lower.UTC().Format(time.RFC3339))
+	var out []polledItem
+	for _, l := range []struct {
+		on    bool
+		event string
+		path  string
+	}{
+		{conv, "issue_comment", fmt.Sprintf("repos/%s/%s/issues/%d/comments?since=%s", owner, name, num, since)},
+		{threads, "pull_request_review_comment", fmt.Sprintf("repos/%s/%s/pulls/%d/comments?since=%s", owner, name, num, since)},
+		{reviews, "pull_request_review", fmt.Sprintf("repos/%s/%s/pulls/%d/reviews", owner, name, num)},
+	} {
+		if !l.on {
+			continue
+		}
+		cs, _, err := listComments(l.path)
+		if err != nil {
+			return nil, err
+		}
+		for _, x := range cs {
+			var r restComment
+			if json.Unmarshal(x.raw, &r) != nil {
+				continue
+			}
+			pc := polledComment{DatabaseID: r.ID, Body: r.Body, URL: r.HTMLURL, CreatedAt: r.CreatedAt, Path: r.Path, Line: r.Line,
+				StartLine: r.StartLine, OriginalLine: r.OriginalLine, DiffHunk: r.DiffHunk}
+			if l.event == "pull_request_review" {
+				pc.CreatedAt = r.SubmittedAt
+			}
+			if r.User != nil {
+				typ := "User"
+				if r.User.Type == "Bot" {
+					typ = "Bot"
+				}
+				pc.Author = &polledAuthor{Login: r.User.Login, Typename: typ}
+			}
+			if r.InReplyTo != 0 {
+				pc.ReplyTo = &struct {
+					DatabaseID int64 `json:"databaseId"`
+				}{r.InReplyTo}
+			}
+			out = append(out, polledItem{l.event, pc, r.Side})
+		}
+	}
+	return out, nil
+}
+
+// fetchPolledPRs runs mentionPollQuery, page after page while the pull requests were updated after since: every
+// pull request updated since the cursor is read (a busy repository, or the look back after prism was down), none
+// skipped by a page count. A variable so tests can stand in for GitHub.
 var fetchPolledPRs = func(owner, name string, since time.Time) ([]polledPR, error) {
 	var out []polledPR
 	var after any // nil: the first page
-	for page := 0; page < mentionPollPages; page++ {
+	for {
 		var res struct {
 			RateLimit struct {
 				Limit     int    `json:"limit"`
@@ -444,9 +550,6 @@ var fetchPolledPRs = func(owner, name string, since time.Time) ([]polledPR, erro
 		out = append(out, prs.Nodes...)
 		if !prs.PageInfo.HasNextPage || prs.PageInfo.EndCursor == "" || len(prs.Nodes) == 0 || !prs.Nodes[len(prs.Nodes)-1].UpdatedAt.After(since) {
 			break
-		}
-		if page == mentionPollPages-1 {
-			log.Printf("mention poll of %s/%s: more than %d pull requests changed since the last poll; the older ones are not read", owner, name, mentionPollPages*30)
 		}
 		after = prs.PageInfo.EndCursor
 	}
@@ -496,25 +599,68 @@ func pollMentions(c RepoCfg) bool {
 		log.Printf("mention poll of %s: %v", c.Repo, err)
 		return true
 	}
+	// failed: the earliest comment whose handling said "not decided yet" (a 5xx: write access unknown): the cursor stays
+	// before it and the next tick reads it again, rather than moving past it for good
+	var failed time.Time
+	retry := func(cm polledComment, again bool) {
+		if again && (failed.IsZero() || cm.CreatedAt.Before(failed)) {
+			failed = cm.CreatedAt
+		}
+	}
 	for _, pr := range prs {
 		if !pr.UpdatedAt.After(lower) {
 			break // newest first: the rest didn't change either
 		}
 		for _, cm := range pr.Comments.Nodes {
 			if cm.CreatedAt.After(lower) {
-				feedPolledComment(c, pr.Number, "issue_comment", cm, "")
+				retry(cm, feedPolledComment(c, pr.Number, "issue_comment", cm, ""))
 			}
 		}
 		for _, t := range pr.ReviewThreads.Nodes {
 			for _, cm := range t.Comments.Nodes {
 				if cm.CreatedAt.After(lower) {
-					feedPolledComment(c, pr.Number, "pull_request_review_comment", cm, t.DiffSide)
+					retry(cm, feedPolledComment(c, pr.Number, "pull_request_review_comment", cm, t.DiffSide))
 				}
 			}
 		}
+		for _, rv := range pr.Reviews.Nodes {
+			if rv.CreatedAt.After(lower) {
+				retry(rv, feedPolledReview(c, pr.Number, rv))
+			}
+		}
+		// more than the query reads (a PR with many of prism's finding threads): the rest from the REST lists. What was
+		// handed on above is skipped there (polledSeen).
+		threads := pr.ReviewThreads.TotalCount > len(pr.ReviewThreads.Nodes)
+		for _, th := range pr.ReviewThreads.Nodes {
+			threads = threads || th.Comments.TotalCount > len(th.Comments.Nodes)
+		}
+		conv, reviews := pr.Comments.TotalCount > len(pr.Comments.Nodes), pr.Reviews.TotalCount > len(pr.Reviews.Nodes)
+		if !conv && !threads && !reviews {
+			continue
+		}
+		items, err := polledRest(owner, name, pr.Number, lower, conv, threads, reviews)
+		if err != nil {
+			log.Printf("mention poll of %s#%d: %v", c.Repo, pr.Number, err)
+			retry(polledComment{CreatedAt: lower.Add(time.Second)}, true) // the cursor stays: read again next tick
+			continue
+		}
+		for _, it := range items {
+			if !it.c.CreatedAt.After(lower) {
+				continue
+			}
+			if it.event == "pull_request_review" {
+				retry(it.c, feedPolledReview(c, pr.Number, it.c))
+			} else {
+				retry(it.c, feedPolledComment(c, pr.Number, it.event, it.c, it.side))
+			}
+		}
 	}
-	saveMentionCursor(key, now.Add(-mentionOverlap))
-	if now.Sub(top) < mentionOverlap {
+	next := now.Add(-mentionOverlap)
+	if !failed.IsZero() && failed.Add(-time.Second).Before(next) {
+		next = failed.Add(-time.Second)
+	}
+	saveMentionCursor(key, next)
+	if now.Sub(top) < mentionOverlap || !failed.IsZero() {
 		mentionRecheck.Store(key, struct{}{})
 	}
 	return true
@@ -524,7 +670,8 @@ func pollMentions(c RepoCfg) bool {
 var polledSeen = newRecent[string, struct{}](20000)
 
 // feedPolledComment hands a comment the poll found to the webhook's own decision, built as the webhook's payload.
-func feedPolledComment(c RepoCfg, num int, event string, cm polledComment, side string) {
+// again: the decision answered 5xx (not decided yet, nothing recorded): the comment is to be handed on again.
+func feedPolledComment(c RepoCfg, num int, event string, cm polledComment, side string) (again bool) {
 	if cm.Author == nil || cm.Author.Login == "" || cm.DatabaseID == 0 {
 		return
 	}
@@ -536,7 +683,8 @@ func feedPolledComment(c RepoCfg, num int, event string, cm polledComment, side 
 	}
 	// each comment is decided once per process (a refused one would cost a permission check on every read), and one
 	// acted on already, by the webhook too or before a restart, never again
-	if !polledSeen.put(event+":"+strconv.FormatInt(cm.DatabaseID, 10), struct{}{}) {
+	seenKey := event + ":" + strconv.FormatInt(cm.DatabaseID, 10)
+	if !polledSeen.put(seenKey, struct{}{}) {
 		return
 	}
 	if handledBefore(mentionKeyOf(owner, name, cm.DatabaseID)) || handledBefore(reviewKeyOf(owner, name, cm.DatabaseID)) {
@@ -564,20 +712,17 @@ func feedPolledComment(c RepoCfg, num int, event string, cm polledComment, side 
 	if err := json.Unmarshal(b, &h); err != nil {
 		return
 	}
-	var code int
-	var msg string
-	if event == "issue_comment" {
-		code, msg = handleGitHubEvent(event, h) // review command first, then a mention, as for the webhook
-	} else {
-		// a question in a review thread; the watcher's own pass follows the thread, so it isn't started here
-		var ok bool
-		if code, msg, ok = mentionHook(event, h, c, owner, name, num); !ok {
-			return
-		}
-	}
+	// through the event router, as a webhook delivery: the review command first, then a mention. In a review thread
+	// only a question: the watcher's own pass follows the thread, so the router doesn't start it for a polled comment.
+	code, msg := routeEvent(event, h, true)
 	if msg != "no command" {
 		log.Printf("mention poll %s#%d comment %d: %d %s", c.Repo, num, cm.DatabaseID, code, msg)
 	}
+	if code >= 500 {
+		polledSeen.forget(seenKey)
+		return true
+	}
+	return false
 }
 
 // mentionPass is one tick of the mention poll: repositories with on-demand on, without a live webhook, spread across
@@ -591,7 +736,7 @@ func mentionPass() int {
 	times := webhookTimes()
 	var polled []RepoCfg
 	for _, c := range getSettings().Repos {
-		if !c.OnDemand {
+		if !c.OnDemand || repoStopped(c) != "" {
 			continue
 		}
 		if liveAt(lastOf(times, c.repoOwner(), c.repoName()), now) {
@@ -628,7 +773,7 @@ func reposOut() []repoOut {
 	links := map[string][]RepoLink{} // one query for every repository's links
 	for _, e := range queryEdges(`WHERE kind IN ('admin', 'learned') AND status = 'active' ORDER BY id`) {
 		k := strings.ToLower(e.From)
-		links[k] = append(links[k], RepoLink{Repo: e.To, Note: e.Note, Learned: e.Kind == "learned"})
+		links[k] = append(links[k], RepoLink{Repo: e.To, Note: e.Note, Learned: e.Kind == "learned", StaleSince: e.StaleSince, StaleReason: e.StaleReason})
 	}
 	for _, c := range reposView() {
 		if links[strings.ToLower(c.Repo)] == nil {

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -649,11 +650,12 @@ func TestGraphNonUTF8PathAndErrorBackoff(t *testing.T) {
 	remoteHead = func(string, string, string) (string, error) { return "newhead", nil }
 	t.Cleanup(func() { graphOnMerge, remoteHead = old, oldHead })
 	dbExec(`INSERT INTO graph_state (repo, head, built_at, error, error_at) VALUES ('acme/api', 'oldhead', now() - interval '1 day', 'boom', now())`)
+	workFailed("job", "graph-merge acme/api", "", errors.New("git fetch: connection reset by peer")) // what its run recorded (recovery.go)
 	graphCheckReal("acme", "api")
 	if builds != 0 {
 		t.Fatal("a build that just failed was started again")
 	}
-	dbExec(`UPDATE graph_state SET error_at = now() - interval '7 hours' WHERE repo = 'acme/api'`)
+	dbExec(`UPDATE work SET next_at = now() - interval '1 minute' WHERE id = 'job:graph-merge acme/api'`)
 	graphCheckReal("acme", "api")
 	if builds != 1 {
 		t.Fatalf("builds after the backoff: %d", builds)
@@ -675,7 +677,10 @@ func TestReviewDependents(t *testing.T) {
 	})
 	diff := auth.git("diff", base, "HEAD")
 	files := parseDiff(diff)
-	inline, full := dependents(context.Background(), "acme", "auth", auth.dir, base, files, true)
+	inline, full, others, _ := dependents(context.Background(), "acme", "auth", auth.dir, base, files, true)
+	if !slices.Equal(others, []string{"acme/web"}) { // the review checks it out read-only too (graphOnlyRelated)
+		t.Errorf("other repositories: %q", others)
+	}
 	for _, want := range []string{"func `CreateUser` (changed in store/users.go:3)", "api/routes.go:15 in Signup", "HTTP route `POST /v1/signup`",
 		"acme/web (not linked): src/api/signup.ts:2 in signup", "matched by name"} {
 		if !strings.Contains(full, want) {
@@ -687,41 +692,45 @@ func TestReviewDependents(t *testing.T) {
 	}
 	// the same review of a public repository: web is private, so its code is not named
 	repoMetas.Range(func(k, _ any) bool { repoMetas.Delete(k); return true })
-	_, pub := dependents(context.Background(), "acme", "auth", auth.dir, base, files, false)
-	if strings.Contains(pub, "acme/web") || !strings.Contains(pub, "CreateUser") {
+	_, pub, pubOthers, _ := dependents(context.Background(), "acme", "auth", auth.dir, base, files, false)
+	if strings.Contains(pub, "acme/web") || !strings.Contains(pub, "CreateUser") || len(pubOthers) != 0 {
 		t.Fatalf("public review:\n%s", pub)
 	}
 	// linked: said so
 	testLinks(t, "acme/web", RepoLink{Repo: "acme/auth"})
-	if _, f := dependents(context.Background(), "acme", "auth", auth.dir, base, files, true); !strings.Contains(f, "acme/web (linked)") {
+	if _, f, _, _ := dependents(context.Background(), "acme", "auth", auth.dir, base, files, true); !strings.Contains(f, "acme/web (linked)") {
 		t.Fatalf("linked:\n%s", f)
 	}
 	// no graph: no block
-	if i, f := dependents(context.Background(), "acme", "nograph", auth.dir, base, files, true); i != "" || f != "" {
+	if i, f, _, _ := dependents(context.Background(), "acme", "nograph", auth.dir, base, files, true); i != "" || f != "" {
 		t.Fatal("a block without a graph")
 	}
 	// a stopped review reads no more files
 	stopped, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, f := dependents(stopped, "acme", "auth", auth.dir, base, files, true); strings.Contains(f, "CreateUser") {
+	if _, f, _, _ := dependents(stopped, "acme", "auth", auth.dir, base, files, true); strings.Contains(f, "CreateUser") {
 		t.Fatalf("read after a stop:\n%s", f)
 	}
 }
 
 // A PR's file can't make extraction quadratic: fetch calls without a method among many literals, or Ruby defs with
-// no `end`. Twice the file takes about twice the time, not four times.
+// no `end`. Eight times the file takes about eight times the time, not 64 times. Each case's size keeps it well under
+// a few seconds with -race (a JavaScript fetch line costs about 1 ms there, the others well under 0.1 ms).
 func TestExtractLinear(t *testing.T) {
-	for _, c := range []struct{ path, unit string }{{"src/a.js", "fetch(\"/a\");\n"}, {"lib/a.rb", "def a\n"}, {"lib/b.rb", "private\ndef a\n"}, {"a.py", "def a():\n"}} {
+	for _, c := range []struct {
+		path, unit string
+		n          int
+	}{{"src/a.js", "fetch(\"/a\");\n", 200}, {"lib/a.rb", "def a\n", 1000}, {"lib/b.rb", "private\ndef a\n", 1000}, {"a.py", "def a():\n", 1000}} {
 		took := func(n int) time.Duration {
 			b := []byte(strings.Repeat(c.unit, n))
 			t0 := time.Now()
 			extractFile(c.path, b)
 			return time.Since(t0)
 		}
-		took(1000)
-		small, big := took(4000), took(16000)
-		if big > 10*small+200*time.Millisecond { // quadratic would be 16x
-			t.Errorf("%s: %v for 4000, %v for 16000", c.path, small, big)
+		took(c.n / 4)
+		small, big := took(c.n), took(8*c.n)
+		if big > 20*small+100*time.Millisecond { // quadratic would be 64x
+			t.Errorf("%s: %v for %d, %v for %d", c.path, small, c.n, big, 8*c.n)
 		}
 	}
 }
@@ -763,6 +772,10 @@ func TestRefreshDescriptionRecordsOutcome(t *testing.T) {
 	if st := settled(); st.DescRefreshedAt != nil || !strings.Contains(st.DescNote, "the index failed: couldn't check out") {
 		t.Fatalf("failed index: %q refreshed_at %v", st.DescNote, st.DescRefreshedAt)
 	}
+	// the failure is recorded as work the recovery policy retries, not dropped until the next merge
+	if w, ok := getWork(workID("job", "index-merge acme/api")); !ok || w.Status == "done" || w.Title != "Index refresh on merge: acme/api" {
+		t.Fatalf("the failed refresh isn't retried: %+v %v", w, ok)
+	}
 	fail = false
 	for range 100 { // the failed run's state is cleared before the next index may start
 		if indexing.Lock(); indexing.m["acme/api"].State != "running" {
@@ -775,5 +788,92 @@ func TestRefreshDescriptionRecordsOutcome(t *testing.T) {
 	refreshDescription("acme", "api", res)
 	if st := settled(); st.DescRefreshedAt == nil || st.DescNote != "Refreshed: 60 of 1000 files changed." {
 		t.Fatalf("index done: %q refreshed_at %v", st.DescNote, st.DescRefreshedAt)
+	}
+	if w, _ := getWork(workID("job", "index-merge acme/api")); w.Status != "done" {
+		t.Fatalf("a refresh that worked leaves its failure open: %+v", w)
+	}
+}
+
+// The usual way a response field is renamed changes only the handler's body, not the line registering its route:
+// the route still counts as changed, so the repositories consuming it are named (and read by the review).
+func TestDependentsHandlerBody(t *testing.T) {
+	authServer(t)
+	api := newFixRepo(t, map[string]string{
+		"go.mod":             "module github.com/acme/auth\n\ngo 1.22\n",
+		"main.go":            "package main\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/acme/auth/handlers\"\n)\n\nfunc main() {\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"POST /v1/signup\", handlers.Signup)\n\thttp.ListenAndServe(\":8080\", mux)\n}\n",
+		"handlers/signup.go": "package handlers\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n)\n\nfunc Signup(w http.ResponseWriter, r *http.Request) {\n\tjson.NewEncoder(w).Encode(map[string]string{\"token\": \"t\"})\n}\n",
+	})
+	web := newFixRepo(t, webFiles())
+	useFixtures(t, map[string]*fixRepo{"acme/auth": api, "acme/web": web})
+	mustBuild(t, "acme/auth", graphOpts{})
+	mustBuild(t, "acme/web", graphOpts{})
+	base := api.head()
+	api.commit(map[string]string{"handlers/signup.go": "package handlers\n\nimport (\n\t\"encoding/json\"\n\t\"net/http\"\n)\n\nfunc Signup(w http.ResponseWriter, r *http.Request) {\n\tjson.NewEncoder(w).Encode(map[string]string{\"access_token\": \"t\"})\n}\n"})
+	files := parseDiff(api.git("diff", base, "HEAD"))
+	_, full, others, _ := dependents(context.Background(), "acme", "auth", api.dir, base, files, true)
+	if !slices.Equal(others, []string{"acme/web"}) || !strings.Contains(full, "HTTP route `POST /v1/signup` (changed in main.go:11)") {
+		t.Fatalf("other repositories %q in:\n%s", others, full)
+	}
+}
+
+// The extractors read whatever merged to main: no input may panic (a panic in the graph build's goroutines would end
+// the process). go test runs the seeds; go test -fuzz FuzzExtractFile looks for more.
+func FuzzExtractFile(f *testing.F) {
+	for _, s := range []struct{ path, src string }{
+		{"a.go", "package a\nfunc F() { http.HandleFunc(\"/x\", h) }\n"},
+		{"a.ts", "import x from './y'\nfetch(`/api/${id}`)\nrouter.get('/v1/', h)\n"},
+		{"a.py", "@app.route('/x')\ndef f():\n  '''\n"},
+		{"a.proto", "service S { rpc M(Req) returns (Res); }\n"},
+		{"a.java", "@GetMapping(\"/x\") class A { /* "},
+		{"a.toml", "[x\n\"unterminated"},
+		{"a.go", "`\x00\xff\""},
+	} {
+		f.Add(s.path, []byte(s.src))
+	}
+	f.Fuzz(func(t *testing.T, path string, b []byte) {
+		extractFile(path, b)
+	})
+}
+
+// When files come or go, the imports of files not read again are resolved again, and only those whose target
+// changed are written (in place): an unchanged import keeps its row; the result matches a full rebuild.
+func TestGraphStaleImportsOnlyChanged(t *testing.T) {
+	authServer(t)
+	r := newFixRepo(t, map[string]string{
+		"app/app.js":   "import { go } from '../lib/lib.js';\nimport { help } from '../util/util.js';\nexport function run() { go(); help(); }\n",
+		"util/util.js": "export function help() {}\n",
+	})
+	useFixtures(t, map[string]*fixRepo{"acme/x": r})
+	mustBuild(t, "acme/x", graphOpts{})
+	importRows := func() (rows []string, utilID int64) {
+		dbRows(`SELECT id, spec, to_name FROM code_refs WHERE repo = 'acme/x' AND kind = 'import' AND path = 'app/app.js' ORDER BY spec`, nil, func(rs pgx.Rows) error {
+			var id int64
+			var spec, to string
+			if err := rs.Scan(&id, &spec, &to); err != nil {
+				return err
+			}
+			if strings.Contains(spec, "util") {
+				utilID = id
+			}
+			rows = append(rows, spec+" -> "+to)
+			return nil
+		})
+		return
+	}
+	before, utilBefore := importRows()
+	r.commit(map[string]string{"lib/lib.js": "export function go() {}\n"})
+	if res := mustBuild(t, "acme/x", graphOpts{Reason: "merge"}); res.State.Mode != "incremental" {
+		t.Fatalf("not incremental: %+v", res.State)
+	}
+	after, utilAfter := importRows()
+	if len(before) != 2 || len(after) != 2 || !strings.HasSuffix(after[0], "-> lib/lib.js") || after[1] != before[1] {
+		t.Fatalf("imports before %v, after %v", before, after)
+	}
+	if utilAfter != utilBefore || utilBefore == 0 {
+		t.Fatalf("an import whose target didn't change was rewritten: id %d -> %d", utilBefore, utilAfter)
+	}
+	mustBuild(t, "acme/x", graphOpts{Full: true, Admin: true})
+	if full, _ := importRows(); !slices.Equal(full, after) {
+		t.Fatalf("full rebuild %v, incremental %v", full, after)
 	}
 }

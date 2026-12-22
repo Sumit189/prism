@@ -108,8 +108,9 @@ func newFakeOSV(t *testing.T) *fakeOSV {
 
 func resetOSVGate() {
 	osvGate.Lock()
-	osvGate.next, osvGate.pausedUntil, osvGate.backoff = time.Time{}, time.Time{}, 0
+	osvGate.next = time.Time{}
 	osvGate.Unlock()
+	clearPause("osv")
 }
 
 func (f *fakeOSV) add(id, modified, eco, name string, versions []string, extra string) {
@@ -186,7 +187,7 @@ func TestOSVBatchDetailsCacheAndModified(t *testing.T) {
 func TestOSVTimeoutAndBackoff(t *testing.T) {
 	testHome(t)
 	f := newFakeOSV(t)
-	f.set(2*time.Second, 0)
+	f.set(500*time.Millisecond, 0) // well past the wait; the stand-in's Close waits this long for the abandoned request
 	old := prAdvisoryWait
 	prAdvisoryWait = 150 * time.Millisecond
 	defer func() { prAdvisoryWait = old }()

@@ -20,6 +20,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -49,6 +50,8 @@ type mentionJob struct {
 	Side        string // RIGHT | LEFT: which version Line counts in
 	Outdated    bool   // the thread's lines are gone from the head: Line is where they were
 	Me          string // prism's GitHub login when the mention was accepted
+	Review      bool   // the question is a review's body (CommentID is the review's id): answered in the conversation
+	Edited      bool   // the question was edited: prism updates its answer in place (hook_mentions_edit.go)
 }
 
 func (j mentionJob) inThread() bool { return j.Event == "pull_request_review_comment" }
@@ -283,9 +286,12 @@ func mentionHook(event string, h ghHook, c RepoCfg, owner, name string, num int)
 	if cm.User.Type == "Bot" || isBot(by) {
 		return 200, "mention ignored: " + by + " is a bot", true
 	}
-	kind := kindIssueComment
-	if event == "pull_request_review_comment" {
+	kind, key := kindIssueComment, mentionKeyOf(owner, name, cm.ID)
+	switch event {
+	case "pull_request_review_comment":
 		kind = kindReviewComment
+	case "pull_request_review": // a review's body (hook_mentions_edit.go): review ids are numbered apart from comments
+		kind, key = kindReview, reviewBodyKeyOf(owner, name, cm.ID)
 	}
 	// by its author, the App's bot (or its marker)
 	if isPrismComment(kind, cm.ID, by, body, me) {
@@ -296,16 +302,36 @@ func mentionHook(event string, h ghHook, c RepoCfg, owner, name string, num int)
 	}
 	// GitHub's permission, not the comment's author_association: MEMBER and COLLABORATOR include people who can
 	// only read this repository. mentionRouted asks GitHub the same way (through teamWriter), so both decide alike.
-	if !writes(owner, name, by) {
+	switch ok, err := canWrite(owner, name, by); {
+	case err != nil: // GitHub couldn't say (a rate limit, a 502): not "no", and nothing recorded, so the inbox retries
+		log.Printf("write access of %s to %s/%s: %v", by, owner, name, err)
+		decided = false
+		return 503, "mention not decided yet: GitHub couldn't say whether " + by + " has write access; prism tries again", true
+	case !ok:
 		return 200, "mention ignored: " + by + " has no write access", true
 	}
-	if !firstTimeKept(mentionKeyOf(owner, name, cm.ID)) {
+	if !firstTimeKept(key) {
 		decided = false // the first delivery decided
 		return 200, "mention already handled", true
 	}
+	j := mentionJobOf(event, h, owner, name, num, me)
+	enqueueMention(j)
+	accepted = true
+	if !j.Review { // GitHub has no reactions on a review's body
+		go reactEyes(j.Owner, j.Name, j.inThread(), cm.ID)
+	}
+	return 202, "mention from " + by + " queued", true
+}
+
+// mentionJobOf is the job that answers the comment in h (for a review's body, h.Comment holds the review).
+func mentionJobOf(event string, h ghHook, owner, name string, num int, me string) mentionJob {
+	cm := h.Comment
 	j := mentionJob{Owner: owner, Name: name, Num: num, Event: event, CommentID: cm.ID, URL: cm.HTMLURL,
-		Body: body, By: by, Me: me}
-	if event == "pull_request_review_comment" {
+		Body: cm.Body, By: cm.User.Login, Me: me}
+	switch event {
+	case "pull_request_review": // a review's body has no thread of its own: answered in the conversation
+		j.Event, j.Review = "issue_comment", true
+	case "pull_request_review_comment":
 		j.TopID = cm.ID
 		if cm.InReplyTo != 0 {
 			j.TopID = cm.InReplyTo
@@ -315,12 +341,7 @@ func mentionHook(event string, h ghHook, c RepoCfg, owner, name string, num int)
 			j.Line, j.Outdated = cm.OriginalLine, true
 		}
 	}
-	if !enqueueMention(j) {
-		return 200, "mention not answered: too many questions are waiting on this pull request", true
-	}
-	accepted = true
-	go reactEyes(j.Owner, j.Name, j.inThread(), cm.ID)
-	return 202, "mention from " + by + " queued", true
+	return j
 }
 
 // mentionSeen is what mentionHook decided for the comments it saw (answered as a mention or not), by comment id, so
@@ -339,8 +360,10 @@ func noteMention(id int64, accepted bool) {
 func mentionDecision(id int64) (accepted, known bool) { return mentionSeen.get(id) }
 
 // ---- the queue: one answer at a time per pull request ----
-
-const maxMentionQueue = 10 // waiting per PR; more is someone looping
+//
+// Every question taken is answered: none is turned away for the number waiting, and each is a "mention" work row
+// (recovery.go) from when it is queued until its answer ends, so a restart answers what was waiting or cut off
+// (handled_comments already holds its key, so neither a redelivery nor the poll would).
 
 var mentionQ = struct {
 	sync.Mutex
@@ -350,6 +373,32 @@ var mentionQ = struct {
 // enqueueMention queues a job for its PR's worker and reports whether it was taken. A variable so tests see the
 // jobs instead of running them.
 var enqueueMention = enqueueMentionReal
+
+// mentionTarget names a question's work row: its pull request and comment, and whether it is an edit's new answer.
+func mentionTarget(j mentionJob) string {
+	t := fmt.Sprintf("%s %d", mentionKey(j), j.CommentID)
+	if j.Review {
+		t += " review"
+	}
+	if j.Edited {
+		t += " edited"
+	}
+	return t
+}
+
+func mentionTitle(j mentionJob) string {
+	return fmt.Sprintf("Question on %s/%s#%d", j.Owner, j.Name, j.Num)
+}
+
+// retryMention queues again a question whose answer a restart cut off, or that waited when prism stopped.
+func retryMention(w Work) error {
+	var j mentionJob
+	if err := json.Unmarshal(w.body, &j); err != nil || j.Owner == "" || j.CommentID == 0 {
+		return nil // nothing to answer from: done
+	}
+	enqueueMention(j)
+	return errLater // the worker records the end
+}
 
 // runMentionJob answers one mention; a variable so tests can watch the queue.
 var runMentionJob = runMention
@@ -362,13 +411,9 @@ func mentionKey(j mentionJob) string { return fmt.Sprintf("%s#%d", repoKey(j.Own
 
 func enqueueMentionReal(j mentionJob) bool {
 	k := mentionKey(j)
+	workSet("mention", mentionTarget(j), mentionTitle(j), "queued", j)
 	mentionQ.Lock()
 	q, running := mentionQ.pending[k]
-	if len(q) >= maxMentionQueue {
-		mentionQ.Unlock()
-		log.Printf("mention %s by %s: %d already waiting; not answered", k, j.By, len(q))
-		return false
-	}
 	mentionQ.pending[k] = append(q, j)
 	mentionQ.Unlock()
 	if !running {
@@ -389,9 +434,12 @@ func mentionWorker(k string) {
 		j := q[0]
 		mentionQ.Unlock()
 		mentionSlot <- struct{}{} // across PRs, at most cap(mentionSlot) answers run at once
-		if err := runMentionJob(j); err != nil {
+		dbExec(`UPDATE work SET status = 'running', updated_at = now() WHERE id = $1 AND status = 'queued'`, workID("mention", mentionTarget(j)))
+		if err := noPanic("mention "+mentionTarget(j), func() error { return runMentionJob(j) }); err != nil {
+			// runMention told the person on the pull request already ("couldn't answer, ask again"): not retried
 			log.Printf("mention %s by %s (comment %d): %v", k, j.By, j.CommentID, err)
 		}
+		workDone("mention", mentionTarget(j))
 		<-mentionSlot
 		mentionQ.Lock()
 		mentionQ.pending[k] = mentionQ.pending[k][1:]
@@ -726,19 +774,20 @@ func runMention(j mentionJob) error {
 
 // postIssueComment adds a comment to the PR's conversation. A variable so tests never reach GitHub.
 var postIssueComment = func(owner, name string, num int, body string) error {
-	gh := newGH()
-	var out struct {
-		ID int64 `json:"id"`
-	}
-	err := gh.write("POST", fmt.Sprintf("repos/%s/%s/issues/%d/comments", owner, name, num), map[string]string{"body": body}, &out)
+	out, err := postConversationComment(owner, name, num, body) // own.go
 	if err == nil {
-		notePosted(kindIssueComment, out.ID)
+		noteAnswer(owner, name, num, kindIssueComment, out.ID, body)
 	}
 	return err
 }
 
 // postMentionReply posts the answer where the question was: in the review thread, or in the conversation.
 func postMentionReply(j mentionJob, text string) error {
+	if j.Edited { // the question was edited: prism's answer is updated where it is (hook_mentions_edit.go)
+		if done, err := editMentionAnswer(j, text); done {
+			return err
+		}
+	}
 	body := mentionReply(text, j)
 	if j.inThread() {
 		if err := replyToThread(j.Owner, j.Name, j.Num, j.TopID, body); err != nil {
@@ -773,7 +822,10 @@ func mentionReply(text string, j mentionJob) string {
 		asked += " by @" + j.By
 	}
 	if strings.HasPrefix(j.URL, "https://github.com/") {
-		asked += " in [this comment](" + j.URL + ")"
+		asked += " in [this " + map[bool]string{true: "review", false: "comment"}[j.Review] + "](" + j.URL + ")"
+	}
+	if j.Edited {
+		asked += ". Updated after the question was edited"
 	}
 	fmt.Fprintf(&b, "\n\n<sub>%s.</sub>\n\n<!-- prism:mention id=%d -->", asked, j.CommentID)
 	return b.String()
@@ -803,8 +855,8 @@ func firstWord(s string) string {
 
 // markerRe is prism's own marker syntax (prism:fp=, prism:sfp=, prism:sticky, ...): later reviews trust it in
 // prism's comments, and it tells prism's comments from people's (ownMarker, own.go), so text prism posts for a model
-// or a person must not carry it. It covers every marker ownMarker accepts.
-var markerRe = regexp.MustCompile(`(?i)(prism):(fp=|sfp=|sticky|summary|mention|reply|ask)`)
+// or a person must not carry it. It covers every marker ownMarker accepts, and the outbox's review marker.
+var markerRe = regexp.MustCompile(`(?i)(prism):(fp=|sfp=|sticky|summary|diagrams|mention|reply|ask|review:)`)
 
 func defuseMarkers(s string) string { return markerRe.ReplaceAllString(s, "$1\u200b:$2") }
 
@@ -886,6 +938,15 @@ func mentionRouted(owner, name string, c ghThreadComment, me string, writers map
 	if accepted, known := mentionDecision(c.DatabaseID); known { // mentionHook saw it: its decision stands
 		return accepted
 	}
+	if handledBefore(mentionKeyOf(owner, name, c.DatabaseID)) { // taken as a question, before a restart too
+		return true
+	}
+	// not decided by mentionHook: only a fresh comment may still be on its way to it (the webhook, the next poll).
+	// An older one it never saw (the poll reads each pull request's newest threads) is the conversation worker's,
+	// or nobody would answer it.
+	if at, err := time.Parse(time.RFC3339, c.CreatedAt); err == nil && pollClock().Sub(at) > max(15*time.Minute, 2*mentionPollEvery()+mentionOverlap) {
+		return false
+	}
 	cfg, ok := repoConfig(owner, name)
 	if !ok || !cfg.OnDemand || isBot(c.Author.Login) || isPrismComment(kindReviewComment, c.DatabaseID, c.Author.Login, c.Body, me) {
 		return false
@@ -897,8 +958,9 @@ func mentionRouted(owner, name string, c ghThreadComment, me string, writers map
 }
 
 // threadForReplies is the thread as the conversation worker should see it: without the comments answered as
-// mentions. The first comment (prism's own) is always kept.
+// mentions, and without the answers to the question in prism's reply (withoutAskAnswers). The first comment (prism's own) is always kept.
 func threadForReplies(t ghThread, owner, name, me string, writers map[string]bool) ghThread {
+	t = withoutAskAnswers(t, owner, name)
 	var keep []ghThreadComment
 	for i, c := range t.Comments.Nodes {
 		if i > 0 && mentionRouted(owner, name, c, me, writers) {

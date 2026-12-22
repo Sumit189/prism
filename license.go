@@ -280,6 +280,9 @@ func licenseWarnings(u licenseUsage, latest string) []licenseWarning {
 
 // licenseWarningsNow is licenseWarnings for GET /api/me's admin banners: from prism's own data, never asking GitHub.
 func licenseWarningsNow() []licenseWarning {
+	if companyBuild() { // licensed: never a warning, so the count (read with every /api/me) isn't worth a query
+		return []licenseWarning{}
+	}
 	u, err := licenseUsageNow()
 	if err != nil {
 		log.Printf("license usage: %v", err)

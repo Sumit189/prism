@@ -18,7 +18,7 @@ func pollPRStates() {
 
 // ruleVersions is the newest page of the repository's rule versions.
 func ruleVersions(o, n string) []ruleVersion {
-	out, _ := ruleVersionPage(o, n, histPage{Limit: versionPage})
+	out, _, _ := ruleVersionPage(repoKey(o, n), histPage{Limit: versionPage})
 	return out
 }
 
@@ -49,8 +49,9 @@ func resetDefaultBranches() {
 // resetRate forgets what was noted.
 func resetRate() {
 	ghRate.Lock()
-	ghRate.by, ghRate.backoff, ghRate.backoffN, ghRate.loggedFor = map[string]rateState{}, time.Time{}, 0, time.Time{}
+	ghRate.by, ghRate.loggedFor = map[string]rateState{}, time.Time{}
 	ghRate.Unlock()
+	clearPause("github")
 }
 
 // reset forgets every key.

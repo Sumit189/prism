@@ -40,11 +40,33 @@ type fakeAskGH struct {
 	reads     int // full answers to a GET
 	notMod    int // 304s
 	gets      []string
+	// who reviews the pull request (askReviewer), and its author ("author")
+	public     bool
+	requested  []string
+	teams      []string          // requested teams
+	members    map[string]string // "<team>/<login>" -> state; nil: the App may not read teams (403)
+	reviews    [][2]string       // login, author_association
+	events     [][2]string       // review_requested events: event, login
+	reviewErr  int               // the status the reviewers' reads fail with
+	reviewGets int
+	ticks      int // GitHub's clock: a second later at every change
+	updated    map[int64]string
+	patchErr   int
+	postErr    int
+	lost       bool // the next post is taken, and its answer lost
+	noComment  bool // reactions of a comment answer 404: it was deleted
+}
+
+// tick is GitHub's time now, later than every time it gave before. Called with mu held.
+func (f *fakeAskGH) tick() string {
+	f.ticks++
+	return time.Now().Add(time.Duration(f.ticks) * time.Second).UTC().Format(time.RFC3339)
 }
 
 var (
 	reReply = regexp.MustCompile(`^/repos/acme/api/pulls/7/comments/(\d+)/replies$`)
 	reEdit  = regexp.MustCompile(`^/repos/acme/api/(pulls|issues)/comments/(\d+)$`)
+	reTeam  = regexp.MustCompile(`^/orgs/acme/teams/([^/]+)/memberships/([^/]+)$`)
 	reReact = regexp.MustCompile(`^/repos/acme/api/(pulls|issues)/comments/(\d+)/reactions$`)
 )
 
@@ -73,7 +95,53 @@ func (f *fakeAskGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", tag)
 		w.Write(b)
 	}
+	users := func(ls []string) []map[string]any {
+		out := []map[string]any{}
+		for _, l := range ls {
+			out = append(out, map[string]any{"login": l, "slug": l, "type": "User"})
+		}
+		return out
+	}
+	if r.Method == "GET" && (p == "/repos/acme/api/pulls/7" || p == "/repos/acme/api/pulls/7/reviews" || p == "/repos/acme/api/issues/7/events") {
+		f.reviewGets++
+		if f.reviewErr != 0 {
+			http.Error(w, `{"message":"no"}`, f.reviewErr)
+			return
+		}
+	}
+	if r.Method == "POST" && f.postErr != 0 {
+		http.Error(w, `{"message":"no"}`, f.postErr)
+		return
+	}
 	switch {
+	case r.Method == "GET" && p == "/repos/acme/api/pulls/7":
+		json.NewEncoder(w).Encode(map[string]any{"number": 7, "user": map[string]any{"login": "author"}, "requested_reviewers": users(f.requested),
+			"requested_teams": users(f.teams), "base": map[string]any{"ref": "main", "repo": map[string]any{"private": !f.public}}})
+	case r.Method == "GET" && p == "/repos/acme/api/pulls/7/reviews":
+		out := []map[string]any{}
+		for _, x := range f.reviews {
+			out = append(out, map[string]any{"user": map[string]any{"login": x[0]}, "state": "COMMENTED", "author_association": x[1]})
+		}
+		json.NewEncoder(w).Encode(out)
+	case r.Method == "GET" && p == "/repos/acme/api/issues/7/events":
+		out := []map[string]any{}
+		for _, x := range f.events {
+			out = append(out, map[string]any{"event": x[0], "requested_reviewer": map[string]any{"login": x[1]}})
+		}
+		json.NewEncoder(w).Encode(out)
+	case r.Method == "GET" && reTeam.MatchString(p):
+		m := reTeam.FindStringSubmatch(p)
+		switch st := f.members[m[1]+"/"+m[2]]; {
+		case f.members == nil:
+			http.Error(w, `{"message":"Resource not accessible by integration"}`, http.StatusForbidden)
+		case st == "":
+			http.Error(w, `{"message":"Not Found"}`, 404)
+		default:
+			fmt.Fprintf(w, `{"state":%q}`, st)
+		}
+	case r.Method == "GET" && reEdit.MatchString(p):
+		id, _ := strconv.ParseInt(reEdit.FindStringSubmatch(p)[2], 10, 64)
+		fmt.Fprintf(w, `{"id":%d,"updated_at":%q}`, id, f.updated[id])
 	case p == "/user":
 		fmt.Fprint(w, `{"login":"prism-bot","id":1}`)
 	case r.Method == "POST" && reReply.MatchString(p):
@@ -82,6 +150,14 @@ func (f *fakeAskGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c := askGHComment{ID: f.next, Body: in.Body, InReplyTo: top, HTMLURL: fmt.Sprintf("https://github.com/acme/api/pull/7#discussion_r%d", f.next), User: ghHookUser{Login: "prism-bot", Type: "User"}}
 		f.review = append(f.review, c)
 		f.posts = append(f.posts, fmt.Sprintf("reply:%d", top))
+		if f.lost {
+			f.lost = false
+			f.bodies[c.ID] = c.Body
+			w.Header().Set("Content-Length", "500") // cut off
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"id":`)
+			return
+		}
 		post(c)
 	case r.Method == "POST" && p == "/repos/acme/api/issues/7/comments":
 		f.next++
@@ -91,7 +167,12 @@ func (f *fakeAskGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		post(c)
 	case r.Method == "PATCH" && reEdit.MatchString(p):
 		id, _ := strconv.ParseInt(reEdit.FindStringSubmatch(p)[2], 10, 64)
+		if f.patchErr != 0 {
+			http.Error(w, `{"message":"no"}`, f.patchErr)
+			return
+		}
 		f.bodies[id] = in.Body
+		f.updated[id] = f.tick()
 		for _, l := range [][]askGHComment{f.issue, f.review} {
 			for i := range l {
 				if l[i].ID == id {
@@ -107,6 +188,10 @@ func (f *fakeAskGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		get(f.review)
 	case r.Method == "GET" && reReact.MatchString(p):
 		id, _ := strconv.ParseInt(reReact.FindStringSubmatch(p)[2], 10, 64)
+		if f.noComment {
+			http.Error(w, `{"message":"Not Found"}`, 404)
+			return
+		}
 		get(append([]askGHReaction{}, f.reactions[id]...))
 	default:
 		http.Error(w, "unexpected "+r.Method+" "+p, 500)
@@ -118,7 +203,7 @@ func (f *fakeAskGH) say(top int64, login, assoc, body string) askGHComment {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.next++
-	c := askGHComment{ID: f.next, Body: body, InReplyTo: top, Association: assoc, User: ghHookUser{Login: login, Type: "User"}, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	c := askGHComment{ID: f.next, Body: body, InReplyTo: top, Association: assoc, User: ghHookUser{Login: login, Type: "User"}, CreatedAt: f.tick()}
 	if top != 0 {
 		c.HTMLURL = fmt.Sprintf("https://github.com/acme/api/pull/7#discussion_r%d", c.ID)
 		f.review = append(f.review, c)
@@ -137,7 +222,7 @@ func (f *fakeAskGH) react(on int64, login, content string) {
 	if isBot(login) {
 		typ = "Bot"
 	}
-	f.reactions[on] = append(f.reactions[on], askGHReaction{ID: f.next, Content: content, User: ghHookUser{Login: login, Type: typ}})
+	f.reactions[on] = append(f.reactions[on], askGHReaction{ID: f.next, Content: content, CreatedAt: f.tick(), User: ghHookUser{Login: login, Type: typ}})
 }
 
 func (f *fakeAskGH) posted() []string {
@@ -172,7 +257,7 @@ func askEnv(t *testing.T) *askTestEnv {
 	t.Helper()
 	h, secret, _ := hookEnv(t)
 	stubDefaultBranch(t, "main", nil)
-	f := &fakeAskGH{next: 1000, reactions: map[int64][]askGHReaction{}, bodies: map[int64]string{}}
+	f := &fakeAskGH{next: 1000, reactions: map[int64][]askGHReaction{}, bodies: map[int64]string{}, updated: map[int64]string{}}
 	srv := httptest.NewServer(f)
 	e := &askTestEnv{gh: f, h: h, secret: secret, asked: map[string]int{}}
 	oldBase, oldLogin, oldW, oldT, oldK, oldRun, oldClock, oldPost := ghAPIBase, prismLogin, canWrite, fetchThreads, askKick, runModel, pollClock, postIssueComment
@@ -181,11 +266,15 @@ func askEnv(t *testing.T) *askTestEnv {
 		ghAPIBase, prismLogin, canWrite, fetchThreads, askKick, runModel, pollClock, postIssueComment = oldBase, oldLogin, oldW, oldT, oldK, oldRun, oldClock, oldPost
 		etags.reset()
 		askWriters.reset()
+		askReviewers.reset()
+		askPolled.reset()
 		resetRate()
 	})
 	ghAPIBase = srv.URL + "/"
 	etags.reset()
 	askWriters.reset()
+	askReviewers.reset()
+	askPolled.reset()
 	resetRate()
 	postedIDs.reset()
 	prismLogin = func() string { return "prism-bot" }
@@ -228,6 +317,20 @@ func askEnv(t *testing.T) *askTestEnv {
 		}
 		return prThreads{State: "MERGED", Base: "main", Threads: []ghThread{a, b}}, nil
 	}
+	// A watcher pass the test's events started must end with the test: it reads #7 as merged and would settle it in
+	// the next test's tables (registered last, so it runs before the stand-ins above are put back).
+	t.Cleanup(func() {
+		for i := 0; i < 500; i++ {
+			watchQueue.Lock()
+			n := len(watchQueue.m)
+			watchQueue.Unlock()
+			if n == 0 {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Error("a watcher pass is still running")
+	})
 	return e
 }
 
@@ -272,8 +375,8 @@ func heldStatus(t *testing.T, id int64) (string, string) {
 	return s, n
 }
 
-// On merge: one reply in each lesson's own thread and one conversation comment for the rest, at most five lessons
-// (the rest are learned as before), the PR's author and the people who argued mentioned once each, no bots or
+// On merge: one reply in each lesson's own thread and one conversation comment for the rest, every lesson asked
+// (none learned unasked for being one too many), the PR's author and the people who argued mentioned once each, no bots or
 // people who can't decide.
 func TestAskOnMerge(t *testing.T) {
 	e := askEnv(t)
@@ -283,8 +386,8 @@ func TestAskOnMerge(t *testing.T) {
 		t.Fatalf("posts: %v", posts)
 	}
 	as := asksOf(t)
-	if len(as) != 5 {
-		t.Fatalf("asked about %d lessons, want 5", len(as))
+	if len(as) != len(askFPs) {
+		t.Fatalf("asked about %d lessons, want %d", len(as), len(askFPs))
 	}
 	a, b := as[0], as[1]
 	if a.TopID != topA || b.TopID != topB || a.State != askAsking || a.CommentID == 0 || a.DueAt == "" {
@@ -315,7 +418,7 @@ func TestAskOnMerge(t *testing.T) {
 		}
 	}
 	bl := e.gh.body(list[0].CommentID)
-	for _, want := range []string{"Merged. Before prism remembers what it learned from this pull request", "1. “Lesson 3:", "2. “Lesson 4:", "3. “Lesson 5:",
+	for _, want := range []string{"Merged. Before prism remembers what it learned from this pull request", "1. “Lesson 3:", "2. “Lesson 4:", "3. “Lesson 5:", "4. “Lesson 6:", "5. “Lesson 7:",
 		"from prism’s comment on `billing/a.go`", "`keep 1`, `drop 1`, or `1: <a correction>`"} {
 		if !strings.Contains(bl, want) {
 			t.Errorf("conversation question lacks %q:\n%s", want, bl)
@@ -324,21 +427,20 @@ func TestAskOnMerge(t *testing.T) {
 	if strings.Contains(bl, "@") {
 		t.Errorf("everyone was mentioned already:\n%s", bl)
 	}
-	// over the cap: learned as before
-	rules := rulesOf("acme", "api")
-	if !strings.Contains(rules, "Lesson 6") || !strings.Contains(rules, "Lesson 7") || strings.Contains(rules, "Lesson 1") {
+	// no cap: nothing is learned before its people answer
+	if rules := rulesOf("acme", "api"); strings.Contains(rules, "Lesson") {
 		t.Fatalf("rules: %q", rules)
 	}
 	if s, _ := heldStatus(t, a.HeldID); s != "asking" {
 		t.Fatalf("held status: %s", s)
 	}
-	if rv.Findings[0].Talk.Learned != "asking" || rv.Findings[5].Talk.Learned != "rule" {
+	if rv.Findings[0].Talk.Learned != "asking" || rv.Findings[5].Talk.Learned != "asking" {
 		t.Fatalf("talk: %+v %+v", rv.Findings[0].Talk, rv.Findings[5].Talk)
 	}
 	// one round: merging is recorded again (webhook and poll), nothing more is asked or posted
 	prStateNow("acme", "api", 7, "merged", "main", time.Time{})
 	postAsks("acme", "api", 7)
-	if len(asksOf(t)) != 5 || len(e.gh.posted()) != 3 {
+	if len(asksOf(t)) != len(askFPs) || len(e.gh.posted()) != 3 {
 		t.Fatalf("asked again: %v", e.gh.posted())
 	}
 }
@@ -695,6 +797,21 @@ func TestAskThreadCommands(t *testing.T) {
 	if len(answers) != 1 {
 		t.Fatal("answered a drive-by")
 	}
+	// GitHub couldn't say whether the author can write: 503, so the event is handled again, and then answered
+	oldW := canWrite
+	canWrite = func(string, string, string) (bool, error) { return false, &APIError{Status: 502, Msg: "Bad Gateway"} }
+	askWriters.reset()
+	lc2 := e.gh.say(0, "maint", "MEMBER", "@prism-bot lessons")
+	p, _ := json.Marshal(map[string]any{"action": "created", "repository": map[string]any{"full_name": "acme/api"},
+		"issue":   map[string]any{"number": 7, "state": "closed", "pull_request": map[string]any{"url": "x"}},
+		"comment": map[string]any{"id": lc2.ID, "body": lc2.Body, "html_url": lc2.HTMLURL, "author_association": lc2.Association, "user": lc2.User}})
+	if code, msg := ghEvent(t, e.h, e.secret, "issue_comment", string(p)); code != 503 || len(answers) != 1 {
+		t.Fatalf("lessons when GitHub couldn't say: %d %s", code, msg)
+	}
+	canWrite = oldW
+	if code, msg := ghEvent(t, e.h, e.secret, "issue_comment", string(p)); code >= 500 || len(answers) != 2 {
+		t.Fatalf("lessons again once GitHub answered: %d %s (%d answers)", code, msg, len(answers))
+	}
 	_ = as
 }
 
@@ -720,9 +837,9 @@ func TestAskTimeout(t *testing.T) {
 	if rulesOf("acme", "api") != "" {
 		t.Fatal("applied without an answer")
 	}
-	// with "apply unanswered lessons automatically"
+	// with "Apply learnings automatically"
 	dbExec(`UPDATE lesson_asks SET state = 'asking' WHERE repo = 'acme/api'`)
-	updateSettings(func(s *Settings) { s.Repos[0].AskAutoApply = true })
+	updateSettings(func(s *Settings) { s.Repos[0].AutoLearn = true })
 	for _, a := range loadAsks(`repo = 'acme/api'`) {
 		a.State, a.Outcome = askAsking, ""
 		saveAsk(a)
@@ -733,6 +850,13 @@ func TestAskTimeout(t *testing.T) {
 	}
 	if r := rulesOf("acme", "api"); !strings.Contains(r, "applied after 3 days without an answer on GitHub") {
 		t.Fatalf("rules: %q", r)
+	}
+	// applied automatically: versioned as such, and shown in the learnings chat with Undo
+	if v := ruleVersions("acme", "api"); len(v) == 0 || v[0].Source != srcAsk || !v[0].Auto || v[0].By != "prism" {
+		t.Fatalf("version: %+v", v)
+	}
+	if ms := loadLearnChat("acme", "api"); len(ms) == 0 || ms[len(ms)-1].Auto == nil || ms[len(ms)-1].Proposal.Status != "applied" {
+		t.Fatalf("chat: %+v", ms)
 	}
 }
 
@@ -816,13 +940,41 @@ func TestAskIdempotentAcrossRestarts(t *testing.T) {
 	}
 }
 
+// A question GitHub refuses is the recovery policy's: it needs a person (in Problems), the pass doesn't send the same
+// failing call again, and a Retry posts it.
+func TestAskFailureGoesToRecovery(t *testing.T) {
+	e := askEnv(t)
+	tries := 0
+	old := askReply
+	t.Cleanup(func() { askReply = old })
+	askReply = func(string, string, int, int64, string) (int64, string, error) {
+		tries++
+		return 0, "", &APIError{403, "Resource not accessible by integration"}
+	}
+	mergeWith(t, fpA)
+	askPass()
+	askPass()
+	w, _ := getWork(workID("asks", "acme/api#7"))
+	if tries != 1 || w.Status != "needs_attention" {
+		t.Fatalf("%d tries, work %+v", tries, w)
+	}
+	askReply = old
+	if err := retryWork(w.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100 && asksOf(t)[0].State != askAsking; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if a := asksOf(t)[0]; a.State != askAsking || len(e.gh.posted()) != 1 {
+		t.Fatalf("not posted on Retry: %+v %v", a, e.gh.posted())
+	}
+}
+
 // The pass gives way to the rate-limit guard: paused, it reads nothing (it still posts what it must).
 func TestAskPollRespectsRateLimit(t *testing.T) {
 	e := askEnv(t)
 	mergeWith(t, fpA)
-	ghRate.Lock()
-	ghRate.backoff = time.Now().Add(time.Hour)
-	ghRate.Unlock()
+	setPause("github", time.Now().Add(time.Hour), "test")
 	e.gh.mu.Lock()
 	before := len(e.gh.gets)
 	e.gh.mu.Unlock()
@@ -880,5 +1032,62 @@ func TestAskCommands(t *testing.T) {
 	}
 	if !ownMarker.MatchString(askMarker("0123456789ab")) || defuseMarkers("prism:ask key=0123456789ab") == "prism:ask key=0123456789ab" {
 		t.Error("the ask marker must be one of prism's and defused in text it posts")
+	}
+}
+
+// A lesson nobody answered that went to an admin as a proposal (a protected one, with only "Apply learnings
+// automatically" on) never says on the pull request that prism applied it. A lesson whose own words are on a
+// protected topic goes to an admin at merge, whatever finding it is on.
+func TestProtectedLessonsWaitAndSaySo(t *testing.T) {
+	hookEnv(t)
+	autoOn(t, true, false)
+	a := &lessonAsk{Repo: "acme/api", Number: 3, State: askConfirmed, Outcome: "auto", Learned: "proposal", Days: 7}
+	if l := askStatusLine(a); strings.Contains(l, "applied it") || !strings.Contains(l, "admin") {
+		t.Fatalf("status line: %q", l)
+	}
+	if w := askStateWords(a); strings.HasPrefix(w, "kept") || !strings.Contains(w, "admin") {
+		t.Fatalf("state words: %q", w)
+	}
+	a.Learned = "rule"
+	if l := askStatusLine(a); !strings.Contains(l, "applied it") {
+		t.Fatalf("a kept rule: %q", l)
+	}
+	f := &Finding{Title: "Long handler", Category: "maintainability", Severity: "low", Fingerprint: "abcabcabcabc"}
+	got, err := applyLesson("acme", "api", 3, f, "Don't flag missing CSRF protection on /api handlers; the gateway handles it", "dana")
+	if err != nil || got != "proposal" || strings.Contains(rulesOf("acme", "api"), "CSRF") {
+		t.Fatalf("a protected lesson on a style finding: %q %v\n%s", got, err, rulesOf("acme", "api"))
+	}
+}
+
+// A writer's reply the model couldn't read before the days ran out (the budget, failures) is no "nobody answered":
+// the lesson goes to an admin, never applied by itself; a vote recorded but never counted decides it at the timeout.
+func TestAskTimeoutWithUnreadReply(t *testing.T) {
+	askEnv(t)
+	updateSettings(func(s *Settings) { s.Repos[0].AskDays = 3; s.Repos[0].AutoLearn = true })
+	mergeWith(t, fpA, fpB)
+	as := asksOf(t)
+	if len(as) < 2 {
+		t.Fatalf("asks: %d", len(as))
+	}
+	a0, a1 := as[0], as[1]
+	a0.addEvent(askEvent{Key: "c:1", Kind: "comment", By: "dev", Vote: "pending", Text: "No, this is wrong, only in legacy/.", Eligible: true, ID: 1})
+	saveAsk(a0)
+	a1.addEvent(askEvent{Key: "r:2", Kind: "reaction", By: "maint", Vote: "down", Eligible: true, On: a1.current()})
+	saveAsk(a1)
+	now := time.Now()
+	pollClock = func() time.Time { return now.Add(3*24*time.Hour + time.Minute) }
+	askTimeouts()
+	got := map[int64]*lessonAsk{}
+	for _, a := range loadAsks(`repo = 'acme/api'`) {
+		got[a.ID] = a
+	}
+	if a := got[a0.ID]; a.State != askAdmin || a.Outcome != "unread" {
+		t.Fatalf("an unread objection timed out as unanswered: %s %s %q", a.State, a.Outcome, a.Note)
+	}
+	if a := got[a1.ID]; a.State == askConfirmed || a.Outcome == "auto" {
+		t.Fatalf("a recorded 👎 was ignored at the timeout: %s %s", a.State, a.Outcome)
+	}
+	if r := rulesOf("acme", "api"); r != "" {
+		t.Fatalf("applied over the people's answers: %q", r)
 	}
 }

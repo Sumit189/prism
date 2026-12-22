@@ -22,6 +22,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -120,6 +121,19 @@ func (r *recent[K, V]) put(k K, v V) bool {
 	return true
 }
 
+// forget drops k, so a later put of it is new again.
+func (r *recent[K, V]) forget(k K) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.m[k]; !ok {
+		return
+	}
+	delete(r.m, k)
+	if i := slices.Index(r.order, k); i >= 0 {
+		r.order = slices.Delete(r.order, i, i+1)
+	}
+}
+
 func (r *recent[K, V]) get(k K) (V, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -206,9 +220,8 @@ func triggerReview(t Trigger, owner, name string, num int, depth string) (*Revie
 	if !validDepth(depth) {
 		return nil, codeErr{400, "depth must be quick or standard"}
 	}
-	if why := overBudget(); why != "" {
-		return nil, codeErr{429, "not started: " + why}
-	}
+	// Over the monthly budget it is queued, and waits paused for the budget (startReviewWith, pausedAtTurn): refusing it
+	// would leave this head unreviewed after the budget is raised.
 	// An older triggered review of this PR is replaced, but only once the new one has started: a refused launch
 	// (usage is high) must not leave the PR with no review. The replacement answers the Slack thread the older one
 	// would have answered.
@@ -217,6 +230,11 @@ func triggerReview(t Trigger, owner, name string, num int, depth string) (*Revie
 	mu.Lock()
 	defer mu.Unlock()
 	// A head prism already reviewed is never reviewed again by itself: nothing new to look at (rereview.go).
+	// A late or redelivered push event names a head the PR has since moved past; the review would check out the
+	// PR's head now anyway, so it is that head that is matched against the reviews done and running (staleTrigger).
+	if pr != nil && staleTrigger(owner, name, t.Head, pr.Head.SHA) {
+		t.Head = pr.Head.SHA
+	}
 	head := t.Head
 	if head == "" && len(doneRunsOf(owner, name, num, "")) > 0 {
 		head = currentHead(owner, name, num)
@@ -296,6 +314,33 @@ func triggerReview(t Trigger, owner, name string, num int, depth string) (*Revie
 	return rv, nil
 }
 
+// staleTrigger: a trigger's head is older than the PR's head GitHub reports now, i.e. an ancestor of it. Only then:
+// GitHub's API can lag a moment behind its own webhook, so a head that merely differs (or a force-push, where
+// neither is an ancestor) keeps the trigger's head, as does a compare GitHub couldn't answer.
+func staleTrigger(owner, name, trig, now string) bool {
+	if trig == "" || now == "" || trig == now {
+		return false
+	}
+	behind, err := headBehind(owner, name, trig, now)
+	if err != nil {
+		log.Printf("comparing %s with %s in %s/%s: %v", short(trig), short(now), owner, name, err)
+		return false
+	}
+	return behind
+}
+
+// headBehind: base is an ancestor of head (GitHub's compare says head is ahead of it). A variable so tests never
+// reach GitHub.
+var headBehind = func(owner, name, base, head string) (bool, error) {
+	var out struct {
+		Status string `json:"status"` // ahead | behind | diverged | identical
+	}
+	if err := newGH().do("GET", fmt.Sprintf("repos/%s/%s/compare/%s...%s?per_page=1", owner, name, url.PathEscape(base), url.PathEscape(head)), nil, &out); err != nil {
+		return false, err
+	}
+	return out.Status == "ahead", nil
+}
+
 // notStartedReply is prism's answer on the PR to "@<app> review" that triggerReview refused. Its own refusals (not
 // indexed yet, closed, depth) are said as they are; budget and usage limits and anything else are said without
 // their details (amounts, internal errors), which an admin sees in prism.
@@ -368,20 +413,59 @@ type ghHookUser struct {
 	Type  string `json:"type"`
 }
 
+// ghFrom is a value an edit replaced, as GitHub's "changes" has it: {"from": "..."}.
+type ghFrom struct {
+	From string `json:"from"`
+}
+
+// ghHookReview is a review in a pull_request_review payload: its body, who wrote it and its state.
+type ghHookReview struct {
+	ID          int64      `json:"id"`
+	Body        string     `json:"body"`
+	State       string     `json:"state"` // approved | changes_requested | commented | dismissed
+	User        ghHookUser `json:"user"`
+	HTMLURL     string     `json:"html_url"`
+	CommitID    string     `json:"commit_id"`
+	SubmittedAt string     `json:"submitted_at"`
+}
+
+// ghHookChanges is what an "edited" (or renamed, transferred) payload says was there before; nil parts didn't change.
+type ghHookChanges struct {
+	Body  *ghFrom `json:"body"`  // a comment's, review's or pull request's text
+	Title *ghFrom `json:"title"` // a pull request's title
+	Base  *struct {
+		Ref *ghFrom `json:"ref"` // the branch it targeted before
+		SHA *ghFrom `json:"sha"`
+	} `json:"base"`
+	Repository *struct { // repository renamed
+		Name *ghFrom `json:"name"`
+	} `json:"repository"`
+	Owner *struct { // repository transferred: the account it came from
+		From struct {
+			User         *ghHookUser `json:"user"`
+			Organization *ghHookUser `json:"organization"`
+		} `json:"from"`
+	} `json:"owner"`
+}
+
 type ghHook struct {
 	Action      string `json:"action"`
 	PullRequest *struct {
-		Number   int    `json:"number"`
-		Draft    bool   `json:"draft"`
-		State    string `json:"state"`
-		Merged   bool   `json:"merged"`
-		MergedAt string `json:"merged_at"`
-		ClosedAt string `json:"closed_at"`
+		Number   int        `json:"number"`
+		Draft    bool       `json:"draft"`
+		State    string     `json:"state"`
+		Merged   bool       `json:"merged"`
+		MergedAt string     `json:"merged_at"`
+		ClosedAt string     `json:"closed_at"`
+		Title    string     `json:"title"`
+		Body     string     `json:"body"`
+		User     ghHookUser `json:"user"`
 		Head     struct {
 			SHA string `json:"sha"`
 		} `json:"head"`
 		Base struct {
 			Ref string `json:"ref"` // the branch it targets (merges into)
+			SHA string `json:"sha"`
 		} `json:"base"`
 	} `json:"pull_request"`
 	Issue *struct {
@@ -399,24 +483,38 @@ type ghHook struct {
 		InReplyTo int64      `json:"in_reply_to_id"`
 		// AuthorAssociation only pre-filters who may confirm a lesson (asks.go); write access is canWrite's
 		AuthorAssociation string `json:"author_association"`
-		// review comments: where in the diff
+		// when it was written and last edited: an edit is keyed by UpdatedAt (hookVersion), never by delivery id
+		CreatedAt string `json:"created_at"`
+		UpdatedAt string `json:"updated_at"`
+		// review comments: where in the diff, and the review it belongs to
 		Path         string `json:"path"`
 		Line         int    `json:"line"`
 		StartLine    int    `json:"start_line"`
 		OriginalLine int    `json:"original_line"`
 		Side         string `json:"side"` // RIGHT (the PR's version) | LEFT (the base's)
 		DiffHunk     string `json:"diff_hunk"`
+		ReviewID     int64  `json:"pull_request_review_id"`
 	} `json:"comment"`
+	Review *ghHookReview `json:"review"` // pull_request_review events
 	Thread *struct {
+		NodeID   string `json:"node_id"` // GraphQL id, as fetchThreads has it
 		Comments []struct {
 			ID   int64  `json:"id"`
 			Body string `json:"body"`
 		} `json:"comments"`
 	} `json:"thread"`
+	Changes    *ghHookChanges `json:"changes"`
 	Repository struct {
-		FullName string `json:"full_name"`
+		FullName   string `json:"full_name"`
+		Name       string `json:"name"`
+		Private    bool   `json:"private"`
+		Visibility string `json:"visibility"` // public | private | internal
+		Archived   bool   `json:"archived"`
+		Owner      struct {
+			Login string `json:"login"`
+		} `json:"owner"`
 	} `json:"repository"`
-	Sender ghHookUser `json:"sender"`
+	Sender ghHookUser `json:"sender"` // who did it: the person who edited, deleted, dismissed or resolved
 	// push events: the branch pushed to ("refs/heads/main") and the commit it is at now
 	Ref   string `json:"ref"`
 	After string `json:"after"`
@@ -428,14 +526,40 @@ func hookReply(w http.ResponseWriter, code int, msg string) {
 }
 
 // Webhook bodies are read before their signature can be checked, so anyone on the network can send one. What holds
-// memory is bytes received, not connections: all bodies being read share a budget charged as their bytes arrive, so
+// memory is bytes received, not connections: the bodies being read share a budget charged as their bytes arrive, so
 // a sender who stalls holds nothing but a goroutine (until a deadline set by the declared length), and only one who
 // actually sends that much can make deliveries wait. A body must declare its length (GitHub and Slack always do).
+// Small bodies (almost every pull request and comment event) have a budget of their own, so large ones can't keep
+// them out, and one client address (clientIP) may hold only part of either, so one sender can't fill it alone.
 var (
-	hookBudget      int64              = 64 << 20 // bytes of webhook bodies held at once
-	hookInFlight    atomic.Int64                  // bytes of webhook bodies held now
-	hookReadTimeout = 30 * time.Second            // the most time any body gets
+	hookBudget      int64        = 64 << 20         // bytes of large webhook bodies held at once
+	hookInFlight    atomic.Int64                    // bytes of large webhook bodies held now
+	hookSmall       int64        = 1 << 20          // a body declaring at most this is small
+	hookSmallBudget int64        = 16 << 20         // bytes of small webhook bodies held at once
+	hookSmallFlight atomic.Int64                    // bytes of small webhook bodies held now
+	hookClientMax   int64        = 26 << 20         // bytes of large bodies one client address may hold
+	hookClientSmall int64        = 4 << 20          // bytes of small bodies one client address may hold
+	hookReadTimeout              = 30 * time.Second // the most time any body gets
 )
+
+// hookClients is the bytes each client address holds now, per pool ("s|" or "l|" and the address).
+var hookClients = struct {
+	sync.Mutex
+	m map[string]int64
+}{m: map[string]int64{}}
+
+// hookClientAdd changes what key holds by n and returns the new total; an entry back at zero is dropped.
+func hookClientAdd(key string, n int64) int64 {
+	hookClients.Lock()
+	defer hookClients.Unlock()
+	v := hookClients.m[key] + n
+	if v <= 0 {
+		delete(hookClients.m, key)
+		return 0
+	}
+	hookClients.m[key] = v
+	return v
+}
 
 var errHookBusy = errors.New("webhook bodies over budget")
 
@@ -444,21 +568,30 @@ func hookDeadline(n int64) time.Duration {
 	return min(5*time.Second+time.Duration(n>>20)*time.Second, hookReadTimeout)
 }
 
-// budgetReader charges what it reads to hookInFlight; the caller gives back n when done.
+// budgetReader charges what it reads to its pool and to its client's share of it; the caller gives back n (done).
 type budgetReader struct {
-	r io.Reader
-	n int64
+	r                 io.Reader
+	n                 int64
+	pool              *atomic.Int64
+	budget, clientMax int64
+	client            string
 }
 
 func (b *budgetReader) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
 	if n > 0 {
 		b.n += int64(n)
-		if hookInFlight.Add(int64(n)) > hookBudget {
+		over := b.pool.Add(int64(n)) > b.budget
+		if hookClientAdd(b.client, int64(n)) > b.clientMax || over {
 			return n, errHookBusy
 		}
 	}
 	return n, err
+}
+
+func (b *budgetReader) done() {
+	b.pool.Add(-b.n)
+	hookClientAdd(b.client, -b.n)
 }
 
 // readHookBody reads an unauthenticated webhook body of at most limit bytes. code is 0 on success, else the status
@@ -472,8 +605,11 @@ func readHookBody(w http.ResponseWriter, r *http.Request, limit int64) (body []b
 	}
 	rc := http.NewResponseController(w)
 	rc.SetReadDeadline(time.Now().Add(hookDeadline(r.ContentLength))) // fails only on a test recorder
-	br := &budgetReader{r: http.MaxBytesReader(w, r.Body, limit)}
-	defer func() { hookInFlight.Add(-br.n) }()
+	br := &budgetReader{r: http.MaxBytesReader(w, r.Body, limit), pool: &hookInFlight, budget: hookBudget, clientMax: hookClientMax, client: "l|" + clientIP(r)}
+	if r.ContentLength <= hookSmall {
+		br.pool, br.budget, br.clientMax, br.client = &hookSmallFlight, hookSmallBudget, hookClientSmall, "s|"+clientIP(r)
+	}
+	defer br.done()
 	body, err := io.ReadAll(br)
 	if err != nil { // the deadline stays: the server would otherwise wait for the rest of a stalled body
 		switch {
@@ -509,178 +645,36 @@ func githubHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	noteDelivery(r.Header.Get("X-GitHub-Event"), r.Header.Get("X-GitHub-Hook-Installation-Target-Type"), body) // signed: the webhook is live
-	if !firstTime("gh:" + r.Header.Get("X-GitHub-Delivery")) {
+	// stored before it is processed, so a crash in the middle processes it again at start; a redelivery is ignored
+	event, id := r.Header.Get("X-GitHub-Event"), r.Header.Get("X-GitHub-Delivery")
+	if !deliveryArrived(id, event, body) {
 		hookReply(w, 200, "already handled")
 		return
 	}
-	event := r.Header.Get("X-GitHub-Event")
-	if event == "installation" || event == "installation_repositories" { // the GitHub App was installed or changed
-		if cfg.GitHubApp.ready() {
-			go func() {
-				if err := refreshInstallations(); err != nil {
-					log.Printf("GitHub App: listing installations: %v", err)
-				}
-			}()
-		}
-		hookReply(w, 200, "installations noted")
-		return
+	// a handler's panic is this delivery's failure (retried, then in Problems), not a row left 'running' until a restart
+	if err := noPanic("webhook "+event+" "+id, func() error { code, msg = processDelivery(cfg, event, body); return nil }); err != nil {
+		code, msg = 500, "prism hit an internal error handling this delivery"
 	}
+	deliveryDone(id, code, msg)
+	hookReply(w, code, msg)
+}
+
+// processDelivery handles one signed GitHub delivery: what arrives now, or a stored one processed again (recovery.go,
+// the event inbox). Every event goes through the one router (hookevents.go).
+func processDelivery(_ Settings, event string, body []byte) (int, string) {
 	var h ghHook
 	if event != "ping" {
-		if err := json.Unmarshal(body, &h); err != nil {
-			hookReply(w, 400, "bad JSON")
-			return
+		if err := json.Unmarshal(body, &h); err != nil && !hookNoRepo(event) {
+			return 400, "bad JSON"
 		}
 	}
-	code, msg = handleGitHubEvent(event, h)
+	code, msg := handleGitHubEvent(event, h)
 	log.Printf("github webhook %s/%s %s: %s", event, h.Action, h.Repository.FullName, msg)
-	hookReply(w, code, msg)
+	return code, msg
 }
 
 // watchHook is the watcher's entry for thread and comment events; a var so tests can stub it.
 var watchHook = watchEvent
-
-func handleGitHubEvent(event string, h ghHook) (int, string) {
-	if event == "ping" {
-		return 200, "pong"
-	}
-	owner, name, ok := strings.Cut(h.Repository.FullName, "/")
-	if !ok {
-		return 400, "no repository in the payload"
-	}
-	c, listed := repoConfig(owner, name)
-	// A pull request opening, closing or reopening is recorded whether or not a review was posted (prstate.go): in a
-	// listed repository always, elsewhere when prism reviewed it.
-	if pr := h.PullRequest; event == "pull_request" && pr != nil && pr.Number > 0 && (h.Action == "opened" || h.Action == "closed" || h.Action == "reopened") &&
-		(listed || reviewedPR(owner, name, pr.Number)) {
-		hookPRState(owner, name, h)
-	} else if pr != nil && event == "pull_request" && listed && pr.Number > 0 {
-		notePRBase(owner, name, pr.Number, pr.Base.Ref) // edited (a new base), synchronize, ready_for_review…
-	}
-	if !listed {
-		return 200, h.Repository.FullName + " is not enabled in prism: ignored"
-	}
-	switch event {
-	case "pull_request":
-		pr := h.PullRequest
-		if pr == nil {
-			return 400, "no pull_request in the payload"
-		}
-		switch h.Action {
-		case "opened", "reopened", "ready_for_review", "synchronize":
-		case "closed":
-			// merged into the main branch: the code graph and index catch up (graph_merge.go)
-			if base := pr.Base.Ref; pr.Merged && base != "" && base == mainBranch(owner, name) {
-				go graphOnMerge(owner, name, fmt.Sprintf("merge of #%d", pr.Number))
-			}
-			// prism learns only from pull requests merged into the repository's main branch (mainbranch.go)
-			if base := pr.Base.Ref; pr.Merged && c.LearnMerged && base != "" && base == mainBranch(owner, name) {
-				go learnMergedRun(c.Repo, owner, name, pr.Number, base)
-			}
-			return 200, watchHook(event, h)
-		default:
-			return 200, "action " + h.Action + " ignored"
-		}
-		if h.Action == "synchronize" && c.Watch { // a push may address earlier comments
-			go watchHook(event, h)
-		}
-		if !c.AutoReview {
-			return 200, "automatic reviews are off for " + c.Repo
-		}
-		if pr.Draft && c.SkipDrafts {
-			return 200, "draft: waiting until it is marked ready"
-		}
-		rv, err := triggerReview(Trigger{Source: "github", Event: h.Action, By: h.Sender.Login, Head: pr.Head.SHA}, owner, name, pr.Number, "")
-		if err != nil {
-			return 200, "not started: " + err.Error()
-		}
-		return 202, "review " + rv.ID + " started"
-	case "push":
-		// a push to the main branch (a direct push, or a merge's own commit): the code graph catches up. A merged pull
-		// request also says so itself; startGraph runs one build for both.
-		br, ok := strings.CutPrefix(h.Ref, "refs/heads/")
-		if !ok || br != mainBranch(owner, name) || strings.Trim(h.After, "0") == "" {
-			return 200, "push to " + h.Ref + ": not the main branch"
-		}
-		if !keepsIndex(owner, name) {
-			return 200, "keeping the index up to date on merge is off for " + c.Repo
-		}
-		go graphOnMerge(owner, name, "push to "+br+" at "+shortSHA(h.After))
-		return 202, "updating the code graph of " + c.Repo
-	case "issue_comment":
-		if h.Action != "created" || h.Issue == nil || h.Issue.PullRequest == nil || h.Comment == nil {
-			return 200, "not a new pull request comment"
-		}
-		if code, msg, ok := askHook(event, h, owner, name); ok { // an answer about a merged PR's lessons, "@<app> lessons" (asks.go)
-			return code, msg
-		}
-		m := reviewCommand(h.Comment.Body) // "@<app> review" starts a review
-		if m == nil {
-			if code, msg, ok := mentionHook(event, h, c, owner, name, h.Issue.Number); ok { // any other @<app> is a question
-				return code, msg
-			}
-			return 200, "no command"
-		}
-		if !c.OnDemand {
-			return 200, "on-demand reviews are off for " + c.Repo
-		}
-		// prism's answers carry model text, which may say "@<app> review" (safeText defuses it): its own comments (by
-		// their author, the App's bot, or their marker) start nothing all the same.
-		if isPrismComment(kindIssueComment, h.Comment.ID, h.Comment.User.Login, h.Comment.Body, prismLogin()) {
-			return 200, "ignored: prism's own comment"
-		}
-		if h.Comment.User.Type == "Bot" || !writes(owner, name, h.Comment.User.Login) {
-			return 200, "ignored: " + h.Comment.User.Login + " has no write access"
-		}
-		// one review per command comment: the same comment can arrive in more than one delivery (two webhooks on the
-		// repository and its organization, or a redelivery with a new id), and each would start a review again
-		if !firstTimeKept(reviewKeyOf(owner, name, h.Comment.ID)) {
-			return 200, "review command already handled"
-		}
-		// a merged or closed pull request isn't reviewed: prism says so instead of spending Claude usage on it
-		if st := commentPRState(owner, name, h.Issue.Number, h.Issue.State); prClosed(st) {
-			j := mentionJob{Owner: owner, Name: name, Num: h.Issue.Number, Event: event, CommentID: h.Comment.ID, URL: h.Comment.HTMLURL,
-				Body: h.Comment.Body, By: h.Comment.User.Login}
-			if err := postMentionReply(j, closedReply(st, "review it")); err != nil {
-				log.Printf("review command on %s#%d: %v", c.Repo, h.Issue.Number, err)
-			}
-			return 200, "not started: the pull request is " + st
-		}
-		go reactEyes(owner, name, false, h.Comment.ID)
-		rv, err := triggerReview(Trigger{Source: "comment", Event: "comment", By: h.Comment.User.Login}, owner, name, h.Issue.Number, strings.ToLower(m[1]))
-		if err != nil { // say why on the PR (once: the command is handled once), rather than nothing
-			text := notStartedReply(err)
-			var ar alreadyReviewed
-			if errors.As(err, &ar) {
-				text = sameHeadReply(ar.rv)
-			}
-			j := mentionJob{Owner: owner, Name: name, Num: h.Issue.Number, Event: event, CommentID: h.Comment.ID, URL: h.Comment.HTMLURL,
-				Body: h.Comment.Body, By: h.Comment.User.Login}
-			if err := postMentionReply(j, text); err != nil {
-				log.Printf("review command on %s#%d: %v", c.Repo, h.Issue.Number, err)
-			}
-			return 200, "not started: " + err.Error()
-		}
-		return 202, "review " + rv.ID + " started"
-	case "pull_request_review_thread", "pull_request_review_comment":
-		code, note := 200, ""
-		if event == "pull_request_review_comment" {
-			if c, msg, ok := askHook(event, h, owner, name); ok { // an answer in a lesson's thread (asks.go)
-				return c, msg
-			}
-		}
-		if event == "pull_request_review_comment" && h.Action == "created" && h.Comment != nil && h.PullRequest != nil {
-			if mc, msg, ok := mentionHook(event, h, c, owner, name, h.PullRequest.Number); ok { // a question in a review thread
-				code, note = mc, msg+"; "
-			}
-		}
-		if !c.Watch {
-			return code, note + "watching is off for " + c.Repo
-		}
-		return code, note + watchHook(event, h)
-	}
-	return 200, "event " + event + " ignored"
-}
 
 // canWrite: login can push to owner/name, by GitHub's permission API. Never by a comment's author_association:
 // MEMBER and COLLABORATOR include people who can only read or triage. An error: GitHub couldn't say (a network
@@ -705,7 +699,9 @@ var canWrite = func(owner, name, login string) (bool, error) {
 	return false, nil
 }
 
-// writes: canWrite, with a permission GitHub couldn't tell taken as no write access (for callers that refuse on doubt).
+// writes: canWrite, with a permission GitHub couldn't tell taken as no write access: only for callers that refuse
+// on doubt and lose nothing by it. A webhook handler that would drop the request (a question, a review command)
+// asks canWrite itself and answers 503 on an error, so the event inbox retries the delivery.
 func writes(owner, name, login string) bool {
 	ok, err := canWrite(owner, name, login)
 	if err != nil {
@@ -783,6 +779,14 @@ func triggerStatus(rv *Review) triggerStatusOut {
 		ReviewURL: reviewLink(rv.ID), StickyURL: rv.Sticky}
 	if rv.ReplacedBy != "" && rv.Status != "done" {
 		out.Status, out.ReplacedBy = "superseded", rv.ReplacedBy
+		return out
+	}
+	if rv.Status == "error" && rv.ResumedBy != "" && !rv.Stopped { // prism continued it (recovery.go): follow that one
+		out.Status, out.ReplacedBy = "superseded", rv.ResumedBy
+		return out
+	}
+	if p := publicRecovery(rv.Recovery); rv.Status == "error" && p != "" { // paused or retried: still under way
+		out.Status, out.Error = "running", p
 		return out
 	}
 	if rv.Status == "error" {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // fakeGoogle answers the token and userinfo endpoints and checks the PKCE verifier against the challenge.
@@ -86,6 +89,9 @@ func newInstallServer(t *testing.T) http.Handler {
 	signInFailures.Lock()
 	clear(signInFailures.by) // the rows they count were in another test's database
 	signInFailures.Unlock()
+	authLimit.Lock()
+	clear(authLimit.m) // every test signs in from the same address
+	authLimit.Unlock()
 	return routes("tok")
 }
 
@@ -355,7 +361,8 @@ func TestAPIRouteRoles(t *testing.T) {
 		"PUT /api/members/{email}", "DELETE /api/members/{email}", "PUT /api/settings/claude-token", "PUT /api/settings/provider-key", "GET /api/setup/github",
 		"POST /api/repos", "PUT /api/repos/{owner}/{name}", "GET /api/repos/{owner}/{name}/default-branch", "DELETE /api/repos/{owner}/{name}", "POST /api/repos/{owner}/{name}/index",
 		"POST /api/learnings/{owner}/{repo}/chat/{id}", "POST /api/learnings/{owner}/{repo}/import", "PUT /api/learnings/{owner}/{repo}",
-		"POST /api/learnings/{owner}/{repo}/asks/{id}",
+		"POST /api/learnings/{owner}/{repo}/asks/{id}", "POST /api/learned/{owner}/{repo}/{number}/undo", "POST /api/learnings/{owner}/{repo}/restore",
+		"POST /api/learnings/{owner}/{repo}/chat/{id}/undo", "PUT /api/learnings/team/auto",
 		"POST /api/map/chat", "POST /api/map/chat/{id}/apply", "POST /api/map/chat/{id}/dismiss", "POST /api/repos/{owner}/{name}/chat/{id}/rule", "POST /api/repos/{owner}/{name}/chat/{id}/rule/ignore",
 		"GET /api/integrations", "POST /api/integrations/{kind}", "DELETE /api/integrations/{kind}", "GET /api/database",
 		"PUT /api/integrations/slack", "DELETE /api/integrations/slack", "GET /api/integrations/slack", "GET /api/integrations/slack/channels",
@@ -364,26 +371,33 @@ func TestAPIRouteRoles(t *testing.T) {
 		"GET /api/github-app", "POST /api/github-app/manifest", "POST /api/github-app/convert", "POST /api/github-app/refresh",
 		"POST /api/github-app/webhook", "DELETE /api/github-app",
 		"PUT /api/integrations/dream", "POST /api/dream/{owner}/{repo}", "POST /api/dream/{owner}/{repo}/apply",
-		"POST /api/dream/{owner}/{repo}/discard", "POST /api/dream/{owner}/{repo}/restore",
+		"POST /api/dream/{owner}/{repo}/discard", "POST /api/dream/{owner}/{repo}/restore", "POST /api/dream/{owner}/{repo}/catalog/{id}/remove",
+		"GET /api/dream/settings", "PUT /api/dream/settings", "POST /api/dream/run", "POST /api/learnings/team/restore",
 		"POST /api/setup/account", "POST /api/setup/database", // the token link only
 		"GET /api/setup/claude", "GET /api/setup/model", "POST /api/setup/model", "GET /api/setup/github/repos",
-		"POST /api/repos/{owner}/{name}/graph/rebuild", "POST /api/edges/{id}/accept", "POST /api/edges/{id}/dismiss",
+		"POST /api/repos/{owner}/{name}/graph/rebuild", "POST /api/edges/{id}/accept", "POST /api/edges/{id}/dismiss", "POST /api/edges/{id}/restore",
 		"POST /api/repos/{owner}/{name}/advisories/scan", "PUT /api/repos/{owner}/{name}/advisories/settings", "GET /api/advisories/settings", "PUT /api/advisories/settings",
 		"PUT /api/schedules/{id}", "POST /api/schedules/{id}/run", "GET /api/schedules/{id}/preview",
+		"GET /api/problems", "POST /api/problems/{id}/retry", "POST /api/problems/{id}/dismiss", "POST /api/problems/pauses/{scope}/clear",
+		"POST /api/problems/{id}/remove", "POST /api/problems/{id}/keep",
 		"GET /api/license",
 		"GET /api/audit", "GET /api/audit.csv",
 	}
 	member := []string{ // any signed-in user (or the token link)
 		"GET /api/me", "GET /api/usage", "GET /api/stats", "POST /api/preview", "GET /api/repos", "GET /api/repos/{owner}/{name}/index",
 		"GET /api/map", "GET /api/map/chat", "GET /api/learnings", "GET /api/learnings/{owner}/{repo}",
-		"GET /api/learnings/{owner}/{repo}/versions", "GET /api/learnings/{owner}/{repo}/chat", "POST /api/learnings/{owner}/{repo}/chat",
-		"GET /api/dream/{owner}/{repo}", "GET /api/learnings/{owner}/{repo}/asks", "POST /api/reviews", "GET /api/reviews", "GET /api/summary", "GET /api/reviews/{id}", "GET /api/reviews/{id}/events",
+		"GET /api/learnings/{owner}/{repo}/versions", "GET /api/learnings/team/versions", "GET /api/learnings/team/auto", "GET /api/learnings/{owner}/{repo}/chat", "POST /api/learnings/{owner}/{repo}/chat",
+		"GET /api/dream/{owner}/{repo}", "GET /api/dream/{owner}/{repo}/catalog", "GET /api/learnings/{owner}/{repo}/asks", "GET /api/reviews/{id}/learned", "GET /api/learned/{owner}/{repo}/{number}", "POST /api/reviews", "GET /api/reviews", "GET /api/summary", "GET /api/reviews/{id}", "GET /api/reviews/{id}/events",
 		"POST /api/reviews/{id}/stop", "POST /api/reviews/{id}/resume", "DELETE /api/reviews/{id}", "POST /api/reviews/{id}/submit",
-		"POST /api/reviews/{id}/learn", "POST /api/reviews/{id}/watch", "POST /api/reviews/{id}/explain",
+		"POST /api/reviews/{id}/learn", "POST /api/reviews/{id}/more", "POST /api/reviews/{id}/watch", "POST /api/reviews/{id}/explain",
+		"POST /api/reviews/{id}/same/{sid}",
+		"POST /api/reviews/{id}/summary",  // Post summary, after a person deleted it (hook_prism_own.go)
+		"POST /api/reviews/{id}/diagrams", // Post diagrams, the explainer's (hook_prism_own.go)
 		"GET /api/reviews/{id}/chat", "POST /api/reviews/{id}/chat", "POST /api/reviews/{id}/chat/{msg}/apply", "POST /api/reviews/{id}/chat/{msg}/dismiss", "GET /api/repos/{owner}/{name}/chat", "POST /api/repos/{owner}/{name}/chat",
 		"GET /api/repos/{owner}/{name}/graph", "GET /api/repos/{owner}/{name}/graph/ifaces", "GET /api/repos/{owner}/{name}/graph/symbols",
-		"GET /api/repos/{owner}/{name}/graph/callers", "GET /api/graph/consumers", "GET /api/edges", "GET /api/edges/{id}",
+		"GET /api/repos/{owner}/{name}/graph/callers", "GET /api/graph/consumers", "GET /api/edges", "GET /api/edges/{id}", "GET /api/edges/{id}/explain", "GET /api/repos/{owner}/{name}/follows",
 		"GET /api/repos/{owner}/{name}/advisories", "GET /api/advisories", "GET /api/schedules", "GET /api/schedules/{id}/runs",
+		"GET /api/attention", "POST /api/attention/read",
 	}
 	got := map[string]handler{}
 	apiRoutes(func(p string, h handler) {
@@ -493,8 +507,15 @@ func TestGoogleLoginKeepsNoServerState(t *testing.T) {
 	first := do(t, h, "GET", "/auth/google/login", "", nil)
 	u, _ := url.Parse(first.Header().Get("Location"))
 	state := u.Query().Get("state")
+	// /auth/google/login and callbacks without this browser's state cost nothing, so they are never refused: a stranger
+	// behind the same proxy address can't use them to lock everyone else out
 	for range 200 {
-		do(t, h, "GET", "/auth/google/login", "", nil)
+		if w := do(t, h, "GET", "/auth/google/login", "", nil); w.Code == http.StatusTooManyRequests {
+			t.Fatal("a login was rate limited: it calls nothing")
+		}
+		if w := do(t, h, "GET", "/auth/google/callback?code=x&state=forged", "", nil); w.Code == http.StatusTooManyRequests {
+			t.Fatal("a callback without this browser's state was rate limited before its state was checked")
+		}
 	}
 	other := do(t, h, "GET", "/auth/google/login", "", nil)
 	for _, bad := range []string{oauthCookieOf(t, other), oauthCookie + "=" + state, oauthCookie + "=" + state + "."} {
@@ -510,6 +531,51 @@ func TestGoogleLoginKeepsNoServerState(t *testing.T) {
 	}
 	if !signedIn {
 		t.Fatalf("the first of many logins did not complete: %s", cb.Header().Get("Location"))
+	}
+	// callbacks that would go on to Google are limited per address (authLimit)
+	limited := 0
+	for range authBurst + 20 {
+		setChallenge(u.Query().Get("code_challenge"))
+		if w := do(t, h, "GET", "/auth/google/callback?code=good&state="+url.QueryEscape(state), "", map[string]string{"Cookie": oauthCookieOf(t, first)}); w.Code == http.StatusTooManyRequests {
+			limited++
+		}
+	}
+	if limited < 15 {
+		t.Fatalf("%d callbacks at once from one address: %d refused", authBurst+20, limited)
+	}
+}
+
+// Behind a trusted reverse proxy the sign-in limit and the audit log use the visitor's address from X-Forwarded-For;
+// from anyone else the header is ignored.
+func TestClientIPTrustedProxies(t *testing.T) {
+	req := func(peer string, xff ...string) *http.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = peer + ":1234"
+		for _, v := range xff {
+			r.Header.Add("X-Forwarded-For", v)
+		}
+		return r
+	}
+	t.Setenv("PRISM_TRUSTED_PROXIES", "")
+	if got := clientIP(req("10.0.0.5", "203.0.113.9")); got != "10.0.0.5" {
+		t.Fatalf("no trusted proxies: %s", got)
+	}
+	t.Setenv("PRISM_TRUSTED_PROXIES", "10.0.0.0/8, 192.0.2.7,not-a-cidr")
+	for _, c := range []struct {
+		peer string
+		xff  []string
+		want string
+	}{
+		{"10.0.0.5", []string{"203.0.113.9"}, "203.0.113.9"},
+		{"10.0.0.5", []string{"6.6.6.6, 203.0.113.9, 10.1.2.3"}, "203.0.113.9"}, // a forged left part is skipped
+		{"10.0.0.5", []string{"6.6.6.6", "203.0.113.9, 192.0.2.7"}, "203.0.113.9"},
+		{"10.0.0.5", []string{"10.9.9.9"}, "10.9.9.9"},        // all trusted: the left-most
+		{"10.0.0.5", nil, "10.0.0.5"},                         // no header
+		{"198.51.100.4", []string{"1.2.3.4"}, "198.51.100.4"}, // an untrusted peer can't choose its address
+	} {
+		if got := clientIP(req(c.peer, c.xff...)); got != c.want {
+			t.Errorf("peer %s, X-Forwarded-For %q: %s, want %s", c.peer, c.xff, got, c.want)
+		}
 	}
 }
 
@@ -699,4 +765,69 @@ func TestSecurityHeaders(t *testing.T) {
 		newApp("tok").bare.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 		return w
 	}())
+}
+
+// Changes made through the token link are recorded as the account created at first run, or "token link": never
+// "you", which another admin reading History would take for themselves.
+func TestRequesterNamesTheTokenLink(t *testing.T) {
+	testHome(t)
+	req := func(w *who) string { return requester(withWho(httptest.NewRequest("GET", "/", nil), w)) }
+	if got := req(&who{Admin: true, ViaToken: true}); got != "token link" {
+		t.Fatalf("token link without an owner: %q", got)
+	}
+	if err := updateSettings(func(s *Settings) { s.Owner.Email = "owner@acme.com" }); err != nil {
+		t.Fatal(err)
+	}
+	if got := req(&who{Admin: true, ViaToken: true}); got != "owner@acme.com" {
+		t.Fatalf("token link with an owner: %q", got)
+	}
+	// with Google sign-in on, the link may be someone else's (the startup log): History says what the audit log says
+	if err := updateSettings(func(s *Settings) { s.Google.ClientID, s.Google.ClientSecret = "cid", "sec" }); err != nil {
+		t.Fatal(err)
+	}
+	if got := req(&who{Admin: true, ViaToken: true}); got != "token link" {
+		t.Fatalf("token link with Google sign-in on: %q", got)
+	}
+	if got := req(&who{Email: "bo@acme.com"}); got != "bo@acme.com" {
+		t.Fatalf("a session: %q", got)
+	}
+}
+
+// With Google sign-in off, a callback with a state and cookie of the caller's own choosing never reaches Google (it
+// used to go on to the token endpoint and an audit write).
+func TestCallbackRefusedWithoutSSO(t *testing.T) {
+	h := authServer(t)
+	w := do(t, h, "GET", "/auth/google/callback?state=a&code=x", "", map[string]string{"Cookie": oauthCookie + "=a.b"})
+	if w.Code != 404 || len(auditFor(t, "signin.failure")) != 0 {
+		t.Fatalf("callback with sign-in off: %d %s", w.Code, w.Header().Get("Location"))
+	}
+}
+
+// A database that can't read the session is not "signed out": 503 without `login`, so the page keeps its state and
+// tries again instead of showing the sign-in screen to everyone at once.
+func TestSessionReadFailureIsNotSignedOut(t *testing.T) {
+	h := authServer(t)
+	if err := updateSettings(func(s *Settings) {
+		s.Google.ClientID, s.Google.ClientSecret = "cid", "sec"
+		s.Members = append(s.Members, Member{Email: "ana@example.com", Role: "member", Source: "invited"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakeGoogle(t, "ana@example.com", "example.com")
+	_, cookie := login(t, h)
+	if cookie == "" {
+		t.Fatal("no session")
+	}
+	good := pool()
+	down, _ := pgxpool.New(context.Background(), testDB)
+	down.Close()
+	dbPool.Store(down)
+	w := do(t, h, "GET", "/api/me", "", map[string]string{"Cookie": cookie})
+	dbPool.Store(good)
+	if w.Code != 503 || strings.Contains(w.Body.String(), `"login"`) {
+		t.Fatalf("session read failed: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, h, "GET", "/api/me", "", map[string]string{"Cookie": cookie}); w.Code != 200 {
+		t.Fatalf("back again: %d %s", w.Code, w.Body)
+	}
 }

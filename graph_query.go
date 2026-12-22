@@ -4,8 +4,10 @@ package main
 // this change" block of a review, and the graph blocks of the repository and map chats and of indexing.
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -271,13 +273,13 @@ func userHTTPKey(s string) string {
 
 // ----- who depends on this change -----
 
+// No count caps on what it checks: every changed file, symbol and interface, every caller and importer, and every
+// repository consuming one. Work is bounded by size and time (depMaxBytes read; the inline block by depInline, the
+// full one in dependents.md by depFullMax; the review's deadline).
 const (
-	depMaxFiles   = 60
-	depMaxSymbols = 15
-	depMaxIfaces  = 12
-	depPer        = 6
-	depInline     = 8000
-	depMaxBytes   = 8 << 20 // PR files read for it in all, head and merge base: a review holds the review slot
+	depFullMax  = 2 << 20 // dependents.md: past this, a symbol's remaining callers are counted, not listed
+	depInline   = 8000
+	depMaxBytes = 8 << 20 // PR files read for it in all, head and merge base: a review holds the review slot
 )
 
 // changedLines: the new-file lines a diff adds, and the base-file lines it removes.
@@ -322,16 +324,20 @@ type depIface struct {
 // callees in this repository (from the code graph, matched by name) and, when exported, the files importing it; for
 // each interface it changes, the code consuming it (or serving it) in this repository and in the other listed
 // repositories. A public repository's review names no private repository's code (relatedForAudience's rule), and a
-// repository GitHub won't say is public counts as private. Returns the inline block (bounded) and the full one.
-func dependents(ctx context.Context, owner, name, tree, mergeBase string, files []*DiffFile, selfPrivate bool) (inline, full string) {
+// repository GitHub won't say is public counts as private. Returns the inline block (bounded), the full one, and
+// the other repositories it names (as GitHub spells them), so the review can check those out too. err is a database
+// error: the review fails and is retried (recovery.go) rather than running without the block as if no graph existed.
+func dependents(ctx context.Context, owner, name, tree, mergeBase string, files []*DiffFile, selfPrivate bool) (inline, full string, others []string, err error) {
 	self := repoKey(owner, name)
-	st := loadGraphState(self)
-	if st == nil || st.BuiltAt == nil {
-		return "", ""
+	st, err := graphStateOf(self)
+	if err != nil || st == nil || st.BuiltAt == nil {
+		return "", "", nil, err
 	}
 	var syms []depSym
 	var ifaces []depIface
+	var fgs []*FileGraph // the PR's files at its head, extracted
 	read := 0
+	heads := map[string][]byte{} // the PR's files at its head, by path, as read: a route naming a changed handler
 	// readable: a file the build would read (not binary, generated or minified), within the bytes left (read)
 	readable := func(p string, b []byte) bool {
 		if len(b) > graphMaxFileBytes || graphSkipContent(p, b) != "" || read+len(b) > depMaxBytes {
@@ -340,8 +346,8 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		read += len(b)
 		return true
 	}
-	for i, f := range files {
-		if i >= depMaxFiles || ctx.Err() != nil {
+	for _, f := range files {
+		if ctx.Err() != nil {
 			break
 		}
 		if l := langOf(f.Path); l == "" || l == "manifest" {
@@ -352,6 +358,7 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		if f.Status != "removed" && f.Status != "deleted" {
 			if b, err := os.ReadFile(filepath.Join(tree, filepath.FromSlash(f.Path))); err == nil && readable(f.Path, b) {
 				head = extractFile(f.Path, b)
+				heads[f.Path] = b
 			}
 		}
 		if mergeBase != "" && f.Status != "added" {
@@ -390,6 +397,7 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 					ifaces = append(ifaces, depIface{file: f.Path, x: x})
 				}
 			}
+			fgs = append(fgs, head)
 		}
 		if base != nil {
 			for _, s := range base.Syms {
@@ -410,6 +418,7 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 			}
 		}
 	}
+	ifaces = append(ifaces, servedBy(self, tree, syms, fgs, heads, readable)...)
 	// the most telling first: removed, then exported, then the rest; methods and functions before types
 	slices.SortStableFunc(syms, func(a, b depSym) int {
 		score := func(d depSym) int {
@@ -450,43 +459,36 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		return ok
 	}
 	var b strings.Builder
-	left := 0
 	dupe := map[string]bool{}
-	nSyms := 0
 	for _, d := range syms {
 		k := d.file + "#" + d.sym.qual()
 		if dupe[k] {
 			continue
 		}
 		dupe[k] = true
-		if nSyms == depMaxSymbols {
-			left++
-			continue
-		}
 		var callers []graphRef
-		dbRows(`SELECT path, line, from_symbol, to_name, kind FROM code_refs WHERE repo = $1 AND to_name = $2 AND kind = 'call' AND path <> $3
-			ORDER BY path, line LIMIT $4`, []any{self, d.sym.Name, d.file, depPer + 1}, func(r pgx.Rows) error {
+		err = cmp.Or(err, dbRows(`SELECT path, line, from_symbol, to_name, kind FROM code_refs WHERE repo = $1 AND to_name = $2 AND kind = 'call' AND path <> $3
+			ORDER BY path, line`, []any{self, d.sym.Name, d.file}, func(r pgx.Rows) error {
 			var x graphRef
 			if err := r.Scan(&x.Path, &x.Line, &x.FromSymbol, &x.To, &x.Kind); err == nil {
 				callers = append(callers, x)
 			}
 			return nil
-		})
+		}))
 		var importers []graphRef
 		if d.sym.Exported {
-			dbRows(`SELECT path, line, from_symbol, to_name, kind FROM code_refs WHERE repo = $1 AND kind = 'import' AND (to_name = $2 OR to_name = $3)
-				AND path <> $2 ORDER BY path, line LIMIT $4`, []any{self, d.file, path.Dir(d.file), depPer + 1}, func(r pgx.Rows) error {
+			err = cmp.Or(err, dbRows(`SELECT path, line, from_symbol, to_name, kind FROM code_refs WHERE repo = $1 AND kind = 'import' AND (to_name = $2 OR to_name = $3)
+				AND path <> $2 ORDER BY path, line`, []any{self, d.file, path.Dir(d.file)}, func(r pgx.Rows) error {
 				var x graphRef
 				if err := r.Scan(&x.Path, &x.Line, &x.FromSymbol, &x.To, &x.Kind); err == nil {
 					importers = append(importers, x)
 				}
 				return nil
-			})
+			}))
 		}
 		if len(callers) == 0 && len(importers) == 0 && !d.removed {
 			continue // nothing in the graph depends on it
 		}
-		nSyms++
 		what := "changed"
 		if d.removed {
 			what = "removed"
@@ -497,8 +499,7 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		} else {
 			b.WriteString("Callers (matched by name):\n")
 			for i, c := range callers {
-				if i == depPer {
-					b.WriteString("- (more)\n")
+				if depFull(ctx, &b, len(callers)-i) {
 					break
 				}
 				fmt.Fprintf(&b, "- %s:%d", c.Path, c.Line)
@@ -511,8 +512,7 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		if len(importers) > 0 {
 			b.WriteString("Imported by:\n")
 			for i, c := range importers {
-				if i == depPer {
-					b.WriteString("- (more)\n")
+				if depFull(ctx, &b, len(importers)-i) {
 					break
 				}
 				fmt.Fprintf(&b, "- %s:%d\n", c.Path, c.Line)
@@ -524,22 +524,21 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		b.WriteString("\n")
 	}
 	seenIf := map[string]bool{}
-	nIf := 0
 	for _, d := range ifaces {
 		k := d.x.Kind + " " + d.x.Key
 		if seenIf[k] {
 			continue
 		}
 		seenIf[k] = true
-		if nIf == depMaxIfaces {
-			left++
-			continue
-		}
-		hits := counterparts(d.x.Kind, d.x.Key, allow, depPer+1)
+		hits := counterparts(d.x.Kind, d.x.Key, allow, math.MaxInt32) // every consumer: each repository is read
 		if len(hits) == 0 {
 			continue
 		}
-		nIf++
+		for _, h := range hits {
+			if h.Repo != self && spell[h.Repo] != "" && !slices.Contains(others, spell[h.Repo]) {
+				others = append(others, spell[h.Repo])
+			}
+		}
 		what := "changed"
 		if d.removed {
 			what = "removed"
@@ -549,11 +548,7 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 			side = "Served by"
 		}
 		fmt.Fprintf(&b, "### %s `%s` (%s in %s:%d)\n%s:\n", ifaceLabel(d.x.Kind), d.x.Key, what, d.file, d.x.Line, side)
-		for i, h := range hits {
-			if i == depPer {
-				b.WriteString("- (more)\n")
-				break
-			}
+		for _, h := range hits {
 			where := "this repository"
 			if h.Repo != self {
 				where = spell[h.Repo]
@@ -574,14 +569,14 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		}
 		b.WriteString("\n")
 	}
+	if err != nil {
+		return "", "", nil, err
+	}
 	if b.Len() == 0 {
-		return "", ""
+		return "", "", nil, nil
 	}
 	note := fmt.Sprintf("From prism's code graph of the main branch at %s. Calls are matched by name, so a caller of a same-named function elsewhere can appear; check before relying on one.\n\n", shortSHA(st.Head))
 	full = note + b.String()
-	if left > 0 {
-		full += fmt.Sprintf("(%d more changed symbols or interfaces not listed)\n", left)
-	}
 	inline = full
 	if len(inline) > depInline {
 		cut := strings.LastIndex(inline[:depInline], "\n### ")
@@ -590,7 +585,76 @@ func dependents(ctx context.Context, owner, name, tree, mergeBase string, files 
 		}
 		inline = inline[:cut] + "\n(more in dependents.md)\n"
 	}
-	return inline, full
+	return inline, full, others, nil
+}
+
+// depFull: the full block is at its size limit, or the review's time is up: it says how many are left unlisted.
+func depFull(ctx context.Context, b *strings.Builder, left int) bool {
+	if b.Len() < depFullMax && ctx.Err() == nil {
+		return false
+	}
+	fmt.Fprintf(b, "- (%d more, not listed: the list is too long to read in full)\n", left)
+	return true
+}
+
+// servedBy: the interfaces whose registration line names a function or method the PR changes, as when a route's
+// handler body changes but not the line that registers it (`r.HandleFunc("/v1/signup", handlers.Signup)`). A
+// renamed response field changes what the route serves, so its consumers count as much as when the route line
+// itself changes. The PR's own files are read at its head (fgs); every other file from the code graph of the main
+// branch, its line read from the checkout. Matched by name, as callers are.
+func servedBy(self, tree string, syms []depSym, fgs []*FileGraph, heads map[string][]byte, readable func(string, []byte) bool) []depIface {
+	names := map[string]bool{}
+	for _, d := range syms {
+		if !d.removed && (d.sym.Kind == "func" || d.sym.Kind == "method") && d.sym.Name != "" {
+			names[d.sym.Name] = true
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	var out []depIface
+	namesAt := func(b []byte, line int) bool {
+		lines := strings.Split(string(b), "\n")
+		if line < 1 || line > len(lines) {
+			return false
+		}
+		for _, w := range identRe.FindAllString(lines[line-1], -1) {
+			if names[w] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, fg := range fgs {
+		for _, x := range fg.Ifaces {
+			if counterKind[x.Kind] != "" && namesAt(heads[fg.Path], x.Line) {
+				out = append(out, depIface{file: fg.Path, x: x})
+			}
+		}
+	}
+	files := map[string][]byte{}
+	dbRows(`SELECT kind, key, path, line FROM code_ifaces WHERE repo = $1 ORDER BY path, line`, []any{self}, func(r pgx.Rows) error {
+		var x GIface
+		var p string
+		if err := r.Scan(&x.Kind, &x.Key, &p, &x.Line); err != nil || counterKind[x.Kind] == "" {
+			return nil
+		}
+		if _, inPR := heads[p]; inPR { // read at the PR's head above
+			return nil
+		}
+		b, ok := files[p]
+		if !ok {
+			if c, err := os.ReadFile(filepath.Join(tree, filepath.FromSlash(p))); err == nil && readable(p, c) {
+				b = c
+			}
+			files[p] = b
+		}
+		if b != nil && namesAt(b, x.Line) {
+			out = append(out, depIface{file: p, x: x})
+		}
+		return nil
+	})
+	return out
 }
 
 // edgeActive: an active edge of any kind joins a and b.

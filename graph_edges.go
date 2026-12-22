@@ -16,8 +16,7 @@ package main
 // status is active (reviews read across it), suggested (an admin accepts or dismisses it) or dismissed (matching
 // never brings it back). Admin and learned edges are active; interface and package edges come in suggested unless
 // an admin turned on "Accept interface links automatically" for either repository (weak ones always wait). A
-// review reads across active edges both ways, the strongest maxLinks repositories (relatedOf); the graph may hold
-// more. RepoCfg.Links, which held links before, is converted once at start (convertStoredLinks).
+// review reads across every active edge both ways, strongest first (relatedOf). RepoCfg.Links, which held links before, is converted once at start (convertStoredLinks).
 
 import (
 	"encoding/json"
@@ -47,6 +46,11 @@ type RepoEdge struct {
 	CreatedBy     string         `json:"created_by,omitempty"`
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
+	// Contract: what passes between the two sides, for reviews to read with the link (storage.go, edge_rules beside it)
+	Contract string `json:"contract,omitempty"`
+	// dreaming's flag (the "links" switch, dream_links.go): since when prism no longer finds this link in code, and why
+	StaleSince  *time.Time `json:"stale_since,omitempty"`
+	StaleReason string     `json:"stale_reason,omitempty"`
 }
 
 // EdgeEvidence is one place the two repositories meet: "web: src/api/signup.ts:18 fetch POST /v1/signup → auth:
@@ -69,20 +73,22 @@ type RepoLink struct {
 	Repo    string `json:"repo"`
 	Note    string `json:"note,omitempty"`
 	Learned bool   `json:"learned,omitempty"` // added by "keep learning", not by an admin
+	// read-only: dreaming flagged it (dream_links.go); Settings shows "stale since"
+	StaleSince  *time.Time `json:"stale_since,omitempty"`
+	StaleReason string     `json:"stale_reason,omitempty"`
 }
 
 const (
-	maxLinks       = 8  // repositories a review, a chat or a verifier reads across (relatedOf)
 	maxStoredLinks = 32 // admin and learned links one repository may hold
 	maxEvidence    = 40 // evidence kept per edge (evidence_count has all of it)
 )
 
-const edgeCols = `id, from_repo, to_repo, kind, status, note, evidence, evidence_count, strength, created_by, created_at, updated_at`
+const edgeCols = `id, from_repo, to_repo, kind, status, note, evidence, evidence_count, strength, created_by, created_at, updated_at, contract, stale_since, stale_reason`
 
 func scanEdge(r pgx.Row) (RepoEdge, error) {
 	var e RepoEdge
 	var ev []byte
-	err := r.Scan(&e.ID, &e.From, &e.To, &e.Kind, &e.Status, &e.Note, &ev, &e.EvidenceCount, &e.Strength, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt)
+	err := r.Scan(&e.ID, &e.From, &e.To, &e.Kind, &e.Status, &e.Note, &ev, &e.EvidenceCount, &e.Strength, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt, &e.Contract, &e.StaleSince, &e.StaleReason)
 	if err == nil {
 		json.Unmarshal(ev, &e.Evidence)
 		e.Weak = len(e.Evidence) > 0 && !slices.ContainsFunc(e.Evidence, func(x EdgeEvidence) bool { return !x.Weak })
@@ -118,7 +124,7 @@ func edgeByID(id int64) (RepoEdge, bool) {
 func linksOf(repo string) []RepoLink {
 	out := []RepoLink{}
 	for _, e := range queryEdges(`WHERE lower(from_repo) = $1 AND kind IN ('admin', 'learned') AND status = 'active' ORDER BY id`, strings.ToLower(repo)) {
-		out = append(out, RepoLink{Repo: e.To, Note: e.Note, Learned: e.Kind == "learned"})
+		out = append(out, RepoLink{Repo: e.To, Note: e.Note, Learned: e.Kind == "learned", StaleSince: e.StaleSince, StaleReason: e.StaleReason})
 	}
 	return out
 }
@@ -188,6 +194,13 @@ func setLinks(full string, links []RepoLink, by string) error {
 		}
 	}
 	rows.Close()
+	// every change of an existing link is backed up first (edge_versions), so Undo on the map or in Settings can put
+	// it back, and audited with what it was
+	backup := func(e RepoEdge, note string) error {
+		_, err := tx.Exec(ctx, `INSERT INTO edge_versions (edge_id, body, note, actor) VALUES ($1, (SELECT to_jsonb(e) FROM repo_edges e WHERE e.id = $1), $2, $3)`, e.ID, note, by)
+		return err
+	}
+	var changed []RepoEdge
 	keep := map[int64]bool{}
 	for _, l := range links {
 		e, had := cur[strings.ToLower(l.Repo)]
@@ -199,6 +212,10 @@ func setLinks(full string, links []RepoLink, by string) error {
 				kind = "admin" // an admin saved it as theirs
 			}
 			if e.Note != l.Note || kind != e.Kind {
+				if err := backup(e, "Changed in Settings by "+by); err != nil {
+					return err
+				}
+				changed = append(changed, e)
 				if _, err := tx.Exec(ctx, `UPDATE repo_edges SET note = $2, kind = $3, status = 'active', updated_at = now() WHERE id = $1`, e.ID, l.Note, kind); err != nil {
 					return err
 				}
@@ -211,15 +228,29 @@ func setLinks(full string, links []RepoLink, by string) error {
 			}
 		}
 	}
+	var removed []RepoEdge
 	for _, e := range cur {
 		if !keep[e.ID] {
+			if err := backup(e, "Removed by "+by); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `DELETE FROM repo_edges WHERE id = $1`, e.ID); err != nil {
 				return err
 			}
+			removed = append(removed, e)
 		}
 	}
 	dbQueries.Add(1)
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for _, e := range removed {
+		audit(by, "edge.remove", strconv.FormatInt(e.ID, 10), map[string]any{"from": e.From, "to": e.To, "kind": e.Kind, "note": e.Note})
+	}
+	for _, e := range changed {
+		audit(by, "edge.change", strconv.FormatInt(e.ID, 10), map[string]any{"from": e.From, "to": e.To, "kind": e.Kind, "note_before": e.Note})
+	}
+	return nil
 }
 
 // addLearnedEdge links two repositories from what reviews kept finding (linklearn.go).
@@ -232,8 +263,11 @@ func addLearnedEdge(from, to, note string) error {
 
 var edgeKindRank = map[string]int{"admin": 0, "learned": 1, "interface": 2, "package": 3, "suggested": 4}
 
-// relatedOf lists the repositories linked to owner/name by active edges, in either direction, the strongest
-// maxLinks: admin links first, then learned, then interface and package edges by strength, then the newest.
+// relatedOf lists the listed repositories linked to owner/name by active edges, in either direction, all of them
+// (no count cap: what is read is bounded by the checkout's disk and size limits), strongest first: admin links first, then learned, then interface and package edges by strength, then the newest. A
+// repository whose every edge dreaming flagged stale (dream_links.go) comes last and says since when. A learned,
+// interface or package edge to a repository no longer listed is skipped (those join listed repositories only, and
+// dreaming flags them); an admin's link may name any repository GitHub knows.
 func relatedOf(owner, name string) []Related {
 	full := owner + "/" + name
 	type acc struct {
@@ -241,6 +275,11 @@ func relatedOf(owner, name string) []Related {
 		rank     int
 		strength int
 		at       time.Time
+		fresh    bool // an edge to it is not flagged stale
+	}
+	listed := map[string]bool{}
+	for _, c := range getSettings().Repos {
+		listed[strings.ToLower(c.Repo)] = true
 	}
 	by := map[string]*acc{}
 	for _, e := range queryEdges(`WHERE status = 'active' AND (lower(from_repo) = $1 OR lower(to_repo) = $1)`, strings.ToLower(full)) {
@@ -248,7 +287,7 @@ func relatedOf(owner, name string) []Related {
 		if strings.EqualFold(e.To, full) {
 			other = e.From
 		}
-		if strings.EqualFold(other, full) {
+		if strings.EqualFold(other, full) || e.Kind != "admin" && !listed[strings.ToLower(other)] {
 			continue
 		}
 		k := strings.ToLower(other)
@@ -258,12 +297,20 @@ func relatedOf(owner, name string) []Related {
 			by[k] = a
 		}
 		a.rank = min(a.rank, edgeKindRank[e.Kind])
+		if e.StaleSince == nil {
+			a.fresh = true
+		} else if a.r.StaleSince == nil || e.StaleSince.Before(*a.r.StaleSince) {
+			a.r.StaleSince = e.StaleSince
+		}
 		a.strength = max(a.strength, e.Strength)
 		if e.UpdatedAt.After(a.at) {
 			a.at = e.UpdatedAt
 		}
 		if n := strings.TrimSpace(e.Note); n != "" && !strings.Contains(a.r.Note, n) {
 			a.r.Note = strings.TrimPrefix(a.r.Note+"; "+n, "; ")
+		}
+		if c := strings.TrimSpace(e.Contract); c != "" && !strings.Contains(a.r.Contract, c) {
+			a.r.Contract = strings.TrimPrefix(a.r.Contract+"; "+c, "; ")
 		}
 	}
 	all := make([]*acc, 0, len(by))
@@ -272,6 +319,11 @@ func relatedOf(owner, name string) []Related {
 	}
 	slices.SortFunc(all, func(a, b *acc) int {
 		switch {
+		case a.fresh != b.fresh:
+			if a.fresh {
+				return -1
+			}
+			return 1
 		case a.rank != b.rank:
 			return a.rank - b.rank
 		case a.strength != b.strength:
@@ -283,10 +335,10 @@ func relatedOf(owner, name string) []Related {
 	})
 	out := []Related{}
 	for _, a := range all {
-		if len(out) == maxLinks {
-			break
-		}
 		r := a.r
+		if a.fresh {
+			r.StaleSince = nil
+		}
 		if o, n, ok := strings.Cut(r.Repo, "/"); ok {
 			if c, ok := repoConfig(o, n); ok {
 				r.Repo, r.Role = c.Repo, c.Role
@@ -294,7 +346,7 @@ func relatedOf(owner, name string) []Related {
 		}
 		out = append(out, r)
 	}
-	return out
+	return withEdgeRules(full, out)
 }
 
 // ----- deciding on an edge -----
@@ -607,7 +659,11 @@ func autoEdges(repo string) bool {
 // its interface and package edges up to date: new matches are added (suggested, or active when either side auto-
 // accepts and the evidence isn't only weak), evidence refreshed, suggestions that no longer match removed.
 // Accepted and dismissed edges keep their status.
-func matchEdgesFor(full string) error {
+func matchEdgesFor(full string) error { _, err := matchEdges(full, true); return err }
+
+// matchEdges is matchEdgesFor that also returns what matches now, by lower-case (from, to, kind); save false only
+// says so (dreaming's links check in a dry run, dream_links.go). nil when the repository isn't listed.
+func matchEdges(full string, save bool) (map[[3]string][]EdgeEvidence, error) {
 	var names []string
 	spell := map[string]string{}
 	listed := false
@@ -618,7 +674,7 @@ func matchEdgesFor(full string) error {
 		listed = listed || strings.EqualFold(c.Repo, full)
 	}
 	if !listed {
-		return nil
+		return nil, nil
 	}
 	self := strings.ToLower(full)
 	rows := loadIfaces(names, matchKinds)
@@ -645,12 +701,15 @@ func matchEdgesFor(full string) error {
 			want[k] = append(want[k], ev...)
 		}
 	}
+	if !save {
+		return want, nil
+	}
 	existing := queryEdges(`WHERE kind IN ('interface', 'package') AND (lower(from_repo) = $1 OR lower(to_repo) = $1)`, self)
 	for _, e := range existing {
 		k := [3]string{strings.ToLower(e.From), strings.ToLower(e.To), e.Kind}
 		if _, ok := want[k]; !ok && e.Status == "suggested" {
 			if err := dbExec(`DELETE FROM repo_edges WHERE id = $1`, e.ID); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -677,10 +736,10 @@ func matchEdgesFor(full string) error {
 				evidence_count = EXCLUDED.evidence_count, strength = EXCLUDED.strength, updated_at = now(),
 				status = CASE WHEN repo_edges.status = 'suggested' AND EXCLUDED.status = 'active' THEN 'active' ELSE repo_edges.status END`,
 			spell[k[0]], spell[k[1]], k[2], status, edgeNote(ev), evidenceJSON(kept), len(ev), strength); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return want, nil
 }
 
 // syncSuggestedEdges records the calls the model-written index matched to another listed repository as suggested

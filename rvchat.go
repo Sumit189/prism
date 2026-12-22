@@ -51,6 +51,8 @@ type FindingNote struct {
 	At     string `json:"at"`
 	Reason string `json:"reason,omitempty"`
 	Status string `json:"status,omitempty"`
+	Said   string `json:"said,omitempty"`  // Bypass: what prism did on the pull request (replied, resolved, or why not)
+	Admin  bool   `json:"admin,omitempty"` // Bypass: an admin decided (only an admin's settles a protected finding: bypassSettles)
 }
 
 // FindingEdit is one correction from the chat: who made it and why, and the finding's text before it.
@@ -344,9 +346,23 @@ func reviewStale(rv *Review) string {
 	return ""
 }
 
+// replyLanded: prism's reply body is in the thread under its comment top already (a reply whose answer was lost).
+func replyLanded(pr PRInfo, fp string, top int64, body string) bool {
+	t, me, ok, err := prismThread(pr.Owner, pr.Repo, pr.Number, fp)
+	if err != nil || !ok || t.Comments.Nodes[0].DatabaseID != top {
+		return false
+	}
+	for _, c := range t.Comments.Nodes[1:] {
+		if strings.TrimSpace(c.Body) == strings.TrimSpace(body) && isPrismComment(kindReviewComment, c.DatabaseID, c.Author.Login, c.Body, me) {
+			return true
+		}
+	}
+	return false
+}
+
 // editReviewComment changes the text of one of prism's own review comments. A variable so tests never reach GitHub.
 var editReviewComment = func(owner, name string, id int64, body string) error {
-	return newGH().write("PATCH", fmt.Sprintf("repos/%s/%s/pulls/comments/%d", owner, name, id), map[string]string{"body": body}, nil)
+	return editCommentText(owner, name, kindReviewComment, id, body) // own.go
 }
 
 // prismThread is the GitHub thread of one of prism's posted findings, found by its fingerprint among prism's own
@@ -390,14 +406,68 @@ func holdChatLesson(rv *Review, f Finding, why, by string) string {
 	return learned
 }
 
-var rvDecideMu sync.Mutex // one decision on a review's proposals at a time
+// rvDecideLocks: one decision on a pull request's review proposals at a time (prLock), so two never apply over each
+// other's findings; decisions on other pull requests don't wait behind one whose GitHub calls are slow.
+var rvDecideLocks [64]sync.Mutex
+
+// answerThread replies in the thread of prism's comment fp on the pull request (its marker, safeText) and, when
+// resolve, resolves the thread (a member's decision on a protected comment leaves it open for an admin). known is the thread as the watcher last saw it: with its comment and thread ids prism answers it
+// directly, without reading every thread on the pull request to find it. replied is false when the comment isn't a
+// line comment there (it may be in the summary): no thread to answer. A failed reply is a 502 and nothing else
+// happens; a failed resolve is only logged. The caller defers resolving.Delete(fp) and records what prism did before
+// it returns: until then the watcher reads the resolution (its webhook comes at once) as prism's, not the team's.
+func answerThread(pr PRInfo, fp string, known *ThreadInfo, text string, resolve bool) (replied, resolved bool, err error) {
+	if err := checkPostable(pr.Owner, pr.Repo, pr.Number); err != nil {
+		return false, false, err
+	}
+	var top int64
+	var id string
+	var done bool
+	lookup := func() (bool, error) {
+		t, _, ok, err := prismThread(pr.Owner, pr.Repo, pr.Number, fp)
+		if ok {
+			top, id, done = t.Comments.Nodes[0].DatabaseID, t.ID, t.IsResolved
+		}
+		return ok, err
+	}
+	if known != nil && known.Comment != 0 {
+		top, id, done = known.Comment, known.Node, known.State == "resolved"
+	} else if ok, err := lookup(); err != nil || !ok {
+		return false, false, err
+	}
+	err = replyToThread(pr.Owner, pr.Repo, pr.Number, top, replyBody(text, fp))
+	if ae := (*APIError)(nil); errors.As(err, &ae) && ae.Status == 404 && known != nil && known.Comment != 0 {
+		// the comment the watcher saw is gone (deleted): prism's comment is looked for again, and with none there is no
+		// thread to answer
+		if ok, lerr := lookup(); lerr != nil || !ok {
+			return false, false, lerr
+		}
+		err = replyToThread(pr.Owner, pr.Repo, pr.Number, top, replyBody(text, fp))
+	}
+	if err != nil && classifyErr(err).Class == classTransient && replyLanded(pr, fp, top, replyBody(text, fp)) {
+		err = nil // the answer was lost (a timeout), not the reply: GitHub has it, and a second press must not repeat it
+	}
+	if err != nil {
+		return false, false, codeErr{502, "couldn't reply on GitHub: " + err.Error()}
+	}
+	if done || id == "" || !resolve {
+		return true, false, nil
+	}
+	resolving.Store(fp, true)
+	if err := resolveThread(id); err != nil {
+		log.Printf("resolve thread %s: %v", id, err)
+		return true, false, nil
+	}
+	return true, true, nil
+}
 
 // applyWithdraw withdraws the finding. Posted on GitHub, prism replies in its thread first (marker, safeText) and
 // resolves it, then records "conceded"; otherwise "dismissed".
-func applyWithdraw(rv *Review, p *FindingProposal, by string) error {
+func applyWithdraw(rv *Review, p *FindingProposal, by string, admin bool) error {
 	rv.mu.Lock()
 	f := findingByID(rv, p.FindingID)
-	if f == nil || f.Status == "withdrawn" || findingSig(f) != p.Base {
+	// set aside by a Bypass (claimed before it replies on GitHub): a second reply and decision would contradict it
+	if f == nil || f.Status == "withdrawn" || f.Bypassed != nil || f.Accepted || setAsideOutcome(f.Outcome) || findingSig(f) != p.Base {
 		rv.mu.Unlock()
 		return codeErr{409, "the finding changed since prism proposed this; dismiss it or ask again"}
 	}
@@ -408,31 +478,21 @@ func applyWithdraw(rv *Review, p *FindingProposal, by string) error {
 		tk = *fc.Talk
 	}
 	if posted {
-		if err := checkPostable(pr.Owner, pr.Repo, pr.Number); err != nil {
+		defer resolving.Delete(fc.Fingerprint) // once what prism did is saved
+		text := fmt.Sprintf("prism was wrong here, so it withdraws this finding.\n\n%s", strings.TrimSpace(p.Why))
+		replied, resolved, err := answerThread(pr, fc.Fingerprint, fc.Thread, text, admin || !protectedLesson(&fc)) // one member doesn't settle a protected comment
+		switch {
+		case err != nil:
 			return err
-		}
-		t, _, ok, err := prismThread(pr.Owner, pr.Repo, pr.Number, fc.Fingerprint)
-		if err != nil {
-			return err
-		}
-		p.Note = "Not on GitHub as a line comment (it is in the review's summary), so there was no thread to reply in."
-		if ok {
-			text := fmt.Sprintf("prism was wrong here, so it withdraws this finding.\n\n%s", strings.TrimSpace(p.Why))
-			if err := replyToThread(pr.Owner, pr.Repo, pr.Number, t.Comments.Nodes[0].DatabaseID, replyBody(text, fc.Fingerprint)); err != nil {
-				return codeErr{502, "couldn't reply on GitHub: " + err.Error()}
-			}
+		case !replied:
+			p.Note = "Not on GitHub as a line comment (it is in the review's summary), so there was no thread to reply in."
+		case resolved:
+			tk.Replies++
+			tk.Resolved = true
+			p.Note = "prism replied in its thread on GitHub that it was wrong, and resolved it."
+		default:
 			tk.Replies++
 			p.Note = "prism replied in its thread on GitHub that it was wrong."
-			if !t.IsResolved && t.ID != "" {
-				resolving.Store(fc.Fingerprint, true) // the watcher reads this resolution as prism's until it is saved
-				defer resolving.Delete(fc.Fingerprint)
-				if err := resolveThread(t.ID); err != nil {
-					log.Printf("resolve thread %s: %v", t.ID, err)
-				} else {
-					tk.Resolved = true
-					p.Note = "prism replied in its thread on GitHub that it was wrong, and resolved it."
-				}
-			}
 		}
 	}
 	now := time.Now().Format(time.RFC3339)
@@ -449,7 +509,7 @@ func applyWithdraw(rv *Review, p *FindingProposal, by string) error {
 	if posted {
 		outcome = "conceded"
 		tk.Verdict, tk.At = "agree", now
-		tk.AgreedWriter = true // a person who may post this review decided: the team's decision, as the gate counts it
+		tk.AgreedWriter = admin || !protectedLesson(f) // a person who may post this review decided: the team's decision, as the gate counts it (an admin's, for a protected comment)
 		f.Talk = &tk
 	}
 	f.Outcome, f.EditRatio = outcome, 0
@@ -459,9 +519,7 @@ func applyWithdraw(rv *Review, p *FindingProposal, by string) error {
 	fc = *f
 	rv.mu.Unlock()
 	rv.save()
-	if err := appendDecisions(d.Repo, d); err != nil {
-		log.Printf("chat decision on %s: %v", rv.ID, err)
-	}
+	recordDecisions(d.Repo, d)
 	p.Learned = holdChatLesson(rv, fc, p.Why, by)
 	return nil
 }
@@ -470,7 +528,8 @@ func applyWithdraw(rv *Review, p *FindingProposal, by string) error {
 func applyEdit(rv *Review, p *FindingProposal, by string) error {
 	rv.mu.Lock()
 	f := findingByID(rv, p.FindingID)
-	if f == nil || f.Status == "withdrawn" || findingSig(f) != p.Base {
+	// set aside by a Bypass (claimed before it replies on GitHub): a second reply and decision would contradict it
+	if f == nil || f.Status == "withdrawn" || f.Bypassed != nil || f.Accepted || setAsideOutcome(f.Outcome) || findingSig(f) != p.Base {
 		rv.mu.Unlock()
 		return codeErr{409, "the finding changed since prism proposed this; dismiss it or ask again"}
 	}
@@ -488,6 +547,9 @@ func applyEdit(rv *Review, p *FindingProposal, by string) error {
 		}
 		if !ok {
 			return codeErr{409, "this finding isn't a line comment on GitHub (it is in the posted review's summary), so prism can't edit it there"}
+		}
+		if _, edited := personEdited(kindReviewComment, t.Comments.Nodes[0].DatabaseID); edited || nf.PersonEdited != nil {
+			return codeErr{409, "a person edited prism's comment on the pull request, so prism keeps their text there"}
 		}
 		if err := editReviewComment(pr.Owner, pr.Repo, t.Comments.Nodes[0].DatabaseID, withFindingMarker(nf.Comment, &nf)); err != nil {
 			return codeErr{502, "couldn't edit prism's comment on GitHub: " + err.Error()}
@@ -514,9 +576,7 @@ func applyEdit(rv *Review, p *FindingProposal, by string) error {
 	fc := *f
 	rv.mu.Unlock()
 	rv.save()
-	if err := appendDecisions(d.Repo, d); err != nil {
-		log.Printf("chat decision on %s: %v", rv.ID, err)
-	}
+	recordDecisions(d.Repo, d)
 	p.Learned = holdChatLesson(rv, fc, p.Why, by)
 	return nil
 }
@@ -639,8 +699,11 @@ func rvChatRoutes(api registrar) {
 			if err := decode(r, &in); err != nil {
 				return nil, err
 			}
-			rvDecideMu.Lock()
-			defer rvDecideMu.Unlock()
+			rv.mu.Lock()
+			lk := prLock(rvDecideLocks[:], rv.PR.Owner, rv.PR.Repo, rv.PR.Number)
+			rv.mu.Unlock()
+			lk.Lock()
+			defer lk.Unlock()
 			id, _ := strconv.ParseInt(r.PathValue("msg"), 10, 64)
 			m := &ChatMsg{}
 			if !getMessage(chatThread(rv), id, m) || in.Index < 0 || in.Index >= len(m.Proposals) {
@@ -696,7 +759,7 @@ func rvChatRoutes(api registrar) {
 				}
 				switch p.Op {
 				case "withdraw":
-					err = applyWithdraw(rv, p, by)
+					err = applyWithdraw(rv, p, by, whoFrom(r).Admin)
 				case "edit":
 					err = applyEdit(rv, p, by)
 				case "add":

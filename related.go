@@ -18,12 +18,17 @@ import (
 )
 
 type Related struct {
-	Repo  string `json:"repo"`
-	Role  string `json:"role,omitempty"`
-	Note  string `json:"note,omitempty"` // the sync rules from both sides' links
-	Dir   string `json:"dir,omitempty"`
-	Head  string `json:"head,omitempty"`
-	DirAt string `json:"dir_at,omitempty"` // when chat re-made Dir at another commit (Head was gone): that commit
+	Repo     string   `json:"repo"`
+	Role     string   `json:"role,omitempty"`
+	Note     string   `json:"note,omitempty"`     // the sync rules from both sides' links
+	Contract string   `json:"contract,omitempty"` // what passes between the two (repo_edges.contract)
+	Rules    []string `json:"rules,omitempty"`    // the pair's cross-repo rules (edge_rules), "from → to: rule"
+	Graph    bool     `json:"graph,omitempty"`    // not linked: the code graph found code here that depends on the change
+	Dir      string   `json:"dir,omitempty"`
+	Head     string   `json:"head,omitempty"`
+	DirAt    string   `json:"dir_at,omitempty"` // when chat re-made Dir at another commit (Head was gone): that commit
+	// every link to it is flagged stale by dreaming (dream_links.go): prism hasn't found the coupling in code since
+	StaleSince *time.Time `json:"stale_since,omitempty"`
 }
 
 // checkoutRelated is a variable so tests never clone.
@@ -338,13 +343,25 @@ func renderRelated(self string, rs []Related) string {
 	}
 	for _, r := range rs {
 		fmt.Fprintf(&b, "- `%s`, read-only at its default branch (%s) in `%s`.", r.Repo, shortSHA(r.Head), r.Dir)
+		if r.Graph {
+			b.WriteString(" Not linked: prism's code graph found code here that depends on this change.")
+		}
 		if r.Role != "" {
 			fmt.Fprintf(&b, " What lives there: %s.", strings.TrimRight(untrustedText(r.Role), "."))
 		}
 		if r.Note != "" {
 			fmt.Fprintf(&b, " Must stay in sync: %s.", strings.TrimRight(untrustedText(r.Note), "."))
 		}
+		if r.Contract != "" {
+			fmt.Fprintf(&b, " Contract, checked by prism against both sides' code: %s.", strings.TrimRight(untrustedText(r.Contract), "."))
+		}
+		if r.StaleSince != nil {
+			fmt.Fprintf(&b, " prism has not found this coupling in code since %s; check before relying on it.", r.StaleSince.Format("2006-01-02"))
+		}
 		b.WriteString("\n")
+		for _, rule := range r.Rules {
+			fmt.Fprintf(&b, "  - Cross-repo rule: %s\n", untrustedText(rule))
+		}
 	}
 	return b.String()
 }

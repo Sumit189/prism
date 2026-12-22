@@ -375,6 +375,17 @@ func TestMentionWriteAccessAndOneDecision(t *testing.T) {
 	if !mentionRouted("acme", "api", cm, "prism-bot", map[string]bool{}) {
 		t.Error("an unseen comment by a writer isn't routed")
 	}
+	// an older one mentionHook never decided (the poll reads only each pull request's newest threads) is the
+	// conversation worker's, or nobody answers it; one taken as a question before a restart stays a mention
+	cm = ghThreadComment{DatabaseID: 98, Body: "@prism-bot why?", CreatedAt: time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)}
+	cm.Author.Login = "reader"
+	if mentionRouted("acme", "api", cm, "prism-bot", map[string]bool{}) {
+		t.Error("an old question nobody took is hidden from the conversation worker")
+	}
+	firstTimeKept(mentionKeyOf("acme", "api", 98))
+	if !mentionRouted("acme", "api", cm, "prism-bot", map[string]bool{}) {
+		t.Error("a question taken before a restart isn't routed")
+	}
 }
 
 // mentionStubs stands in for GitHub and Claude around runMention.
@@ -724,7 +735,7 @@ func TestMentionOnPrismThreadAnsweredOnce(t *testing.T) {
 		Findings: []*Finding{{ID: "f1", Fingerprint: "aaaaaaaaaaaa", Path: "a.go", Line: 12, InDiff: true, Outcome: "posted", Category: "bug", Severity: "high"}}}
 	putReview(t, rv)
 	th := thread("aaaaaaaaaaaa", false, false, [2]string{"maintainer", "@prism-bot explain this comment better"})
-	th.Comments.Nodes[1].CreatedAt = "2026-12-01T00:00:00Z"
+	th.Comments.Nodes[1].CreatedAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339) // fresh: on its way to mentionHook
 	oldF, oldL, oldQ, oldRun, oldHead := fetchThreads, prismLogin, enqueueThread, runModel, prHead
 	t.Cleanup(func() { fetchThreads, prismLogin, enqueueThread, runModel, prHead = oldF, oldL, oldQ, oldRun, oldHead })
 	fetchThreads = func(string, string, int) (prThreads, error) {
@@ -857,6 +868,7 @@ func TestReplyJobMarksMentions(t *testing.T) {
 	th := thread("aaaaaaaaaaaa", false, false, [2]string{"dev", "I think this is fine"}, [2]string{"maintainer", "@prism-bot where is this used?"})
 	th.Comments.Nodes[1].CreatedAt, th.Comments.Nodes[1].DatabaseID = "2026-12-01T00:00:00Z", 61
 	th.Comments.Nodes[2].CreatedAt, th.Comments.Nodes[2].DatabaseID = "2026-12-01T00:01:00Z", 62
+	noteMention(62, true) // mentionHook took it as a question
 	th.Comments.Nodes[0].DatabaseID = 50
 	oldL, oldRun, oldHead, oldReply := prismLogin, runModel, prHead, replyToThread
 	t.Cleanup(func() { prismLogin, runModel, prHead, replyToThread = oldL, oldRun, oldHead, oldReply })
@@ -937,5 +949,107 @@ func TestMentionQueueCap(t *testing.T) {
 	defer mu.Unlock()
 	if most > cap(mentionSlot) {
 		t.Fatalf("%d answers ran at once", most)
+	}
+}
+
+// Every question taken is answered, however many wait on one pull request, and each is a work row from when it is
+// queued: one waiting when prism stops is asked again after the restart (no crash counted), answered once, and done.
+func TestMentionQueueUncappedAndDurable(t *testing.T) {
+	hookEnv(t)
+	oldQ, oldRun := enqueueMention, runMentionJob
+	t.Cleanup(func() { enqueueMention, runMentionJob = oldQ, oldRun })
+	enqueueMention = enqueueMentionReal
+	release := make(chan struct{})
+	var mu sync.Mutex
+	answered := map[int64]int{}
+	runMentionJob = func(j mentionJob) error {
+		<-release
+		mu.Lock()
+		answered[j.CommentID]++
+		mu.Unlock()
+		return nil
+	}
+	const n = 15 // past the old cap of 10 waiting per pull request
+	for i := int64(1); i <= n; i++ {
+		if !enqueueMention(mentionJob{Owner: "acme", Name: "api", Num: 3, CommentID: i, Body: "@prism why?", By: "dev"}) {
+			t.Fatalf("question %d turned away", i)
+		}
+	}
+	var queued int
+	dbScan(`SELECT count(*) FROM work WHERE kind = 'mention' AND status IN ('queued', 'running')`, nil, &queued)
+	if queued != n {
+		t.Fatalf("%d of %d questions have a work row", queued, n)
+	}
+	// prism stopped: what waited is due again, its question read back from the row
+	w, ok := getWork(workID("mention", mentionTarget(mentionJob{Owner: "acme", Name: "api", Num: 3, CommentID: 15})))
+	if !ok {
+		t.Fatal("no row for the last question")
+	}
+	var j mentionJob
+	if err := json.Unmarshal(w.body, &j); err != nil || j.Body != "@prism why?" || j.By != "dev" {
+		t.Fatalf("the row doesn't carry the question: %v %+v", err, j)
+	}
+	close(release)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		got := len(answered)
+		mu.Unlock()
+		var open int
+		dbScan(`SELECT count(*) FROM work WHERE kind = 'mention' AND status <> 'done'`, nil, &open)
+		if got == n && open == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d answered, %d rows open", got, open)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// a row left queued by a stop is asked again by recovery, once
+	dbExec(`UPDATE work SET status = 'queued' WHERE id = $1`, w.ID)
+	recoverAtStart()
+	if w2, _ := getWork(w.ID); w2.Status != "retrying" || w2.Crashes != 0 {
+		t.Fatalf("after the restart: %+v", w2)
+	}
+	if err := retryMention(w); err != errLater {
+		t.Fatalf("retry: %v", err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		mu.Lock()
+		c := answered[15]
+		mu.Unlock()
+		if c == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not asked again: %d", c)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// GitHub failing to say whether someone can push is not "no": a question or a review command then answers 503 and
+// records nothing, so the event inbox's retry decides it once GitHub answers.
+func TestWriteAccessUnknownIsRetried(t *testing.T) {
+	c, send := mentionEnv(t)
+	old := canWrite
+	t.Cleanup(func() { canWrite = old })
+	canWrite = func(string, string, string) (bool, error) { return false, &APIError{Status: 502} }
+	if code, body := send("issue_comment", issueCommentHook(41, "maintainer", "User", "@prism-bot where is `loadUser` used?")); code != 503 {
+		t.Fatalf("question while GitHub fails: %d %s", code, body)
+	}
+	if code, body := send("issue_comment", issueCommentHook(42, "maintainer", "User", "@prism-bot review")); code != 503 {
+		t.Fatalf("review command while GitHub fails: %d %s", code, body)
+	}
+	canWrite = old
+	if code, body := send("issue_comment", issueCommentHook(41, "maintainer", "User", "@prism-bot where is `loadUser` used?")); code != 202 {
+		t.Fatalf("the retry: %d %s", code, body)
+	}
+	c.mu.Lock()
+	n := len(c.jobs)
+	c.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d questions queued", n)
 	}
 }

@@ -19,13 +19,13 @@ Return:
 
 - `summary`: one or two plain sentences on what this repository is for and what it owns, e.g. "Sign-up, login and
   sessions; issues the JWTs the other services verify." No marketing words, no list of technologies.
-- `stack`: languages, frameworks and datastores actually used (at most 8).
-- `modules`: the main parts a reviewer should know (at most 20), each with its top folder or file `path`, a short
+- `stack`: languages, frameworks and datastores actually used.
+- `modules`: the main parts a reviewer should know, each with its top folder or file `path`, a short
   `purpose`, and `uses`: the names of other modules in this list it depends on.
-- `exposes`: what other code reaches it through (at most 30): HTTP routes, gRPC services, queue topics or events it
+- `exposes`: what other code reaches it through: HTTP routes, gRPC services, queue topics or events it
   publishes or consumes, CLI commands, scheduled jobs, or a library's public package. `kind` is one of http, grpc,
   event, job, cli, library; `name` is the route, topic or symbol; `path` is the file that registers it.
-- `calls`: other services and systems it talks to (at most 30): `target` is the host, service name, base URL
+- `calls`: other services and systems it talks to: `target` is the host, service name, base URL
   setting, topic or package; `kind` is http, grpc, event, db, package or other; `path` is the file that makes the
   call; `repo` is the owner/name from the list above when the evidence clearly points at it (a client named after
   it, its base URL setting, a topic it exposes, its package), otherwise empty. Never invent a repository; `note`

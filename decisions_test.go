@@ -108,7 +108,7 @@ func TestDismissAndTeachWithFindingID(t *testing.T) {
 	seedAdmin(t)
 	h := routes("tok")
 
-	code, out := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"text": "sanitized by `UtilService.redact` before logging", "finding_id": "f1"})
+	code, out := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"kind": "wrong", "note": "sanitized by `UtilService.redact` before logging", "finding_id": "f1"})
 	if code != 200 || !strings.Contains(out["proposed"].(string), "## sanitizer UtilService.redact") || !strings.Contains(out["proposed"].(string), "covers: log") {
 		t.Fatalf("learn: %d %v", code, out)
 	}
@@ -125,19 +125,20 @@ func TestDismissAndTeachWithFindingID(t *testing.T) {
 			t.Errorf("learning line lacks %q: %s", want, learn)
 		}
 	}
-	// Without finding_id it behaves as before; empty text needs a finding_id; an empty text with one only dismisses.
-	if code, _ := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"text": "plain learning"}); code != 200 {
+	// Without finding_id it is refused (rules are an admin's to write, or taught through a finding); a bypass needs a
+	// reason, and a finding already set aside is refused (no second decision or rule).
+	if code, _ := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"text": "plain learning"}); code != 400 {
 		t.Errorf("plain learn: %d", code)
-	}
-	if code, _ := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"text": " "}); code != 400 {
-		t.Errorf("empty learn: %d", code)
 	}
 	if code, _ := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"finding_id": "f9"}); code != 400 {
 		t.Errorf("unknown finding: %d", code)
 	}
+	if code, _ := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"finding_id": "f1"}); code != 400 {
+		t.Errorf("bypass without a reason: %d", code)
+	}
 	before := rulesOf("o", "r")
-	if code, _ := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"finding_id": "f1"}); code != 200 || rulesOf("o", "r") != before {
-		t.Errorf("dismiss without text: %d, learning file changed", code)
+	if code, _ := call(t, h, "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"finding_id": "f1", "kind": "na", "note": "again"}); code != 409 || rulesOf("o", "r") != before {
+		t.Errorf("bypass twice: %d, learning file changed", code)
 	}
 	code, out = call(t, h, "GET", "/api/stats?repo=o/r", nil)
 	if code != 200 || out["decisions"].(float64) != 1 {
@@ -145,6 +146,26 @@ func TestDismissAndTeachWithFindingID(t *testing.T) {
 	}
 	if code, _ := call(t, h, "GET", "/api/stats?repo=nope", nil); code != 400 {
 		t.Errorf("stats with a malformed repo: %d", code)
+	}
+}
+
+// A comment prism already withdrew (conceded: it agreed it was wrong) is settled: Bypass refuses it, records no
+// second decision that disagrees, and leaves the finding as it was.
+func TestBypassRefusesAConcededFinding(t *testing.T) {
+	testHome(t)
+	fl := &Finding{ID: "f1", Path: "a.js", Line: 2, Severity: "medium", Category: "bug", Title: "T", Body: "b", Status: "verified",
+		InDiff: true, Fingerprint: "fpc", Outcome: "conceded", Talk: &Talk{Verdict: "agree", Resolved: true}}
+	rv := storeReview(t, fl)
+	seedAdmin(t)
+	code, out := call(t, routes("tok"), "POST", "/api/reviews/"+rv.ID+"/learn", map[string]string{"finding_id": "f1", "kind": "accepted", "note": "fine here"})
+	if code != 409 {
+		t.Fatalf("bypass of a conceded finding: %d %v", code, out)
+	}
+	if fl.Bypassed != nil || fl.Accepted || fl.Outcome != "conceded" {
+		t.Fatalf("the finding changed: %+v", fl)
+	}
+	if ds := loadDecisions("o/r", time.Time{}); len(ds) != 0 {
+		t.Fatalf("decisions recorded: %+v", ds)
 	}
 }
 
@@ -248,6 +269,18 @@ func TestDismissalSimilarityGate(t *testing.T) {
 		if n == 1 && len(verify) != 1 {
 			t.Errorf("one same-category dismissal must not gate: %+v", f)
 		}
+	}
+	// two members' "Accepted risk" bypasses of a medium security finding don't stop the next one being verified:
+	// security and data lessons are an admin's to teach (protectedLesson)
+	sec := func() *Finding {
+		f := mk()
+		f.Category, f.Title, f.Body = "security", "User input reaches the SQL query unescaped", "the id is concatenated into the query"
+		return f
+	}
+	acc := Decision{Category: "security", Title: "User input reaches the SQL query unescaped", Text: "the id is concatenated into the query", Outcome: "accepted", Source: "bypass"}
+	env.Dismissed = []Decision{acc, acc}
+	if f := sec(); len(gate([]*Finding{f}, env, &Stats{})) != 1 || f.Status == "skipped" {
+		t.Errorf("a medium security finding skipped after two member bypasses: %+v", f)
 	}
 	// a finding dismissed in an earlier review of this PR is not raised again
 	env.Dismissed, env.Previous = nil, map[string]prevFinding{"x": {Review: "old", Status: "dismissed"}}
@@ -393,5 +426,29 @@ func TestInSummaryOnlyFollowsSummaryEntry(t *testing.T) {
 	}
 	if inSummaryOnly(&Finding{Status: "uncertain", Severity: "high", Repo: "acme/server"}) {
 		t.Error("a cross-repo unconfirmed finding counted as in the summary")
+	}
+}
+
+// A finding only the summary carries (verified, outside the diff), bypassed before the review is posted, leaves the
+// summary: it stays visible in prism as discarded, and the summary prism posts doesn't say it.
+func TestBypassLeavesSummary(t *testing.T) {
+	testHome(t)
+	f := &Finding{ID: "f1", Path: "api/a.go", Line: 3, Severity: "medium", Category: "bug", Title: "Retry loop never ends", Body: "b",
+		Status: "verified", Fingerprint: "fps"}
+	rv := storeReview(t, f)
+	rv.mu.Lock()
+	rv.SummaryBody = renderBody(rv)
+	rv.mu.Unlock()
+	if !strings.Contains(rv.SummaryBody, "Retry loop never ends") {
+		t.Fatalf("the summary doesn't carry it: %s", rv.SummaryBody)
+	}
+	seedAdmin(t)
+	if code, out := call(t, routes("tok"), "POST", "/api/reviews/"+rv.ID+"/learn", map[string]any{"finding_id": "f1", "kind": "notours"}); code != 200 {
+		t.Fatalf("bypass: %d %v", code, out)
+	}
+	rv.mu.Lock()
+	defer rv.mu.Unlock()
+	if strings.Contains(rv.SummaryBody, "Retry loop never ends") || f.Outcome != "accepted" || f.Bypassed == nil {
+		t.Fatalf("after the bypass: outcome %q, summary %s", f.Outcome, rv.SummaryBody)
 	}
 }

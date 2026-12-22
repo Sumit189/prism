@@ -363,6 +363,7 @@ a.kpi-c:hover { background: var(--bg-hover); text-decoration: none; }
 .banner-b b { font-weight: 600; }
 .rv-learn { margin: 0 0 var(--s4); }
 .adm input.mb-in { font-family: var(--mono); font-size: calc(13px * var(--fs)); }
+.adm textarea.rr-in { font-family: var(--sans); }
 .adm input.ad-in { max-width: 96px; }
 .toasts { position: fixed; right: var(--s4); bottom: var(--s4); display: flex; flex-direction: column; align-items: flex-end; gap: var(--s2); z-index: 60; }
 .toast { display: flex; align-items: center; gap: var(--s3); max-width: min(360px, calc(100vw - 32px)); padding: var(--s2) var(--s2) var(--s2) var(--s4); font-size: calc(14px * var(--fs)); background: var(--bg); border: 1px solid var(--line-strong); border-radius: var(--r2); box-shadow: var(--overlay-shadow); }
@@ -433,11 +434,39 @@ p.dlg-x.muted { font-size: calc(13px * var(--fs)); margin-top: calc(-1 * var(--s
 .tri-about-b { padding: var(--s2) 0 var(--s3) var(--s5); display: flex; flex-direction: column; gap: var(--s3); }
 .tri-about-b h4, .tri-card h4 { font-size: calc(13px * var(--fs)); font-weight: 600; color: var(--fg-muted); margin-top: var(--s2); }
 .tri-about-b .plain td { padding-right: var(--s4); }
+.xr > summary { font-size: calc(14px * var(--fs)); color: var(--fg); cursor: pointer; }
+.xr > p { font-size: calc(13px * var(--fs)); margin: var(--s2) 0 0 var(--s5); }
+.xr-cards { display: grid; gap: var(--s3); margin: var(--s3) 0 0 var(--s5); }
+.xr-card { border: 1px solid var(--line); border-radius: var(--r2); padding: var(--s3) var(--s4); min-width: 0; }
+.xr-card h4, .xr-f h4 { font-size: calc(13px * var(--fs)); font-weight: 600; margin-bottom: var(--s2); }
+.xr-f h4 { color: var(--fg-muted); }
+.xr-card ul, .xr-f ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.xr-i, .xr-f { font-size: calc(13px * var(--fs)); overflow-wrap: anywhere; }
+.xr-i[data-kind="may_affect"] { color: var(--fg-muted); }
+.xr-code { display: block; margin-top: var(--s1); font-size: calc(12px * var(--fs)); white-space: pre-wrap; color: var(--fg-muted); }
+.xr-from { margin-top: 2px; }
+.xr-more > summary { cursor: pointer; color: var(--fg-muted); font-size: calc(13px * var(--fs)); margin-top: var(--s2); }
+.xr-more > ul { margin-top: var(--s2); }
+.sc-sec { margin: var(--s3) 0 0 var(--s5); }
+.sc-sec > summary { cursor: pointer; font-size: calc(13px * var(--fs)); font-weight: 600; }
+.sc-sec > p { font-size: calc(13px * var(--fs)); margin-top: var(--s2); }
 .wt-path { font-family: var(--mono); font-size: calc(13px * var(--fs)); white-space: nowrap; }
 .wt-path .d { color: var(--fg-muted); }
 .wt-path .b { color: var(--fg); }
 #tri-step { display: flex; flex-direction: column; gap: var(--s3); overflow-anchor: none; }
 .tri-head { display: flex; align-items: center; gap: var(--s4); flex-wrap: wrap; }
+.tri-view { display: flex; justify-content: flex-end; }
+/* All on one page: each finding is its own card, with a severity edge (red high, amber medium, grey low) drawn inside
+   the border so the text lines up, and its actions set off below a rule. Tokens only, so every palette reads. */
+.tri-all { display: flex; flex-direction: column; gap: var(--s5); }
+.tri-all > .cmt { --edge: var(--line-strong); padding: var(--s4) var(--s5); border: 1px solid var(--line-strong); border-radius: var(--r2); box-shadow: inset 4px 0 0 var(--edge), 0 1px 3px light-dark(rgba(28, 33, 40, .08), rgba(0, 0, 0, .5)); }
+.tri-all > .cmt[data-sev="high"] { --edge: var(--red); }
+.tri-all > .cmt[data-sev="medium"] { --edge: var(--amber); }
+.tri-all > .cmt .cmt-title { font-size: calc(15px * var(--fs)); line-height: calc(22px * var(--fs)); }
+.tri-all > .cmt .cmt-rows { margin-top: var(--s4); padding-top: var(--s3); border-top: 1px solid var(--line); }
+.cmt-foot .teach { flex-basis: 100%; }
+.bp-note { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--s2); font-size: calc(13px * var(--fs)); margin: 0; }
+.tri-list .li-row > input[type="checkbox"] { margin: 0; flex: none; }
 .tri-n { font-size: calc(13px * var(--fs)); font-weight: 600; color: var(--fg-muted); }
 .tri-pn { display: inline-flex; gap: var(--s1); margin-left: calc(-1 * var(--s2)); }
 .tri-pn .ib:disabled { opacity: .4; cursor: default; background: none; }
@@ -481,6 +510,9 @@ p.dlg-x.muted { font-size: calc(13px * var(--fs)); margin-top: calc(-1 * var(--s
 .tri-x .teach .row { display: flex; gap: var(--s2); }
 .tri-x .teach input { flex: 1; }
 .tri-x .teach label { display: block; font-size: calc(13px * var(--fs)); color: var(--fg-muted); margin-bottom: var(--s2); }
+.teach .fl { font-size: calc(13px * var(--fs)); color: var(--fg-muted); margin-bottom: var(--s2); }
+.teach .seg { margin-bottom: var(--s2); }
+.teach .seg label { margin-bottom: 0; font-size: inherit; color: inherit; }
 .tri-list { padding-left: var(--s5); display: flex; flex-direction: column; gap: var(--s1); }
 .tri-list li > .muted { margin-left: var(--s2); font-size: calc(13px * var(--fs)); }
 .tri-list .lnk { font-size: calc(14px * var(--fs)); color: var(--fg); }
@@ -597,6 +629,7 @@ span.cmt-inc { color: var(--fg-muted); cursor: default; }
 .lenses button:hover { color: var(--fg); background: var(--bg-hover); }
 .lenses button[aria-pressed="true"] { color: var(--fg); background: var(--bg-active); border-color: var(--line-strong); }
 .ldesc { font-size: calc(13px * var(--fs)); color: var(--fg-muted); margin: var(--s2) 0 var(--s4); max-width: 80ch; }
+.ex-post { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-bottom: var(--s4); }
 .ex-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); margin-bottom: var(--s3); }
 .ex-bar .zoom { margin-left: auto; display: flex; gap: var(--s1); }
 .flts { display: flex; gap: var(--s1); }
@@ -1099,6 +1132,24 @@ html.su-focus #app { padding: 0; }
 .adm-sec h3 { margin: var(--s6, 32px) 0 0; font-size: calc(15px * var(--fs)); }
 .dops { margin: var(--s2) 0; padding-left: var(--s4); display: flex; flex-direction: column; gap: var(--s2); }
 #ldream .row { display: flex; gap: var(--s2); margin-top: var(--s2); }
+/* Dreaming: the switches (Settings), and each switch's report (Settings, the Learnings page) */
+.dsw-list { border-top: 1px solid var(--line); margin: var(--s3) 0; }
+.dsw { border-bottom: 1px solid var(--line); padding: var(--s2) 0; }
+.dsw-r { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: start; column-gap: var(--s3); }
+.dsw-r > .tgl { margin-top: 2px; }
+.dsw-d { display: block; font-size: calc(13px * var(--fs)); color: var(--fg-muted); }
+.dsw-m { display: flex; flex-wrap: wrap; gap: var(--s1, 4px) var(--s4); margin-top: 4px; font-size: calc(13px * var(--fs)); }
+.dsw .dsec { margin: var(--s2) 0 0 calc(44px + var(--s3)); }
+.dbud { display: flex; flex-wrap: wrap; gap: var(--s3); }
+.dbud label { display: grid; gap: 4px; }
+.dbud input { width: 10em; }
+.dpass-list { display: grid; gap: var(--s1, 4px); margin-top: var(--s2); }
+.dpass > summary, .dsec > summary { cursor: pointer; }
+.dpass[open] { padding-bottom: var(--s2); border-bottom: 1px solid var(--line); }
+.dsec { margin-top: var(--s2); }
+.dsec-h, .dcounts { margin: 4px 0; font-size: calc(13px * var(--fs)); }
+.dcounts .pill, .dops .pill { margin-right: 2px; }
+.dproof { font-size: calc(11px * var(--fs)); }
 .asks { list-style: none; margin: var(--s2) 0 0; padding: 0; display: grid; gap: var(--s3); }
 .ask { padding: var(--s3); border: 1px solid var(--line); border-radius: 8px; }
 .ask-l { margin: 0; overflow-wrap: anywhere; }
@@ -1409,6 +1460,10 @@ p.warn { color: var(--amber); }
 .ld.skip { display: block; color: var(--fg-muted); font-style: italic; }
 .lvers { margin-top: var(--s2); font-size: calc(13px * var(--fs)); }
 .lvers ul { margin: 4px 0 0; padding-left: var(--s4); display: grid; gap: 4px; }
+.lvers .lv { list-style: none; margin-left: calc(-1 * var(--s4)); padding: 6px 0; border-top: 1px solid var(--line); }
+.lvers .lv .sub { margin: 2px 0; }
+.lvers .lv details summary { cursor: pointer; color: var(--fg-muted); }
+.lvers .lv .row { display: flex; gap: 6px; margin-top: 4px; }
 /* ---------- the chat dock: one right-hand chat sidebar for every page with a chat (chatDock in app.js) ----------
    Wide screens: a column of the shell beside the page, which shrinks; narrow ones: a full-height sheet over the page.
    Its header lines up with the top bar; the messages scroll between it and the composer. */
@@ -1438,6 +1493,19 @@ p.warn { color: var(--amber); }
 .dock-about .ib { margin-left: auto; }
 .dock-scrim { display: none; }
 #chat-tog[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+/* what waits for you (attention.go): the Chat button's badge (the number waiting, or a plain dot for something new), the
+   counts on the Learnings entry and repository rows, and in the chat the New divider and Jump to waiting */
+#chat-tog { position: relative; }
+.chat-badge { position: absolute; top: -3px; right: -3px; width: 8px; height: 8px; border-radius: 999px; background: var(--fg-muted); box-shadow: 0 0 0 2px var(--bg); pointer-events: none; }
+.chat-badge.n { top: -7px; right: -7px; width: auto; height: 16px; min-width: 16px; padding: 0 4px; background: var(--accent); color: #fff; font-size: 11px; font-weight: 600; line-height: 16px; text-align: center; }
+.side-nav .cnt.att { color: var(--accent); font-weight: 600; }
+.att-n { display: inline-block; margin-left: var(--s2); padding: 0 5px; min-width: 16px; border-radius: 999px; background: var(--accent); color: #fff; font: 600 11px/16px var(--sans); text-align: center; vertical-align: 1px; }
+.att-n[hidden] { display: none; }
+.pill.accent { background: var(--accent-sub); color: var(--accent); }
+.chat-new { display: flex; align-items: center; gap: var(--s2); color: var(--accent); font-size: calc(12px * var(--fs)); font-weight: 600; }
+.chat-new::before, .chat-new::after { content: ""; flex: 1; border-top: 1px solid var(--accent); }
+.chat-jump { position: sticky; top: 0; z-index: 2; align-self: center; flex: none; padding: 2px 10px; font: 500 calc(12px * var(--fs))/calc(18px * var(--fs)) var(--sans); color: var(--accent); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 999px; box-shadow: var(--overlay-shadow); cursor: pointer; }
+.chat-jump[hidden] { display: none; }
 @media (min-width: 1100px) { html.dock-on .toasts { right: calc(var(--dock-w) + var(--s4)); } } /* toasts stay over the page, not the composer */
 @media (max-width: 1099px) {
   .dock { position: fixed; top: 0; right: 0; bottom: 0; height: auto; width: min(100vw, var(--dock-w)); z-index: 40; box-shadow: var(--overlay-shadow); }
@@ -1852,3 +1920,32 @@ select[aria-busy="true"] { pointer-events: none; background-image: url("data:ima
 .lic-bar.near i { background: var(--amber, #d29922); }
 .lic-bar.over i { background: var(--red, #cf222e); }
 .su-uc { margin-top: var(--s4); font-size: .9em; color: var(--fg-muted); }
+
+/* same change suggested (samechange.go): places in other repositories, under "Other repositories" on the review page */
+.sc { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s3) 0; border-top: 1px solid var(--line); }
+.sc-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); font-size: calc(13px * var(--fs)); }
+.sc h4 { margin: 0; }
+.sc-code { margin: 0; max-height: 18em; overflow: auto; background: var(--bg-side); border: 1px solid var(--line); border-radius: var(--r1); padding: var(--s2) var(--s3); font: calc(12px * var(--fs))/calc(18px * var(--fs)) var(--mono); tab-size: 4; }
+.sc-acts { display: flex; gap: var(--s2); }
+
+/* the Problems page (recovery.go): one row per paused, retried or failed piece of work */
+.pb-list { list-style: none; margin: 0 0 var(--s4); padding: 0; border-top: 1px solid var(--line); }
+.pb { display: flex; gap: var(--s4); align-items: flex-start; justify-content: space-between; padding: var(--s3) 0; border-bottom: 1px solid var(--line); }
+.pb-b { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+.pb-b .sub { display: flex; flex-wrap: wrap; gap: var(--s3); color: var(--fg-muted); font-size: calc(12px * var(--fs)); }
+.pb-b p { margin: 0; }
+.pb-b details p { overflow-wrap: anywhere; }
+.pb-acts { display: flex; gap: var(--s2); flex: none; }
+
+/* changes linked repositories must follow (dreaming's "explain" switch): repository page and review page */
+.fol-l { list-style: none; padding: 0; margin: .4em 0; display: grid; gap: .5em; }
+.fol-k { margin: .25em 0 0 1.2em; padding: 0; }
+#rv-fol:empty { display: none; }
+
+/* what a pull request taught (hook_learned.go): review page panel, the held lessons' banner, the Learnings page */
+#rv-learned:empty { display: none; }
+.lrn h3 { margin: 0 0 var(--s2); }
+.lrn-l { list-style: none; padding: 0; margin: .4em 0; display: grid; gap: var(--s3); }
+.lrn-l .sub { font-size: calc(12px * var(--fs)); margin-top: 2px; }
+.lrn-a { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s1); }
+.lsrc { margin-top: var(--s4); }

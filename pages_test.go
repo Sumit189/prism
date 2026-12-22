@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -99,6 +100,11 @@ func checkHistory(t *testing.T, h http.Handler, path, list, key string, first, n
 	if got := idsOf(items(q), key); !eqInts(got, span(first+1, first+2)) || q.NextCursor != strconv.Itoa(first+2) {
 		t.Fatalf("%s after with more: %v %q", path, got, q.NextCursor)
 	}
+	// one item read again (the UI's historyOf.one): before=id+1&limit=1 is that item, the first one too, where
+	// after=id-1 would be after=0, which reads the newest page
+	if got := idsOf(items(get(fmt.Sprintf("before=%d&limit=1", first+1))), key); !eqInts(got, []int{first}) {
+		t.Fatalf("%s one item again: %v", path, got)
+	}
 	if got := get(fmt.Sprintf("after=%d", last)); len(items(got)) != 0 || got.NextCursor != "" {
 		t.Fatalf("%s after the newest: %+v", path, got)
 	}
@@ -154,11 +160,31 @@ func TestHistoryPages(t *testing.T) {
 	checkHistory(t, h, "/api/reviews/hist1/events", "events", "seq", 1, 250, maxPage)
 }
 
+// A chat open in the dock reads what came in meanwhile: one message again by ?before=id+1 (the first message too),
+// a read of newer messages when the counts say something newer than what's drawn came in, and again when the dock
+// is opened once more. The UI has no test runner, so this reads app.js.
+func TestUIChatReadsWhatCameIn(t *testing.T) {
+	b, err := os.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := string(b)
+	for _, want := range []string{
+		"h.one = async (id) => { const d = await get(q({ before: Number(id) + 1, limit: 1 }));",
+		"const behind = (a.unread && Number(a.read) >= top) || (a.ids || []).some((id) => Number(id) > top);",
+		"shown() { if (!started || paused || loaded) { paused = false; load(); }",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js lacks %q", want)
+		}
+	}
+}
+
 // Rule versions page newest first by ?before=.
 func TestRuleVersionPages(t *testing.T) {
 	h := authServer(t)
 	for i := range 45 {
-		if err := saveRuleVersion("acme/api", fmt.Sprint("- rule ", i), fmt.Sprint("v", i)); err != nil {
+		if _, err := changeRules("acme/api", ruleMeta{Note: fmt.Sprint("v", i)}, func(string) (string, error) { return fmt.Sprint("- rule ", i), nil }); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -196,7 +222,14 @@ func TestEventStreamTail(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/reviews/sse1/events?t=tok&tail=5", nil)
+	// the token in a URL is refused on /api/ (proxies log URLs): the stream takes it in the header, as the UI sends it
+	if res, err := http.Get(srv.URL + "/api/reviews/sse1/events?t=tok&tail=5"); err != nil || res.StatusCode < 400 {
+		t.Fatalf("a token in the URL was accepted: %v %v", err, res.StatusCode)
+	} else {
+		res.Body.Close()
+	}
+	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/reviews/sse1/events?tail=5", nil)
+	req.Header.Set("X-Token", "tok")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Accept-Encoding", "gzip")
 	res, err := http.DefaultTransport.RoundTrip(req)

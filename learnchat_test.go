@@ -53,6 +53,21 @@ func TestApplyRuleChanges(t *testing.T) {
 	if err := applyRuleChanges("acme", "api", []RuleChange{{Op: "remove", Old: "Check rowCount."}}, "x"); err == nil || !strings.Contains(err.Error(), "changed since") {
 		t.Fatalf("stale change: %v", err)
 	}
+	// a second proposal adding the same rule: not added twice
+	if err := applyRuleChanges("acme", "api", []RuleChange{{Op: "add", Text: "Flag  privileged helpers with no caller."}}, "learnings chat"); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(rulesOf("acme", "api"), "Flag privileged helpers"); n != 1 {
+		t.Fatalf("the same rule added %d times", n)
+	}
+	// an edit of a line with no provenance says where the edit came from, not "learnings chat"
+	putRules("acme", "api", "- Bare rule.\n")
+	if _, err := applyRuleChangesAs("acme", "api", []RuleChange{{Op: "edit", Old: "Bare rule.", Text: "Tidier rule."}}, "nightly dreaming, 2026-01-01", ruleMeta{Source: srcDream + ":tidy"}); err != nil {
+		t.Fatal(err)
+	}
+	if doc := rulesOf("acme", "api"); !strings.Contains(doc, "- Tidier rule. <!-- from nightly dreaming, 2026-01-01 edited=") {
+		t.Fatalf("edit's provenance: %q", doc)
+	}
 }
 
 // A message about a PR: prism reads that PR (stubbed), the live run shows what it does, its answer carries a

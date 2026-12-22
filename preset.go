@@ -1,8 +1,9 @@
 package main
 
-// Review depth presets (quick, standard, deep): the models, efforts, turn and budget caps and verifier limits each
-// one uses, how a review picks one, when to ask before starting (deep, or high Claude usage), and how a deep review
-// of a large PR is split into shards.
+// Review depth presets (quick, standard, deep): the models, efforts, turn and budget caps each one uses, how a
+// review picks one, when to ask before starting (deep, or high Claude usage), and how a deep review of a large PR is
+// split into shards. No preset counts findings to verify: every finding past the gates is verified, and the monthly
+// budget is what stops the verifiers (verify.go; the rest waits for the resume).
 
 import (
 	"fmt"
@@ -23,9 +24,9 @@ type Preset struct {
 	ExplainModel  string // "-" = no explainer
 	ExplainEffort string
 	ExplainBudget float64
+	ExplainTurns  int // the explainer's turns: a quick review's small diff needs few
 	VerifyEffort  string
 	VerifyBudget  float64
-	MaxVerify     int
 	InlineLeads   int
 	SecondVote    string // "" | "high" | "high,medium"
 	MaxShards     int    // deep only
@@ -34,12 +35,12 @@ type Preset struct {
 }
 
 var presets = map[string]Preset{
-	"quick": {Name: "quick", ReviewModel: fastTier, ReviewEffort: "low", Turns: 15, ReviewBudget: 1.5, ExplainModel: "-",
-		VerifyEffort: "low", VerifyBudget: 0.5, MaxVerify: 5, InlineLeads: 3, verifyAll: fastTier},
+	"quick": {Name: "quick", ReviewModel: fastTier, ReviewEffort: "low", Turns: 15, ReviewBudget: 1.5, ExplainModel: fastTier,
+		ExplainEffort: "low", ExplainBudget: 1, ExplainTurns: 8, VerifyEffort: "low", VerifyBudget: 0.5, InlineLeads: 3, verifyAll: fastTier},
 	"standard": {Name: "standard", ReviewEffort: "high", Turns: 35, ReviewBudget: 8, ExplainModel: fastTier, ExplainEffort: "medium",
-		ExplainBudget: 1.5, VerifyEffort: "medium", VerifyBudget: 1, MaxVerify: 10, InlineLeads: 3, SecondVote: "high", tiered: true},
+		ExplainBudget: 1.5, ExplainTurns: 25, VerifyEffort: "medium", VerifyBudget: 1, InlineLeads: 3, SecondVote: "high", tiered: true},
 	"deep": {Name: "deep", ReviewEffort: "high", Turns: 50, ReviewBudget: 12, ExplainModel: "", ExplainEffort: "high",
-		ExplainBudget: 3, VerifyEffort: "high", VerifyBudget: 1.5, MaxVerify: 20, InlineLeads: 8, SecondVote: "high,medium", MaxShards: 3},
+		ExplainBudget: 3, ExplainTurns: 25, VerifyEffort: "high", VerifyBudget: 1.5, InlineLeads: 8, SecondVote: "high,medium", MaxShards: 3},
 }
 
 // turnsFor scales standard's budget with PR size: 35 + 1 per changed file, capped at 60.
