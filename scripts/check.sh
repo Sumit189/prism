@@ -50,7 +50,7 @@ tests_for() {
 		*.go) areas="$areas $(basename "$f" .go)" ;;
 		*)
 			b=$(basename "$f")
-			for g in $(grep -lF -- "$b" ./*.go 2>/dev/null); do areas="$areas $(basename "$g" .go)"; done
+			areas="$areas $(grep -lF -- "$b" ./*.go 2>/dev/null | sed -e 's#.*/##' -e 's/\.go$//' | tr '\n' ' ')"
 			;;
 		esac
 	done
