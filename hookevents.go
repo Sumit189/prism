@@ -367,9 +367,9 @@ func hookIssueCommentCreated(e *hookEvent) (int, string) {
 // and the watcher. Polled comments are only questions: the watcher's and the lessons' own passes read the threads.
 func hookReviewCommentCreated(e *hookEvent) (int, string) {
 	h := e.H
-	if !e.Polled {
+	{ // polled too: "keep" under a question isn't a question to prism
 		if c, msg, ok := askHook(e.Event, h, e.Owner, e.Name); ok { // an answer in a lesson's thread (asks.go)
-			if c == 200 && h.PullRequest != nil && h.PullRequest.State == "open" { // the thread is still followed: what didn't answer the lesson is conversation
+			if !e.Polled && c == 200 && h.PullRequest != nil && h.PullRequest.State == "open" { // the thread is still followed: what didn't answer the lesson is conversation
 				msg += "; " + e.watch()
 			}
 			return c, msg

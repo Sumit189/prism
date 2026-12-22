@@ -4322,6 +4322,7 @@ function learnedPanel(r) {
     if (heldEl) heldEl.innerHTML = held.length ? `<ul class="lrn-l">${held.map((it) => learnedItemHTML(it, d, false)).join('')}</ul>` : '';
     learnedInto(el, d, me.error ? true : !!me.admin, () => learnedPanel(r));
     el.removeAttribute('aria-busy');
+    if (!heldEl && held.length) el.insertAdjacentHTML('beforeend', `<section class="lrn"><h3>Not settled yet</h3><ul class="lrn-l">${held.map((it) => learnedItemHTML(it, d, false)).join('')}</ul></section>`); // merged a moment ago
     if (!el.innerHTML && !heldEl && !r.learn_note) el.innerHTML = LEARNED_NONE();
     if (tab) tab.innerHTML = `Learnings${d.items.length ? ` <span class="num cnt">${num(d.items.length)}</span>` : ''}`;
   }, (e) => { const el = $('#rv-learned', app); if (el && current?.id === r.id) { el.removeAttribute('aria-busy'); el.innerHTML = loadError('what this pull request taught', e); } });
@@ -5193,6 +5194,8 @@ function renderReview(r, tab, showAt = false) {
     if (t === curTab) return;
     curTab = t;
     $$('.tabs nav a').forEach((a) => (a.dataset.tab === t ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
+    const nav = $('.tabs nav'), on = nav && $('[aria-current]', nav); // on a phone the tabs scroll: keep the open one in view
+    if (on) nav.scrollLeft = Math.max(Math.min(nav.scrollLeft, on.offsetLeft - nav.offsetLeft), on.offsetLeft - nav.offsetLeft + on.offsetWidth - nav.clientWidth);
     Object.values(panes).forEach((p) => (p.hidden = true));
     if (!panes[t]) { panes[t] = document.createElement('div'); panes[t].className = `pane pane-${t}`; $('#panes').append(panes[t]); build[t](panes[t]); }
     panes[t].hidden = false;

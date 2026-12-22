@@ -87,3 +87,22 @@ func TestDiagramsInSummary(t *testing.T) {
 		t.Fatal("diagrams block without an explainer")
 	}
 }
+
+// Words Mermaid reads as its own inside a label, and a diagram long enough that writing out its participants passes
+// the line limit: accepted once, accepted again.
+func TestDiagramLabelsMermaidWouldEat(t *testing.T) {
+	var l Lens
+	json.Unmarshal([]byte(`{"nodes":[{"id":"a","label":"flex direction LR","group":"direction TB"},{"id":"b","label":"b"}],"edges":[{"from":"a","to":"b","label":"direction  BT"}]}`), &l)
+	f := flowMermaid(l)
+	if f == "" || flowDir.MatchString(f) || !strings.Contains(f, "direction: TB") {
+		t.Errorf("flow:\n%s", f)
+	}
+	s := cleanSequence("sequenceDiagram\nA->>B: wrap: long lines\nB->>A: NoWrap: x")
+	if !strings.Contains(s, ": wrap long lines") || !strings.Contains(s, ": NoWrap x") || cleanSequence(s) == "" {
+		t.Errorf("wrap:\n%s", s)
+	}
+	long := "sequenceDiagram\n" + strings.Repeat("A->>B: x\nC->>D: y\n", 39) + "E->>A: z"
+	if once := cleanSequence(long); once == "" || cleanSequence(once) == "" {
+		t.Error("a diagram accepted once was refused the second time")
+	}
+}

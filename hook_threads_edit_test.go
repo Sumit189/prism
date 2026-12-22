@@ -204,7 +204,7 @@ func TestThreadReplyEditRelearns(t *testing.T) {
 	g := teEnv(t)
 	fa := &Finding{ID: "f1", Fingerprint: "aaaaaaaaaaaa", Path: "a.js", Line: 3, Category: "bug", Severity: "medium", Outcome: "conceded", Title: "Null user",
 		Thread: &ThreadInfo{Comment: 101, Node: "Ta"}}
-	if got, err := holdLesson("acme", "api", 7, "te1", fa, "Old lesson about loadUser", "dev"); err != nil || got != "held" {
+	if got, err := holdLesson("acme", "api", 7, "te1", fa, "Old lesson about loadUser", "dev", false); err != nil || got != "held" {
 		t.Fatalf("hold: %s %v", got, err)
 	}
 	fa.Talk = &Talk{HandledAt: "2026-01-02T00:00:00Z", HandledID: 201, Lesson: "Old lesson about loadUser", LessonBy: "dev", Learned: "held", LessonFrom: []int64{201}, Resolved: true}
@@ -295,7 +295,7 @@ func TestThreadReplyDeleted(t *testing.T) {
 	g := teEnv(t)
 	fa := &Finding{ID: "f1", Fingerprint: "aaaaaaaaaaaa", Path: "a.js", Line: 3, Category: "bug", Severity: "medium", Outcome: "disputed", Title: "Null user",
 		Thread: &ThreadInfo{Comment: 101, Node: "Ta"}}
-	if _, err := holdLesson("acme", "api", 7, "te1", fa, "loadUser runs first", "dev"); err != nil {
+	if _, err := holdLesson("acme", "api", 7, "te1", fa, "loadUser runs first", "dev", false); err != nil {
 		t.Fatal(err)
 	}
 	fa.Talk = &Talk{HandledAt: "2026-01-02T00:00:00Z", HandledID: 201, Replies: 1, Lesson: "loadUser runs first", LessonBy: "dev", Learned: "held", LessonFrom: []int64{201}}
@@ -384,7 +384,7 @@ func TestThreadUnresolvedReopens(t *testing.T) {
 	updateSettings(func(s *Settings) { s.Repos[0].Gate = true })
 	fa := &Finding{ID: "f1", Fingerprint: "aaaaaaaaaaaa", Path: "a.js", Line: 3, Category: "bug", Severity: "high", Status: "verified", Outcome: "conceded", Title: "Null user",
 		Thread: &ThreadInfo{State: "resolved", By: "prism-bot", ByPrism: true, Comment: 101, Node: "Ta"}}
-	if _, err := holdLesson("acme", "api", 7, "te1", fa, "loadUser runs first", "dev"); err != nil {
+	if _, err := holdLesson("acme", "api", 7, "te1", fa, "loadUser runs first", "dev", false); err != nil {
 		t.Fatal(err)
 	}
 	fa.Talk = &Talk{HandledAt: "2026-01-02T00:00:00Z", HandledID: 201, Replies: 1, Verdict: "agree", Resolved: true, AgreedWriter: true,

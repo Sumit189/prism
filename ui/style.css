@@ -735,7 +735,7 @@ span.cmt-inc { color: var(--fg-muted); cursor: default; }
 /* the page's own width, not the window's: the chat dock takes some of it */
 @container (max-width: 860px) { .tabs-r .prog .bar { display: none; } }
 @container (max-width: 760px) { .tabs-r .prog { display: none; } } /* the tabs keep their room beside the chat */
-@container (max-width: 940px) { .tabs-r .lb { display: none; } .tabs nav { gap: var(--s4); } } /* Sync comments and Review latest code as icons */
+@container (max-width: 980px) { .tabs-r .lb { display: none; } .tabs nav { gap: var(--s4); } } /* Sync comments and Review latest code as icons */
 @container (min-width: 1000px) {
   .tri { grid-template-columns: minmax(0, 1fr) 264px; }
   .tri-side { display: block; }
@@ -1954,7 +1954,7 @@ select[aria-busy="true"] { pointer-events: none; background-image: url("data:ima
 .pane-learned > * + * { margin-top: var(--s5); }
 #rv-learned:empty { display: none; }
 .lrn h3 { margin: 0 0 var(--s2); }
-.lrn-l { list-style: none; padding: 0; margin: .4em 0; display: grid; gap: var(--s3); }
+.lrn-l { list-style: none; padding: 0; margin: .4em 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); overflow-wrap: anywhere; }
 .lrn-l .sub { font-size: calc(12px * var(--fs)); margin-top: 2px; }
 .lrn-a { display: flex; align-items: center; gap: var(--s3); margin-top: var(--s1); }
 .lsrc { margin-top: var(--s4); }

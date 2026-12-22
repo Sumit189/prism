@@ -227,6 +227,12 @@ func repeatsLastReply(t ghThread, me, text string) bool {
 	return false
 }
 
+// teamResolved: a person resolved the thread. prism's own resolution isn't the team's; on a shared account the person's
+// is (resolvedByPrism).
+func teamResolved(t ghThread, f *Finding, me string) bool {
+	return t.IsResolved && t.ResolvedBy != nil && !isBot(t.ResolvedBy.Login) && !resolvedByPrism(t, f, me)
+}
+
 // threadJobsFor decides what, if anything, prism should do about one of its comments. It only reads: the watcher
 // calls it with the review locked, and a job with its own copy of the finding.
 func threadJobsFor(f *Finding, t ghThread, prState, head, me string) []string {
@@ -238,8 +244,7 @@ func threadJobsFor(f *Finding, t ghThread, prState, head, me string) []string {
 		tk = &Talk{}
 	}
 	h := lastHuman(t, me)
-	// prism's own resolution isn't the team's; on a shared account the person's is (resolvedByPrism)
-	resolvedByTeam := t.IsResolved && t.ResolvedBy != nil && !isBot(t.ResolvedBy.Login) && !resolvedByPrism(t, f, me)
+	resolvedByTeam := teamResolved(t, f, me)
 	var kinds []string
 	if tk.Lesson != "" && tk.Learned == "" && tk.LessonBy != "" {
 		kinds = append(kinds, "learn") // the lesson is known; saving it failed last time
@@ -432,8 +437,12 @@ func doThreadJob(j *threadJob) error {
 	var ask *lessonAsk
 	if j.Kind == "reply" && h != nil && !edited {
 		ask = askForReply(j.Owner, j.Name, j.Num, j.FP, h)
-	} else if j.Kind == "lesson" && h != nil { // whatever reply it came from: one open question per finding
-		ask = askForFinding(j.Owner, j.Name, j.Num, j.FP)
+	} else if j.Kind == "lesson" {
+		// asked about already (another review's copy of the finding, a stop before this was saved): once is enough
+		if a := askForFinding(j.Owner, j.Name, j.Num, j.FP, h); a != nil {
+			keepAsked(rv, *j, a, h, replyIDs(fresh, me))
+			return nil
+		}
 	}
 	resumed := ask != nil
 	// a stop after the reply was posted and before the conversation was saved: that reply is in the thread, so the job
@@ -459,6 +468,18 @@ func doThreadJob(j *threadJob) error {
 		}, &out)
 		if err != nil {
 			return err
+		}
+		if j.Kind == "lesson" { // the model took a while: reopened, answered or merged meanwhile?
+			if pt, err = fetchThreads(j.Owner, j.Name, j.Num); err != nil {
+				return fmt.Errorf("reading the thread again: %w", err)
+			}
+			if raw, found = prismThreads(pt.Threads, me)[j.FP]; found {
+				fresh = threadForReplies(raw, j.Owner, j.Name, me, writers)
+			}
+			if now := lastHuman(fresh, me); !due(fresh) || now.DatabaseID != h.DatabaseID || now.EditedAt != h.EditedAt {
+				return nil // the next check decides, from the thread as it is now
+			}
+			j.Thread = fresh
 		}
 	}
 	if j.Kind == "relearn" {
@@ -562,15 +583,10 @@ func doThreadJob(j *threadJob) error {
 	}
 	// People replied and resolved the thread themselves: prism says nothing about the finding, but a lesson in their reply
 	// is asked about right here (asks_early.go), while they are still there. The thread stays resolved.
-	if j.Kind == "lesson" && h != nil && top != 0 && pt.State == "OPEN" {
-		if !resumed {
-			learn()
+	// It is posted below, once this conversation is saved: whatever happens to the thread meanwhile then reaches it.
+	if j.Kind == "lesson" && h != nil && top != 0 {
+		if learn(); pt.State == "OPEN" {
 			question(teamDecided, 0)
-		}
-		if ask != nil {
-			if _, err = postReplyAsk(ask.ID, raw, me); err != nil {
-				return fmt.Errorf("asking about the lesson: %w", err)
-			}
 		}
 	}
 	if post {
@@ -669,7 +685,9 @@ func doThreadJob(j *threadJob) error {
 		}
 	}
 	rv.save()
-	if ask != nil { // an answer to its question may have come before this conversation was saved
+	if ask != nil && ask.Team {
+		postAsks(j.Owner, j.Name, j.Num) // a failure is the recovery policy's
+	} else if ask != nil { // an answer to its question may have come before this conversation was saved
 		syncTalk(ask.ID)
 	}
 	if saveErr != nil { // what was posted is kept above; the lesson is retried as a "learn" job
@@ -795,7 +813,7 @@ func protectedNote(note string) bool {
 // learnFromThread keeps the lesson for the pull request's merge into the main branch (holdLesson), where it becomes
 // a repository rule, or a proposal for protected findings (applyLesson). Only people who can push to the repository
 // teach prism. reviewID is the review whose finding taught it.
-// It returns what became of the lesson ("held", "dropped", "rule", "proposal" or "none"), or an error when it
+// It returns what became of the lesson ("held", "asking", "dropped", "rule", "proposal" or "none"), or an error when it
 // couldn't be saved.
 var learnFromThread = func(owner, name string, num int, reviewID string, f *Finding, lesson, by string) (string, error) {
 	ok, err := canWrite(owner, name, by)
@@ -805,5 +823,5 @@ var learnFromThread = func(owner, name string, num int, reviewID string, f *Find
 	if !ok {
 		return "none", nil
 	}
-	return holdLesson(owner, name, num, reviewID, f, lesson, by)
+	return holdLesson(owner, name, num, reviewID, f, lesson, by, true)
 }

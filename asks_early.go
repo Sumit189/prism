@@ -4,7 +4,8 @@ package main
 // agrees with a person's reply and has a lesson to hold, the question goes in that same comment, while the person is
 // still there (reply.go doThreadJob): prism's answer, "Remember this for future reviews?", the lesson and the ways to
 // answer. When people replied and resolved the thread before prism answered, its comment is the question alone, under
-// one line (teamDecided), in the thread they resolved; nothing is posted when their reply has no lesson. It is an ordinary ask (lesson_asks) with Early set, asked while its lesson is still held for the merge:
+// one line (teamDecided), in the thread they resolved; nothing is posted when their reply has no lesson (that comment is
+// posted by postAsks, once the conversation is saved). It is an ordinary ask (lesson_asks) with Early set, asked while its lesson is still held for the merge:
 //
 //   - Order: the lesson is held, the ask's row is written (state posting, with prism's answer in it), then the comment
 //     is posted and the ask is "asking". A job that stopped in between finds its row again (askForReply): it posts
@@ -218,14 +219,81 @@ func askWhere(where string, args ...any) *lessonAsk {
 // askForReply is the question prism already made for its answer to the reply h (as last edited) about finding fp: a job
 // run again after it stopped half way answers with it. nil when there is none.
 func askForReply(o, n string, num int, fp string, h *ghThreadComment) *lessonAsk {
-	return askWhere(`repo = $1 AND number = $2 AND body->>'fp' = $3 AND (body->>'from')::bigint = $4 AND coalesce(body->>'from_edit', '') = $5 AND `+askBeforeMerge,
+	return askWhere(`repo = $1 AND number = $2 AND body->>'fp' = $3 AND (body->>'from')::bigint = $4 AND coalesce(body->>'from_edit', '') = $5
+		AND NOT coalesce((body->>'team')::boolean, false) AND coalesce(body->>'outcome', '') <> 'gone' AND `+askBeforeMerge,
 		repoKey(o, n), num, fp, h.DatabaseID, h.EditedAt)
 }
 
-// askForFinding is the question open before the merge about finding fp, whichever reply it came from: a finding a
-// re-review carried over, or a job run again after a stop, doesn't ask a second time.
-func askForFinding(o, n string, num int, fp string) *lessonAsk {
-	return askWhere(`repo = $1 AND number = $2 AND body->>'fp' = $3 AND state IN ('queued', 'posting', 'asking', 'admin', 'waiting') AND `+askBeforeMerge, repoKey(o, n), num, fp)
+// askForFinding is the question that already covers a thread people resolved, h their last reply: one still open,
+// whichever reply it came from, or one decided about this very reply. One that ended because its reply changed or the
+// thread was reopened ("gone") covers nothing.
+func askForFinding(o, n string, num int, fp string, h *ghThreadComment) *lessonAsk {
+	a := askWhere(`repo = $1 AND number = $2 AND body->>'fp' = $3 AND coalesce(body->>'outcome', '') <> 'gone'`, repoKey(o, n), num, fp)
+	if a == nil || !askOpen(a.State) && a.From != 0 && a.From != h.DatabaseID {
+		return nil
+	}
+	return a
+}
+
+// keepAsked writes what became of ask a's lesson onto rv's copy of its finding, and posts its question if a stop kept it
+// from being posted. Only the review that asked follows later changes of the replies (from): one job each.
+func keepAsked(rv *Review, j threadJob, a *lessonAsk, h *ghThreadComment, from []int64) {
+	learned := cmp.Or(a.Learned, "asking")
+	if a.Learned == "" && (a.State == askRejected || a.waitsMerge()) {
+		learned = a.talkWord()
+	}
+	if a.ReviewID != rv.ID {
+		from = nil
+	}
+	rv.mu.Lock()
+	for _, x := range rv.Findings {
+		if x.Fingerprint == j.FP {
+			t := Talk{}
+			if x.Talk != nil {
+				t = *x.Talk
+			}
+			t.Lesson, t.LessonBy, t.LessonFrom, t.Learned = a.Lesson, a.By, from, learned
+			t.HandledAt, t.HandledID, t.HandledEdit, t.At = h.CreatedAt, h.DatabaseID, h.EditedAt, time.Now().Format(time.RFC3339)
+			x.Talk = &t
+		}
+	}
+	rv.mu.Unlock()
+	rv.save()
+	if a.Team && a.State == askPosting {
+		postAsks(j.Owner, j.Name, j.Num)
+	}
+}
+
+// mayPostTeam says whether the question under a thread people resolved may be posted now, the thread being t on GitHub.
+// Reopened meanwhile, its lesson is taken back and prism answers the thread again. Called with askLock held.
+func (a *lessonAsk) mayPostTeam(prState string, t ghThread, me string) bool {
+	if prState != "OPEN" { // the merge asks
+		return false
+	}
+	if !asksInReplies(a.owner(), a.name()) {
+		deleteAsk(a)
+		return false
+	}
+	rv := getReview(a.ReviewID)
+	if rv == nil {
+		return false
+	}
+	if f, _, ok := threadTalk(rv, a.FP); ok && teamResolved(t, &f, me) {
+		return true
+	}
+	dropHeldLesson(a.owner(), a.name(), a.Number, a.FP, a.Lesson, "the thread was unresolved")
+	deleteAsk(a)
+	rv.mu.Lock()
+	for _, x := range rv.Findings {
+		if x.Fingerprint == a.FP && x.Talk != nil {
+			k := *x.Talk
+			k.Lesson, k.LessonBy, k.Learned, k.LessonFrom, k.HandledAt, k.HandledID, k.HandledEdit = "", "", "", nil, "", 0, ""
+			x.Talk = &k
+		}
+	}
+	rv.mu.Unlock()
+	rv.save()
+	return false
 }
 
 // askOnComment is the question still open in prism's comment id, before the merge.
@@ -278,7 +346,7 @@ func newReplyAsk(j *threadJob, f *Finding, lesson, by, answer string, h *ghThrea
 	c, _ := repoConfig(o, n)
 	now := pollClock().UTC().Format(time.RFC3339)
 	a := askOf(c, num, held, heldLesson{ReviewID: j.Review, Lesson: lesson, By: by, Finding: *f}, askPosting, now)
-	a.Early, a.Answer, a.From, a.FromEdit = true, answer, h.DatabaseID, h.EditedAt
+	a.Early, a.Team, a.Answer, a.From, a.FromEdit = true, j.Kind == "lesson", answer, h.DatabaseID, h.EditedAt
 	first := j.Thread.Comments.Nodes[0]
 	a.TopID, a.ThreadURL = first.DatabaseID, first.URL
 	// not the key a question at the merge would have: a comment a person took the question out of is never taken for it

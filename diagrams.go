@@ -24,8 +24,13 @@ var (
 // seqText makes a label safe for Mermaid: no statement separators, no HTML, no entity codes, no quotes.
 func seqText(s string) string {
 	s = strings.NewReplacer(";", ",", "<", "", ">", "", "\"", "'", "#", "", "{", "(", "}", ")", "`", "'").Replace(s)
-	return clipRunes(strings.Join(strings.Fields(s), " "), 80)
+	return clipRunes(seqWrap.ReplaceAllString(strings.Join(strings.Fields(s), " "), "$1"), 80)
 }
+
+var (
+	seqWrap = regexp.MustCompile(`(?i)^:?\s*((?:no)?wrap):`)       // Mermaid's own prefix: it would swallow the word
+	flowDir = regexp.MustCompile(`direction(\s+)(TB|TD|BT|RL|LR)`) // a statement to Mermaid, even inside quotes
+)
 
 // cleanSequence returns the diagram rewritten from what it could parse, or "" when it isn't a sequence diagram, a
 // line isn't understood, blocks don't balance or it has no messages. Three things GitHub refuses to draw are written
@@ -34,7 +39,13 @@ func seqText(s string) string {
 // with an else is an alt.
 func cleanSequence(src string) string {
 	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(src), "\r", ""), "\n")
-	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "sequenceDiagram" || len(lines) > 80 {
+	body := 0 // without the participants: they are written out for those only used, and the result must pass again
+	for _, l := range lines {
+		if m := strings.Fields(l); len(m) > 0 && m[0] != "participant" && m[0] != "actor" {
+			body++
+		}
+	}
+	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "sequenceDiagram" || body > 80 || len(lines) > 240 {
 		return ""
 	}
 	type participant struct{ kind, label string }
@@ -128,7 +139,9 @@ func flowMermaid(l Lens) string {
 	for i, n := range nodes {
 		ids[n.ID] = fmt.Sprintf("n%d", i)
 	}
-	label := func(s string) string { return strings.ReplaceAll(seqText(s), "'", "’") }
+	label := func(s string) string {
+		return flowDir.ReplaceAllString(strings.ReplaceAll(seqText(s), "'", "’"), "direction: $2")
+	}
 	var b strings.Builder
 	b.WriteString("flowchart LR\n")
 	groups, order := map[string][]string{}, []string{}
