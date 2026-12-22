@@ -290,8 +290,11 @@ func watchPRWith(owner, name string, num int, manual bool) (int, error) {
 	}
 	// Write access is checked here, outside the reviews' locks: who resolved each thread, and who disputed it. A
 	// non-writer's resolution doesn't settle a comment for the gate, and their reply is never evidence for a rule.
-	isWriter := map[string]bool{}
-	for _, t := range byFP {
+	// People's answers to a lesson's question aren't arguments about the finding.
+	isWriter, argued := map[string]bool{}, map[string]ghThread{}
+	for fp, t := range byFP {
+		t = withoutAskAnswers(t, owner, name)
+		argued[fp] = t
 		if t.IsResolved && t.ResolvedBy != nil {
 			isWriter[strings.ToLower(t.ResolvedBy.Login)] = teamWriter(owner, name, t.ResolvedBy.Login, writers)
 		}
@@ -346,7 +349,7 @@ func watchPRWith(owner, name string, num int, manual bool) (int, error) {
 		rv.WatchedAt = time.Now().Format(time.RFC3339)
 		rv.mu.Unlock()
 		for _, f := range todo {
-			t, ok := byFP[f.Fingerprint]
+			t, ok := argued[f.Fingerprint]
 			if !ok {
 				continue // posted in the review body, or the thread was deleted
 			}

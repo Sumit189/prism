@@ -389,7 +389,7 @@ func lessonOf(why string, f *Finding) string {
 // on the finding, so the review page and a later release (setTalkLearned) see what became of it.
 func holdChatLesson(rv *Review, f Finding, why, by string) string {
 	lesson := lessonOf(why, &f)
-	learned, err := holdLesson(rv.PR.Owner, rv.PR.Repo, rv.PR.Number, rv.ID, &f, lesson, by)
+	learned, err := holdLesson(rv.PR.Owner, rv.PR.Repo, rv.PR.Number, rv.ID, &f, lesson, by, false)
 	if err != nil {
 		log.Printf("chat lesson on %s: %v", rv.ID, err)
 		return ""

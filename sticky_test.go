@@ -148,7 +148,7 @@ func TestActionStickyCarriesLinkAndSequence(t *testing.T) {
 		t.Fatalf("final comment not posted: %d", len(*posted))
 	}
 	final := (*posted)[1]
-	for _, want := range []string{stickyMarker, "Changes how users are deleted.", "How it runs after this change", "```mermaid\nsequenceDiagram\n", "U->>A: call", link,
+	for _, want := range []string{stickyMarker, "Changes how users are deleted.", "How it runs after this change", "```mermaid\nsequenceDiagram\n", "p0 as U", "p0->>p1: call", link,
 		"What changed", "```mermaid\nflowchart"} {
 		if !strings.Contains(final, want) {
 			t.Errorf("final comment lacks %q:\n%s", want, final)

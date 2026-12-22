@@ -419,15 +419,18 @@ func heldLessonKey(fp, lesson string) string { return "lesson:" + hashID(fp + "|
 // holdLesson keeps a lesson until its pull request merges into the main branch. It returns what became of it now:
 // "held", "dropped" (the pull request already closed or merged elsewhere), or, when it already merged into the main
 // branch, what applying it gave ("rule" or "proposal").
-func holdLesson(o, n string, num int, reviewID string, f *Finding, lesson, by string) (string, error) {
+// ask: a lesson read from a thread whose pull request merged before prism had read it is asked about like those the
+// merge found ("asking"), when the repository asks: never a rule nobody said yes to.
+func holdLesson(o, n string, num int, reviewID string, f *Finding, lesson, by string, ask bool) (string, error) {
 	heldMu.Lock()
 	defer heldMu.Unlock()
 	pl := loadPRLearn(o, n, num)
-	if pl.Settled && pl.IntoMain {
+	merged := pl.Settled && pl.IntoMain
+	if c, listed := repoConfig(o, n); merged && !(ask && listed && c.AskLessons && githubConnected()) {
 		return applyLesson(o, n, num, f, lesson, by)
 	}
 	status, note := "held", ""
-	if pl.Settled {
+	if pl.Settled && !merged {
 		status, note = "dropped", pl.Note
 	}
 	body, _ := json.Marshal(heldLesson{ReviewID: reviewID, Lesson: lesson, By: by, Finding: lessonFinding(f)})
@@ -451,6 +454,12 @@ func holdLesson(o, n string, num int, reviewID string, f *Finding, lesson, by st
 	}
 	if got == "learned" { // the same lesson was learned before: what it became
 		return gotNote, nil
+	}
+	if merged && got == "held" {
+		rows := updateHeld(`SELECT id, kind, body FROM held_learning WHERE repo = $1 AND number = $2 AND key = $3 AND status = 'held'`, repoKey(o, n), num, key)
+		if len(rows) == 1 && askFirst(o, n, num, rows)[rows[0].ID] {
+			return "asking", nil
+		}
 	}
 	return got, nil
 }

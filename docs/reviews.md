@@ -45,7 +45,7 @@ search and list tools only.
 - **One chat sidebar**: every chat (a review, a repository, the Map, the Learnings page) opens in the same
   right-hand sidebar, from **Chat** at the end of the page's header or with `C`. The page stays beside it on a wide
   screen; it is remembered open or closed, and as wide as you dragged it, on every page.
-- **Review tab**: the findings **One at a time** or **All on one page** (a card each; your choice is remembered).
+- **Review tab**: the findings **One by one** or as a **List** (a card each on one page; your choice is remembered).
   Switching keeps the finding you were on, and the page stays put when it is drawn again (a sync, a posted comment, a
   change from the chat). A review prism posts, or one of a closed pull request, opens on its outcome and is
   read-only: no Include boxes, each finding says Posted, Not posted or "In the review summary" (only findings the

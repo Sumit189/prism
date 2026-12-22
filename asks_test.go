@@ -367,7 +367,7 @@ func mergeWith(t *testing.T, fps ...string) *Review {
 	}
 	putReview(t, rv)
 	for i, f := range rv.Findings {
-		if got, err := holdLesson("acme", "api", 7, rv.ID, f, fmt.Sprintf("Lesson %d: money in billing/ goes through `parseMoney()`.", i+1), "dev"); err != nil || got != "held" {
+		if got, err := holdLesson("acme", "api", 7, rv.ID, f, fmt.Sprintf("Lesson %d: money in billing/ goes through `parseMoney()`.", i+1), "dev", false); err != nil || got != "held" {
 			t.Fatalf("hold: %s %v", got, err)
 		}
 	}

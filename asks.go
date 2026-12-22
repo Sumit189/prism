@@ -140,6 +140,7 @@ type lessonAsk struct {
 	// the reply it answered, and that reply's last edit then. Reword: the lesson changed and the new wording isn't on
 	// GitHub yet; WordedAt: since when it is (only newer answers count). Was: where it stood when the pull request closed.
 	Early    bool    `json:"early,omitempty"`
+	Team     bool    `json:"team,omitempty"` // people resolved the thread themselves: the question is all prism posts
 	MergedAt string  `json:"merged_at,omitempty"`
 	Answer   string  `json:"answer,omitempty"`
 	From     int64   `json:"from,omitempty"`

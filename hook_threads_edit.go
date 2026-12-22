@@ -260,14 +260,20 @@ func hookThreadUnresolved(e *hookEvent) (int, string) {
 		var ds []Decision
 		var fps []string
 		rv.mu.Lock()
-		at := head
+		at, noted := head, false
 		if at == "" {
 			at = rv.PR.HeadSHA
 		}
 		for _, f := range rv.Findings {
-			if f.Thread == nil || (f.Thread.Node != th.NodeID && (top == 0 || f.Thread.Comment != top)) || f.Talk == nil || !postedOutcome(f.Outcome) {
+			if f.Thread == nil || (f.Thread.Node != th.NodeID && (top == 0 || f.Thread.Comment != top)) || !postedOutcome(f.Outcome) {
 				continue
 			}
+			// whoever had resolved it: prism doesn't resolve it again on its own until the code changes
+			t := Talk{}
+			if f.Talk != nil {
+				t = *f.Talk
+			}
+			t.NoResolveAt, f.Talk, noted = at, &t, true
 			if (f.Talk.Resolved || (f.Talk.Lesson != "" && f.Talk.Learned != "dropped" && f.Talk.Learned != "none")) && !slices.Contains(fps, f.Fingerprint) {
 				fps = append(fps, f.Fingerprint)
 			}
@@ -278,6 +284,9 @@ func hookThreadUnresolved(e *hookEvent) (int, string) {
 			}
 		}
 		rv.mu.Unlock()
+		if noted {
+			rv.save()
+		}
 		// the decisions first, as the watcher does: the outcome changes only once its decision is stored
 		if len(ds) > 0 {
 			if err := appendDecisions(e.Owner+"/"+e.Name, ds...); err != nil {

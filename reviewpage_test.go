@@ -274,10 +274,17 @@ ok(statusKey({ status: 'done' }) === 'posting', 'a finished review prism is post
 	runNode(t, script)
 }
 
-// A link to what a pull request taught opens with the panel's title below the sticky top bar, not behind it.
-func TestUILearnedLinkClearsTheTopBar(t *testing.T) {
-	if !strings.Contains(readUI(t, "style.css"), "#rv-learned { scroll-margin-top: calc(var(--top) + ") {
-		t.Error("style.css: #rv-learned scrolls to the top of the window, behind the sticky top bar")
+// What the pull request taught is a tab of its own, not a card above the tabs, and its link opens it.
+func TestUILearningsTab(t *testing.T) {
+	js := readUI(t, "app.js")
+	head := uiLines(t, js, "  mount(reviewHeader(r) + continuedNote(r)", "  mount(reviewHeader(r) + continuedNote(r)")
+	if strings.Contains(head, "learn") && strings.Contains(head, "rv-learned") {
+		t.Error("the lessons are drawn above the tabs")
+	}
+	for _, want := range []string{"tabs.push(['learned', 'Learnings',", "panes.learned.innerHTML = learnedTab(r);", "(findings|files|explainer|learned)", "'1234'.indexOf(e.key)", "? `<button class=\"btn sm\" type=\"button\" id=\"gh-sync\""} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js is missing %q", want)
+		}
 	}
 }
 

@@ -304,10 +304,13 @@ func postAsksErr(o, n string, num int) (failed error) {
 			if a.Answer != "" && !a.Early { // prism's own reply had carried it after all: it stays that comment
 				a.Early, a.MergedAt = true, now.Format(time.RFC3339)
 			}
-		} else if a.waitsMerge() { // the job that answers posts it, or the merge asks: only looked for here
+		} else if a.waitsMerge() && !(a.Team && a.mayPostTeam(pt, t, me)) { // the job that answers posts it, or the merge asks: only looked for here
 			continue
 		} else {
-			people := askPeople(o, n, num, me, author, []*ghThread{&t}, mentioned)
+			var people []string
+			if !a.waitsMerge() { // the people are still there before the merge
+				people = askPeople(o, n, num, me, author, []*ghThread{&t}, mentioned)
+			}
 			id, link, err := askReply(o, n, num, a.TopID, askThreadBody(a, people))
 			if err != nil {
 				failed = cmp.Or(failed, fmt.Errorf("asking in a lesson's thread: %w", err))
