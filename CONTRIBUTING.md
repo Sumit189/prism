@@ -13,8 +13,6 @@ go vet .
 scripts/test.sh         # every test, against a throwaway Postgres in Docker (started once, reused after)
 scripts/test.sh -race -run TestLearnChat   # extra flags go to `go test`
 node --check ui/*.js    # the UI is plain JavaScript with no build step
-scripts/check.sh quick  # while you work: gofmt, vet, node --check and the tests of what you changed
-scripts/check.sh full   # before you push: also staticcheck and every test with -race
 ```
 
 `scripts/test.sh` starts a `postgres:17-alpine` container called `prism-test-pg` on `127.0.0.1:55432`. To use your
@@ -24,7 +22,7 @@ GitHub are stubbed in tests, so no API key or network is needed.
 The [developer guide](docs/guide.md) explains how the code is laid out, how a review travels through it, and how to
 make common changes (section 7) and test them (section 8). The HTTP API is in [docs/api.md](docs/api.md). The map of
 every subsystem, the rules every change keeps, the "one place per concern" table, the checklist for adding a feature,
-and the check loop are in [docs/architecture.md](docs/architecture.md).
+and how the tests stay fast are in [docs/architecture.md](docs/architecture.md).
 
 ## Pull requests
 

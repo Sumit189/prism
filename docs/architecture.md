@@ -144,8 +144,7 @@ Problems, Settings. A page with a chat sets `chat: true` and calls `chatDock(spe
 
 ## How to add a feature
 
-1. **Find its home.** Use the map above. A new area gets its own file (`area.go` or `area_part.go`: the name up to
-   the first `_` decides which tests `check.sh quick` runs), opening with a comment that says what it owns and what
+1. **Find its home.** Use the map above. A new area gets its own file (`area.go` or `area_part.go`), opening with a comment that says what it owns and what
    it never does.
 2. **Register it in the one place:**
    - *A webhook action:* a row in `hookTable` (`routeTo(handler)` or `ignoreBecause("why")`), a handler
@@ -181,39 +180,25 @@ Problems, Settings. A page with a chat sets `chat: true` and calls `chatDock(spe
    `seedEvents`; a new way to poke prism gets a `/__e2e/...` route, listed in the file's header comment.
 5. **Update the docs:** this map (and the registry table, if it adds a concern), `docs/guide.md` for how it behaves,
    `docs/api.md` for routes, `README.md` for what users see.
-6. **Run the checks** (below): `scripts/check.sh quick` while working, `scripts/check.sh full` before pushing.
+6. **Run the checks** (below): your area's tests while working, all of them before pushing.
 
 ## Checks
 
-`scripts/check.sh` is the loop to run while changing prism. Both modes need `PRISM_TEST_DATABASE_URL`, a Postgres
-the tests may create schemas in (`scripts/test.sh` starts one in Docker; its address is in
-[CONTRIBUTING.md](../CONTRIBUTING.md)).
+Run these before you push; the pull request's checks run them too, with `shellcheck` and `govulncheck`:
 
 ```sh
-scripts/check.sh quick          # gofmt, go vet, node --check, and the tests of what changed since this branch left main
-scripts/check.sh quick HEAD~3   # ... changed since another git ref
-scripts/check.sh full           # all of that, staticcheck, and every test with -race: run it before you push
+gofmt -l .                  # prints nothing
+go vet ./...
+node --check ui/app.js
+go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
+scripts/test.sh -race       # every test, against a throwaway Postgres in Docker
 ```
 
-- **quick** maps each changed file to tests. A Go file maps to every test in its area's test files: the name up to
-  its first `_` (`dream_links.go` runs `dream*_test.go`, `hook_repo.go` runs `hook*_test.go`). A Go file with no
-  test file of its area (`reviewstore.go`, `learnversions.go`, `autopost.go`) runs the test files that call one of its
-  functions, or every test when none does: a change never runs no tests. A prompt, a UI
-  file or a doc maps to the Go files that name it, and through them to their areas. `main_test.go`,
-  `testhelpers_test.go`, `storage.go`, `server.go`, `main.go`, `go.mod` and `go.sum` run everything. It runs without
-  `-race`, which makes the tests several times faster.
-- **full** runs the whole suite with `-race`.
-- The tests are built once and run as several processes at once (`PRISM_CHECK_SHARDS`, default half the CPUs).
-  Every process has its own memory and its own schemas, so tests that swap prism's globals never meet. Each shard's
-  data folder is a temporary one. A failing shard prints its `--- FAIL` lines and keeps its log.
-
-Plain `go test -race -count=1 .` still works and runs everything in one process.
+While working, run only the tests of your area: `scripts/test.sh -run TestDream`.
 
 ### Why the tests are fast, and how to keep them fast
 
-On an 8-core Mac the suite took 254 s in one process with `-race`. It now takes about 75 s that way, and
-`check.sh full` takes about 45 s (4 processes, including vet, staticcheck and the build); `check.sh quick` with
-every test about 30 s.
+On an 8-core Mac the suite took 254 s in one process with `-race`. It now takes about 75 s.
 
 - **Schemas are reused.** Making a test schema (every prism table and index) and dropping it again cost about
   150 ms a test. Now a finished test's schema is kept, and the next `testHome` empties it (every table, sequences
@@ -226,5 +211,5 @@ every test about 30 s.
 - **Sizes fit the race detector.** A test that measures growth (such as `TestExtractLinear`) uses inputs that take
   well under a second with `-race`, and compares 1x with 8x the size.
 - **No `t.Parallel` with the database.** prism keeps its database pool, settings and stand-ins in package globals,
-  so tests in one process run one at a time. Run them side by side with separate processes, as `check.sh` does.
+  so tests in one process run one at a time. To run them side by side, use separate processes.
 - To find what is slow: `go test -race -count=1 -json . > run.json`, then sort the `pass` lines by `Elapsed`.
