@@ -761,7 +761,7 @@ func mentionVars(j mentionJob, mc *mentionCtx) map[string]string {
 
 // runMention answers one mention, in the place it was asked.
 func runMention(j mentionJob) error {
-	if back, err := questionTakenBack(j, false); back || err != nil { // taken back while it waited: nothing is read or spent
+	if back, err := questionTakenBack(j, 0); back || err != nil { // taken back while it waited: nothing is read or spent
 		return err
 	}
 	if j.Posted || !j.Edited && answerOf(j.Owner, j.Name, j.Num, j.answerKind(), j.CommentID) != 0 {
@@ -806,12 +806,12 @@ func runMention(j mentionJob) error {
 		if st := mentionPRState(j, mc.PR); prClosed(st) {
 			text = closedReply(st, "change its code")
 		} else {
-			if back, err := questionTakenBack(j, false); back || err != nil { // nobody asks for the change any more
+			if back, err := questionTakenBack(j, 0); back || err != nil { // nobody asks for the change any more
 				return err
 			}
 			text = mentionChange(j, mc, out)
 			if text == "" { // taken back before the push: no answer, even when GitHub can't say so again now
-				_, err := questionTakenBack(j, false)
+				_, err := questionTakenBack(j, 0)
 				return err
 			}
 			return postAnswer(j, text, true) // the change may be pushed: never made twice, and the person is told

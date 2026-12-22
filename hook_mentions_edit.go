@@ -28,6 +28,7 @@ package main
 // Edits of prism's answers go through editOwnComment: a failure is work recovery.go retries.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -214,18 +215,18 @@ const nowReviewRequest = "The question was changed into a review request."
 
 // questionTakenBack: the question is gone (questionGone), so it gets no answer; one that is on GitHub already (the
 // question went as it was posted, or before an edit's new answer) becomes the one line. One changed into a review
-// request is cut down only when this job has just posted its answer (posted): until then the comment on record may be
-// the reply to that request, and the edit itself cuts down an older answer.
-func questionTakenBack(j mentionJob, posted bool) (bool, error) {
+// request is cut down only when this job has just posted its answer (posted, its comment's id; 0 before that): the comment
+// on record may be the reply to that request by now, and the edit itself cuts down an older answer.
+func questionTakenBack(j mentionJob, posted int64) (bool, error) {
 	why, err := questionGone(j)
 	if why == "" {
 		return false, err
 	}
 	log.Printf("mention %s by %s (comment %d): not answered: %s", mentionKey(j), j.By, j.CommentID, why)
-	if why == nowReviewRequest && !posted {
+	if why == nowReviewRequest && posted == 0 {
 		return true, nil
 	}
-	if ans := answerOf(j.Owner, j.Name, j.Num, j.answerKind(), j.CommentID); ans != 0 {
+	if ans := cmp.Or(posted, answerOf(j.Owner, j.Name, j.Num, j.answerKind(), j.CommentID)); ans != 0 {
 		err := editOwnComment(j.Owner, j.Name, j.answerKind(), ans, withMarker(why, fmt.Sprintf("<!-- prism:mention id=%d -->", j.CommentID)))
 		if err != nil && err != errCommentGone && err != errPersonEdited {
 			log.Printf("mention %s: cutting down the answer: %v (retried by itself)", mentionKey(j), err)
@@ -239,12 +240,13 @@ func questionTakenBack(j mentionJob, posted bool) (bool, error) {
 // question is put on the poll's list, or one deleted before the poll ever listed it would never be missed. With pushed (the
 // answer says what prism did to the branch) it is posted even when GitHub can't show the question.
 func postAnswer(j mentionJob, text string, pushed bool) error {
-	if back, err := questionTakenBack(j, false); back || err != nil && !pushed {
+	if back, err := questionTakenBack(j, 0); back || err != nil && !pushed {
 		return err
 	}
 	if err := postMentionReply(j, text); err != nil {
 		return err
 	}
+	mine := answerOf(j.Owner, j.Name, j.Num, j.answerKind(), j.CommentID)
 	if pool() != nil && !j.Review { // a submitted review can't be deleted
 		top := j.TopID
 		if top == j.CommentID { // it started its thread
@@ -255,7 +257,7 @@ func postAnswer(j mentionJob, text string, pushed bool) error {
 			log.Printf("mention %s: remembering the question: %v", mentionKey(j), err)
 		}
 	}
-	_, err := questionTakenBack(j, true)
+	_, err := questionTakenBack(j, mine)
 	var un *questionUnread
 	if errors.As(err, &un) { // looked at again later: without a webhook nothing else may say it went
 		un.posted = true

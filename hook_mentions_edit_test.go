@@ -572,7 +572,8 @@ type askedGH struct {
 	reads  []string
 	answer string // prism's answer as it reads now; "" when there is none
 	posts  int
-	onPost func() // runs once GitHub has the answer, before prism hears of it
+	edits  []string // the comments edited
+	onPost func()   // runs once GitHub has the answer, before prism hears of it
 }
 
 func (g *askedGH) set(body string) { g.mu.Lock(); g.body = body; g.mu.Unlock() }
@@ -601,7 +602,7 @@ func (g *askedGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"id":900}`)
 		return
 	case "PATCH":
-		g.answer = in.Body
+		g.answer, g.edits = in.Body, append(g.edits, r.URL.Path)
 		fmt.Fprint(w, `{}`)
 	default:
 		g.reads = append(g.reads, r.URL.Path)
@@ -699,6 +700,23 @@ func TestQuestionTakenBackWhileAnswered(t *testing.T) {
 		}
 		if ans, posts := g.now(); posts != 1 || !strings.Contains(ans, reply) {
 			t.Fatalf("the command's reply was lost: %d posts, %q", posts, ans)
+		}
+	})
+	t.Run("edited into a review command as the answer was posted, its reply first", func(t *testing.T) {
+		g, _ := askedEnv(t, nil)
+		j, read := convoMention(), readQuestion
+		readQuestion = func(q mentionJob) (string, bool, error) {
+			if _, posts := g.now(); posts == 1 { // the slow look after the post: the edit's event answers the command meanwhile
+				noteAnswer(j.Owner, j.Name, j.Num, kindIssueComment, 901, "Already reviewed.\n\n<!-- prism:mention id=4 -->")
+				g.set("@prism-bot review")
+			}
+			return read(q)
+		}
+		if err := runMention(j); err != nil {
+			t.Fatal(err)
+		}
+		if len(g.edits) != 1 || !strings.HasSuffix(g.edits[0], "/900") {
+			t.Fatalf("cut down %v, want the answer (900), not the command's reply (901)", g.edits)
 		}
 	})
 	t.Run("the deletion's event, GitHub still showing it", func(t *testing.T) {
