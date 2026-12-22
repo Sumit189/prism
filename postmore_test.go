@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -770,5 +771,81 @@ func TestMemberBypassDoesntSettleProtected(t *testing.T) {
 	g.Bypassed.Admin = true
 	if _, still := gateCounts(later, nil); still["high"] != 0 {
 		t.Fatalf("an admin's bypass didn't settle it: %v", still)
+	}
+}
+
+// What a posting action says when it fails: the reason, never GitHub's name nor the address prism called.
+func TestPostErrorsReadPlain(t *testing.T) {
+	h, _, _ := ownEnv(t)
+	g := newDiagramsGH(t)
+	rv := postedReview(t, "pe1", "h1")
+	rv.Explainer = &Explainer{Sequence: "sequenceDiagram\n  A->>B: call"}
+	rv.SameChange = []*SameChange{{ID: "s1", Repo: "acme/web", Path: "b.go", Title: "Same fix", Fingerprint: "aaaaaaaaaaaa"}}
+	oldS, oldP := upsertSticky, postReview
+	t.Cleanup(func() { upsertSticky, postReview = oldS, oldP })
+	postReview = postReviewReal
+	repoMetas.Store("acme/api", metaSeen{repoMeta{Private: true}, time.Now()})
+	t.Cleanup(func() { repoMetas.Delete("acme/api") })
+	upsertSticky = func(o, n string, num int, body string) (string, error) {
+		out, err := postConversationComment(o, n, num, body)
+		return out.HTMLURL, err
+	}
+	press := func(step, method, path, body string, st int, want string) {
+		t.Helper()
+		g.Lock() // a call whose connection was dropped may still be ending
+		g.script[method] = nil
+		if st != 0 {
+			g.script[method] = []int{st, st}
+		}
+		g.Unlock()
+		w := do(t, h, "POST", path, body, map[string]string{"X-Token": "tok"})
+		msg := w.Body.String()
+		if w.Code < 400 || !strings.Contains(msg, want) || strings.Contains(strings.ToLower(msg), "github") || strings.Contains(msg, "http") {
+			t.Fatalf("%s: %d %s, want %q", step, w.Code, msg, want)
+		}
+	}
+	f := rv.Findings[0]
+	for _, c := range []struct {
+		st  int
+		why string
+	}{{500, "Server Error (500)"}, {-2, "the connection dropped before an answer came"}, {429, "too many requests right now"}} {
+		press("diagrams", "POST", "/api/reviews/pe1/diagrams", `{}`, c.st, "couldn't post the diagrams: "+c.why)
+		press("summary", "POST", "/api/reviews/pe1/summary", `{}`, c.st, "couldn't post the summary: "+c.why)
+		f.Outcome = ""
+		press("comment", "POST", "/api/reviews/pe1/more", `{"comments":[{"finding_id":"f1","body":"Boom"}]}`, c.st, "couldn't post the comments: "+c.why)
+		sub := rv.Submitted
+		rv.Submitted = nil
+		press("review", "POST", "/api/reviews/pe1/submit", `{"event":"COMMENT","body":"S","comments":[{"finding_id":"f1","body":"Boom"}]}`, c.st, "couldn't post the review: "+c.why)
+		rv.Submitted = sub
+		f.Outcome, f.Thread = "posted", &ThreadInfo{Comment: 311}
+		press("bypass", "POST", "/api/reviews/pe1/learn", `{"finding_id":"f1","kind":"wrong"}`, c.st, "couldn't reply on the pull request: "+c.why)
+	}
+	press("suggestion", "POST", "/api/reviews/pe1/same/s1", `{"action":"post"}`, 500, "couldn't post the comment: Server Error (500)")
+	// two people at once
+	f.Outcome, rv.posting = "", true
+	press("being posted", "POST", "/api/reviews/pe1/more", `{"comments":[{"finding_id":"f1","body":"Boom"}]}`, 0, "being posted right now")
+	press("being posted", "POST", "/api/reviews/pe1/submit", `{"event":"COMMENT","body":"S"}`, 0, "already posted (or being posted)")
+	rv.posting = false
+	// prism's own words too
+	for in, want := range map[string]string{
+		"the GitHub App prism isn't installed on acme's repositories: install it at https://github.com/apps/prism/installations/new": "prism's App prism isn't installed on acme's repositories: install it",
+		"reading GitHub's answer: unexpected EOF": "reading the answer: unexpected EOF",
+	} {
+		if got := postWhy(errors.New(in)); got != want {
+			t.Errorf("postWhy(%q) = %q", in, got)
+		}
+	}
+	// prism's own refusals pass as they are
+	if err := postErr("x", prClosedErr{"merged"}); !errors.As(err, new(prClosedErr)) {
+		t.Fatalf("a refusal of prism's own was reworded: %v", err)
+	}
+	js, err := os.ReadFile("ui/app.js") // the page's own toasts
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(js), "\n") {
+		if strings.Contains(l, "toast(") && strings.Contains(l, "on GitHub") {
+			t.Errorf("a toast names GitHub: %s", clip(l, 200))
+		}
 	}
 }

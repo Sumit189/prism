@@ -14,13 +14,15 @@ package main
 //
 // The life of a mention: githubHook (or, without a live webhook, the mention poll: poll.go) -> handleGitHubEvent ->
 // mentionHook (guards, eyes, enqueueMention) ->
-// mentionWorker -> runMention (budget, mentionContext, Claude with prompts/mention.md) -> postMentionReply. When the
+// mentionWorker -> runMention (budget, mentionContext, Claude with prompts/mention.md) -> postAnswer (only while the
+// question is still asked: hook_mentions_edit.go) -> postMentionReply. When the
 // person asked prism to change code (intent "change"), mentionChange (change.go) makes the change in a worktree of its
 // own and pushes it to the PR branch, or proposes it in the reply when prism may not push.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -52,9 +54,18 @@ type mentionJob struct {
 	Me          string // prism's GitHub login when the mention was accepted
 	Review      bool   // the question is a review's body (CommentID is the review's id): answered in the conversation
 	Edited      bool   // the question was edited: prism updates its answer in place (hook_mentions_edit.go)
+	Posted      bool   // its answer is on GitHub: a retry only looks whether the question was taken back since
 }
 
 func (j mentionJob) inThread() bool { return j.Event == "pull_request_review_comment" }
+
+// answerKind is the kind of comment prism answers it with.
+func (j mentionJob) answerKind() string {
+	if j.inThread() {
+		return kindReviewComment
+	}
+	return kindIssueComment
+}
 
 // ---- what counts as a mention ----
 
@@ -396,6 +407,24 @@ func retryMention(w Work) error {
 	if err := json.Unmarshal(w.body, &j); err != nil || j.Owner == "" || j.CommentID == 0 {
 		return nil // nothing to answer from: done
 	}
+	// the stop may have come after the answer was posted: found by its marker, it isn't given twice
+	_, said, err := postedOnPR(j.Owner, j.Name, j.Num)
+	if err != nil {
+		return err
+	}
+	kind := kindIssueComment
+	if j.inThread() {
+		kind = kindReviewComment
+	}
+	if url := said[fmt.Sprintf("mention:%s:%d", kind, j.CommentID)]; url != "" {
+		if !j.Edited {
+			return nil
+		}
+		// an edited question's new answer replaces the one there: it must be on record to be found (editMentionAnswer)
+		if id := commentURLID(url); id != 0 && answerOf(j.Owner, j.Name, j.Num, kind, j.CommentID) == 0 {
+			noteAnswer(j.Owner, j.Name, j.Num, kind, id, fmt.Sprintf("<!-- prism:mention id=%d -->", j.CommentID))
+		}
+	}
 	enqueueMention(j)
 	return errLater // the worker records the end
 }
@@ -435,11 +464,22 @@ func mentionWorker(k string) {
 		mentionQ.Unlock()
 		mentionSlot <- struct{}{} // across PRs, at most cap(mentionSlot) answers run at once
 		dbExec(`UPDATE work SET status = 'running', updated_at = now() WHERE id = $1 AND status = 'queued'`, workID("mention", mentionTarget(j)))
+		unread := false
 		if err := noPanic("mention "+mentionTarget(j), func() error { return runMentionJob(j) }); err != nil {
 			// runMention told the person on the pull request already ("couldn't answer, ask again"): not retried
 			log.Printf("mention %s by %s (comment %d): %v", k, j.By, j.CommentID, err)
+			var un *questionUnread
+			if unread = errors.As(err, &un); unread { // nobody knows whether it is still asked: tried again, by the recovery policy
+				if un.posted {
+					j.Posted = true
+					workSet("mention", mentionTarget(j), mentionTitle(j), "running", j)
+				}
+				workFailed("mention", mentionTarget(j), mentionTitle(j), un.err)
+			}
 		}
-		workDone("mention", mentionTarget(j))
+		if !unread {
+			workDone("mention", mentionTarget(j))
+		}
 		<-mentionSlot
 		mentionQ.Lock()
 		mentionQ.pending[k] = mentionQ.pending[k][1:]
@@ -721,36 +761,38 @@ func mentionVars(j mentionJob, mc *mentionCtx) map[string]string {
 
 // runMention answers one mention, in the place it was asked.
 func runMention(j mentionJob) error {
+	if back, err := questionTakenBack(j, false); back || err != nil { // taken back while it waited: nothing is read or spent
+		return err
+	}
+	if j.Posted || !j.Edited && answerOf(j.Owner, j.Name, j.Num, j.answerKind(), j.CommentID) != 0 {
+		return nil // answered before prism stopped, or by an edit's answer while this waited to be tried again
+	}
 	if advisoriesCommand(j.Body) { // "@<app> advisories": answered from what prism has, no model run (advisory_main.go)
-		return postMentionReply(j, advisoriesReply(j.Owner, j.Name, j.Num))
+		return postAnswer(j, advisoriesReply(j.Owner, j.Name, j.Num), false)
 	}
 	if why := overBudget(); why != "" {
 		log.Printf("mention %s by %s: %s", mentionKey(j), j.By, why)
-		return postMentionReply(j, limitReached()+", so it can't answer this until next month, or until an admin raises the "+limitWord(claudeBilling())+" in prism's Settings.")
+		return postAnswer(j, limitReached()+", so it can't answer this until next month, or until an admin raises the "+limitWord(claudeBilling())+" in prism's Settings.", false)
 	}
 	me := prismLogin()
 	// Without its login, or under another account, prism would read the thread as one account and post as another:
 	// it doesn't answer, but says so, as the comment already has its eyes and won't be delivered again.
 	switch {
 	case me == "":
-		postMentionReply(j, "prism couldn't answer this time. Ask again in a while.")
-		return fmt.Errorf("prism's GitHub login can't be read right now; not answered")
+		return errors.Join(fmt.Errorf("prism's GitHub login can't be read right now; not answered"), postAnswer(j, "prism couldn't answer this time. Ask again in a while.", false))
 	case j.Me != "" && !strings.EqualFold(me, j.Me):
-		postMentionReply(j, "prism couldn't answer this time. Ask again in a while.")
-		return fmt.Errorf("prism's GitHub account changed since this was asked; not answered")
+		return errors.Join(fmt.Errorf("prism's GitHub account changed since this was asked; not answered"), postAnswer(j, "prism couldn't answer this time. Ask again in a while.", false))
 	}
 	mc, err := mentionContext(j, me)
 	if err != nil {
-		postMentionReply(j, "prism couldn't read this pull request just now, so it can't answer. Ask again in a while.")
-		return fmt.Errorf("reading the pull request: %w", err)
+		return errors.Join(fmt.Errorf("reading the pull request: %w", err), postAnswer(j, "prism couldn't read this pull request just now, so it can't answer. Ask again in a while.", false))
 	}
 	defer mc.cleanup()
 	var out mentionOut
 	err = runModel(context.Background(), ModelRun{Prompt: fill(prompt("mention.md"), mentionVars(j, mc)), Schema: mentionSchema,
 		Dir: mc.Tree, AddDirs: []string{mc.DiffDir}, MaxTurns: 30, Timeout: 6 * time.Minute, Effort: "medium", MaxBudgetUSD: 1.5}, &out)
 	if err != nil {
-		postMentionReply(j, "prism couldn't answer this time. Ask again in a while.")
-		return fmt.Errorf("claude: %w", err)
+		return errors.Join(fmt.Errorf("claude: %w", err), postAnswer(j, "prism couldn't answer this time. Ask again in a while.", false))
 	}
 	if mc.Cfg.Push { // only a run that can push asks; it costs a permission check per person in the thread
 		known := map[string]bool{}
@@ -764,12 +806,20 @@ func runMention(j mentionJob) error {
 		if st := mentionPRState(j, mc.PR); prClosed(st) {
 			text = closedReply(st, "change its code")
 		} else {
+			if back, err := questionTakenBack(j, false); back || err != nil { // nobody asks for the change any more
+				return err
+			}
 			text = mentionChange(j, mc, out)
+			if text == "" { // taken back before the push: no answer, even when GitHub can't say so again now
+				_, err := questionTakenBack(j, false)
+				return err
+			}
+			return postAnswer(j, text, true) // the change may be pushed: never made twice, and the person is told
 		}
 	} else if text == "" {
 		text = "prism read the code but has nothing to add here."
 	}
-	return postMentionReply(j, text)
+	return postAnswer(j, text, false)
 }
 
 // postIssueComment adds a comment to the PR's conversation. A variable so tests never reach GitHub.

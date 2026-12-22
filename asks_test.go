@@ -55,6 +55,7 @@ type fakeAskGH struct {
 	postErr    int
 	lost       bool // the next post is taken, and its answer lost
 	noComment  bool // reactions of a comment answer 404: it was deleted
+	reactErr   int  // the status the reactions' reads fail with
 }
 
 // tick is GitHub's time now, later than every time it gave before. Called with mu held.
@@ -192,6 +193,10 @@ func (f *fakeAskGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"Not Found"}`, 404)
 			return
 		}
+		if f.reactErr != 0 {
+			http.Error(w, `[]`, f.reactErr)
+			return
+		}
 		get(append([]askGHReaction{}, f.reactions[id]...))
 	default:
 		http.Error(w, "unexpected "+r.Method+" "+p, 500)
@@ -223,6 +228,13 @@ func (f *fakeAskGH) react(on int64, login, content string) {
 		typ = "Bot"
 	}
 	f.reactions[on] = append(f.reactions[on], askGHReaction{ID: f.next, Content: content, CreatedAt: f.tick(), User: ghHookUser{Login: login, Type: typ}})
+}
+
+// unreact takes a person's reaction back.
+func (f *fakeAskGH) unreact(on int64, login, content string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reactions[on] = slices.DeleteFunc(f.reactions[on], func(r askGHReaction) bool { return r.User.Login == login && r.Content == content })
 }
 
 func (f *fakeAskGH) posted() []string {

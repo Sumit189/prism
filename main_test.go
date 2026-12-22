@@ -53,6 +53,7 @@ func runTests(m *testing.M) int {
 	enqueueMention = func(mentionJob) bool { return true }                         // mention tests capture their own
 	reactEyes = func(string, string, bool, int64) {}
 	postIssueComment = func(string, string, int, string) error { return fmt.Errorf("test: stub postIssueComment") }
+	readQuestion = func(j mentionJob) (string, bool, error) { return j.Body, false, nil } // still asked, as it was
 	setStatus = func(_, _, _, _, _, _ string) error { return nil }
 	postedOnPR = func(string, string, int) (map[string]bool, map[string]string, error) { return nil, nil, nil }
 	branchGuarded = func(string, string, string) (bool, error) { return false, nil } // change tests set their own

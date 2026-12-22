@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -556,5 +558,343 @@ func TestOrdinaryEditSkipsAskLock(t *testing.T) {
 		askLock("acme", "api", 9).Unlock()
 		<-done
 		t.Fatal("an ordinary edit waited for askLock")
+	}
+}
+
+// realReadQuestion is the real read (tests stub readQuestion in TestMain, after this is read).
+var realReadQuestion = readQuestion
+
+// askedGH stands in for GitHub around one answer: the question as it is there now, and prism's answer.
+type askedGH struct {
+	mu     sync.Mutex
+	body   string // the question's text; "" once deleted
+	down   bool   // reads of the question fail
+	reads  []string
+	answer string // prism's answer as it reads now; "" when there is none
+	posts  int
+	onPost func() // runs once GitHub has the answer, before prism hears of it
+}
+
+func (g *askedGH) set(body string) { g.mu.Lock(); g.body = body; g.mu.Unlock() }
+
+func (g *askedGH) now() (answer string, posts int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.answer, g.posts
+}
+
+func (g *askedGH) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Body string `json:"body"`
+	}
+	json.NewDecoder(r.Body).Decode(&in)
+	g.mu.Lock()
+	switch r.Method {
+	case "POST":
+		g.posts++
+		g.answer = in.Body
+		hook := g.onPost
+		g.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		fmt.Fprint(w, `{"id":900}`)
+		return
+	case "PATCH":
+		g.answer = in.Body
+		fmt.Fprint(w, `{}`)
+	default:
+		g.reads = append(g.reads, r.URL.Path)
+		switch {
+		case g.down:
+			w.WriteHeader(502)
+		case g.body == "":
+			w.WriteHeader(404)
+			fmt.Fprint(w, `{"message":"Not Found"}`)
+		default:
+			json.NewEncoder(w).Encode(map[string]any{"body": g.body})
+		}
+	}
+	g.mu.Unlock()
+}
+
+// askedEnv: a question on #9 prism answers through the stand-in; during runs while the model answers.
+func askedEnv(t *testing.T, during func()) (*askedGH, *mentionStubs) {
+	t.Helper()
+	editEnv(t)
+	st := stubMention(t)
+	g := &askedGH{body: convoMention().Body}
+	srv := httptest.NewServer(g)
+	oldBase, oldRead, run := ghAPIBase, readQuestion, runModel
+	ghAPIBase, readQuestion, postIssueComment = srv.URL+"/", realReadQuestion, realPostIssueComment
+	replyToThread = func(o, n string, num int, top int64, body string) error {
+		out, err := postThreadReply(o, n, num, top, body)
+		noteAnswer(o, n, num, kindReviewComment, out.ID, body)
+		return err
+	}
+	runModel = func(ctx context.Context, r ModelRun, out any) error {
+		if during != nil {
+			during()
+		}
+		return run(ctx, r, out)
+	}
+	t.Cleanup(func() { srv.Close(); ghAPIBase, readQuestion = oldBase, oldRead })
+	return g, st
+}
+
+// A question deleted, or edited so it no longer asks prism, while prism answers it gets no answer: with the webhook,
+// without one (nothing but the question itself says so), and when it went before a restart. One edited into another
+// question still does.
+func TestQuestionTakenBackWhileAnswered(t *testing.T) {
+	for _, c := range []struct {
+		name, now string
+		job       mentionJob
+		path      string
+		answered  bool
+	}{
+		{"deleted", "", convoMention(), "/repos/acme/api/issues/comments/4", false},
+		{"deleted in a thread", "", threadMention(), "/repos/acme/api/pulls/comments/77", false},
+		{"edited to nevermind", "nevermind", convoMention(), "/repos/acme/api/issues/comments/4", false},
+		{"edited into a review command", "@prism-bot review", convoMention(), "/repos/acme/api/issues/comments/4", false},
+		{"a review's body edited", "looks good", func() mentionJob { j := convoMention(); j.Review = true; return j }(), "/repos/acme/api/pulls/9/reviews/4", false},
+		{"still a question", "@prism-bot and where is saveUser used?", convoMention(), "/repos/acme/api/issues/comments/4", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var g *askedGH
+			g, st := askedEnv(t, func() { g.set(c.now) })
+			if err := runMention(c.job); err != nil {
+				t.Fatal(err)
+			}
+			if ans, posts := g.now(); (posts == 1) != c.answered || len(st.prompts) != 1 {
+				t.Fatalf("%d posts, %d runs: %q", posts, len(st.prompts), ans)
+			}
+			for _, p := range g.reads {
+				if p != c.path {
+					t.Fatalf("read %s, want %s", p, c.path)
+				}
+			}
+			if c.answered {
+				return
+			}
+			// a restart before the job ended runs it again: no model, no answer
+			if err := runMention(c.job); err != nil {
+				t.Fatal(err)
+			}
+			if _, posts := g.now(); posts != 0 || len(st.prompts) != 1 {
+				t.Fatalf("after a restart: %d posts, %d runs", posts, len(st.prompts))
+			}
+		})
+	}
+	t.Run("edited into a review command that got a reply of its own", func(t *testing.T) {
+		const reply = "Already reviewed at this commit: see the review."
+		g, _ := askedEnv(t, nil)
+		g.onPost = nil
+		j := convoMention()
+		if err := postMentionReply(j, reply); err != nil { // the edit's event answers the command while the question is answered
+			t.Fatal(err)
+		}
+		g.set("@prism-bot review")
+		if err := runMention(j); err != nil {
+			t.Fatal(err)
+		}
+		if ans, posts := g.now(); posts != 1 || !strings.Contains(ans, reply) {
+			t.Fatalf("the command's reply was lost: %d posts, %q", posts, ans)
+		}
+	})
+	t.Run("the deletion's event, GitHub still showing it", func(t *testing.T) {
+		g, _ := askedEnv(t, func() { sendComment(t, "deleted", 4, "maintainer", convoMention().Body, "", "maintainer", false) })
+		if err := runMention(convoMention()); err != nil {
+			t.Fatal(err)
+		}
+		if ans, posts := g.now(); posts != 0 {
+			t.Fatalf("answered: %q", ans)
+		}
+	})
+}
+
+// Taken back just as the answer was posted: its event finds no answer on record yet, and the answer becomes one line
+// all the same. A deletion after that is found by the poll, though the poll never listed the question.
+func TestQuestionTakenBackAsPosted(t *testing.T) {
+	for _, thread := range []bool{false, true} {
+		for _, hook := range []bool{true, false} {
+			t.Run(fmt.Sprintf("thread %v, webhook %v", thread, hook), func(t *testing.T) {
+				g, _ := askedEnv(t, nil)
+				j := convoMention()
+				if thread {
+					j = threadMention()
+				}
+				g.onPost = func() {
+					g.set("")
+					if hook {
+						if _, msg := sendComment(t, "deleted", j.CommentID, "maintainer", j.Body, "", "maintainer", thread); !strings.Contains(msg, "hadn't answered") {
+							t.Errorf("the event: %s", msg)
+						}
+					}
+				}
+				if err := runMention(j); err != nil {
+					t.Fatal(err)
+				}
+				if ans, posts := g.now(); posts != 1 || !strings.HasPrefix(ans, "The question was deleted.") || strings.Contains(ans, "loadUser") || !strings.Contains(ans, fmt.Sprintf("prism:mention id=%d", j.CommentID)) {
+					t.Fatalf("%d posts: %q", posts, ans)
+				}
+			})
+		}
+	}
+	t.Run("a crash after the post", func(t *testing.T) {
+		g, st := askedEnv(t, nil)
+		if err := postMentionReply(convoMention(), "In api/users.go."); err != nil {
+			t.Fatal(err)
+		}
+		if err := runMention(convoMention()); err != nil { // asked again after the restart: answered already
+			t.Fatal(err)
+		}
+		if _, posts := g.now(); posts != 1 || len(st.prompts) != 0 {
+			t.Fatalf("answered twice: %d posts", posts)
+		}
+		g.set("")
+		if err := runMention(convoMention()); err != nil {
+			t.Fatal(err)
+		}
+		if ans, _ := g.now(); !strings.HasPrefix(ans, "The question was deleted.") {
+			t.Fatalf("answer: %q", ans)
+		}
+	})
+	t.Run("found by the poll", func(t *testing.T) {
+		g, _ := askedEnv(t, nil)
+		if err := runMention(convoMention()); err != nil {
+			t.Fatal(err)
+		}
+		g.set("")
+		if err := comparePolled(RepoCfg{Repo: "acme/api"}, 9, kindIssueComment, "issue_comment", nil); err != nil {
+			t.Fatal(err)
+		}
+		if ans, _ := g.now(); !strings.HasPrefix(ans, "The question was deleted.") {
+			t.Fatalf("answer: %q", ans)
+		}
+	})
+}
+
+// GitHub not saying whether the question is still there is no "yes": nothing is posted, and the question is work tried
+// again. Once it says, the question is answered, once.
+func TestQuestionUnreadIsRetried(t *testing.T) {
+	var g *askedGH
+	g, _ = askedEnv(t, func() { g.mu.Lock(); g.down = true; g.mu.Unlock() })
+	oldQ := enqueueMention
+	t.Cleanup(func() { enqueueMention = oldQ })
+	enqueueMention = enqueueMentionReal
+	id := workID("mention", mentionTarget(convoMention()))
+	wait := func(status string) Work {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			mentionQ.Lock()
+			idle := len(mentionQ.pending) == 0
+			mentionQ.Unlock()
+			if w, _ := getWork(id); idle && w.Status == status {
+				return w
+			} else if time.Now().After(end) {
+				t.Fatalf("the question's work: %+v, want %s", w, status)
+			}
+		}
+	}
+	enqueueMention(convoMention())
+	w := wait("retrying")
+	if ans, posts := g.now(); posts != 0 {
+		t.Fatalf("answered in doubt: %q", ans)
+	}
+	runModel = func(_ context.Context, _ ModelRun, out any) error {
+		return json.Unmarshal([]byte(`{"intent":"answer","reply":"In api/users.go."}`), out)
+	}
+	g.mu.Lock()
+	g.down = false
+	g.mu.Unlock()
+	if err := retryMention(w); err != errLater {
+		t.Fatal(err)
+	}
+	wait("done")
+	if ans, posts := g.now(); posts != 1 || !strings.Contains(ans, "api/users.go") {
+		t.Fatalf("%d posts: %q", posts, ans)
+	}
+}
+
+// GitHub not showing the question right after the answer was posted: only the question is looked at again, and the
+// answer to one deleted meanwhile becomes the one line. No second answer or model run, for an edited question either.
+func TestQuestionUnreadAfterPost(t *testing.T) {
+	for _, edited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("edited %v", edited), func(t *testing.T) {
+			g, st := askedEnv(t, nil)
+			oldQ, oldRead := enqueueMention, readQuestion
+			t.Cleanup(func() { enqueueMention, readQuestion = oldQ, oldRead })
+			enqueueMention = enqueueMentionReal
+			j := convoMention()
+			j.Edited = edited
+			down := true
+			readQuestion = func(j mentionJob) (string, bool, error) {
+				if ans, _ := g.now(); ans != "" && down {
+					return "", false, &APIError{Status: 502, Msg: "bad gateway"}
+				}
+				return oldRead(j)
+			}
+			wait := func(status string) Work {
+				t.Helper()
+				for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+					mentionQ.Lock()
+					idle := len(mentionQ.pending) == 0
+					mentionQ.Unlock()
+					w, _ := getWork(workID("mention", mentionTarget(j)))
+					if idle && w.Status == status {
+						return w
+					} else if time.Now().After(end) {
+						t.Fatalf("the question's work: %+v, want %s", w, status)
+					}
+				}
+			}
+			enqueueMention(j)
+			w := wait("retrying")
+			down = false
+			for _, gone := range []bool{false, true} {
+				if gone {
+					g.set("")
+				}
+				if err := retryMention(w); err != errLater {
+					t.Fatal(err)
+				}
+				wait("done")
+				if ans, posts := g.now(); posts != 1 || len(st.prompts) != 1 || strings.HasPrefix(ans, "The question was deleted.") != gone {
+					t.Fatalf("gone %v: %d posts, %d runs: %q", gone, posts, len(st.prompts), ans)
+				}
+			}
+		})
+	}
+}
+
+// The model failing and GitHub not showing the question: "couldn't answer" isn't posted, so the question isn't done.
+func TestQuestionUnreadAfterFailure(t *testing.T) {
+	g, _ := askedEnv(t, nil)
+	runModel = func(context.Context, ModelRun, any) error {
+		g.mu.Lock()
+		g.down = true
+		g.mu.Unlock()
+		return fmt.Errorf("claude: no answer")
+	}
+	var un *questionUnread
+	if err := runMention(convoMention()); !errors.As(err, &un) || un.posted {
+		t.Fatalf("the question is lost: %v", err)
+	}
+	if _, posts := g.now(); posts != 0 {
+		t.Fatalf("%d posts", posts)
+	}
+}
+
+// A question nobody touched is still asked when prism goes by another name since: it is told so, not dropped.
+func TestQuestionOutlivesRename(t *testing.T) {
+	g, _ := askedEnv(t, nil)
+	j := convoMention()
+	j.Body, j.Me = "@prism-before where is loadUser used?", "prism-before[bot]"
+	g.set(j.Body)
+	if err := runMention(j); err == nil {
+		t.Fatal("answered under another account")
+	}
+	if ans, posts := g.now(); posts != 1 || !strings.Contains(ans, "couldn't answer this time") {
+		t.Fatalf("%d posts: %q", posts, ans)
 	}
 }

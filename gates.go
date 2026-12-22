@@ -381,6 +381,17 @@ func (env GateEnv) changedLine(ev Evidence) bool {
 // alreadyRaised: found again at this head, and prism's comment about it is already on the PR (still a problem).
 const alreadyRaised = "Already raised on this PR by an earlier prism review."
 
+// removedReason starts the reason of a finding found again whose comment was deleted on the PR; postedReason that of
+// one prism posted whose comment is no longer there, before the poll recorded the deletion.
+const removedReason, postedReason = "Removed on the pull request by ", "Already posted in review "
+
+// raisedEarlier: f was skipped because prism raised it at an earlier head, whether or not its comment is still on the
+// PR. A copy carried over keeps the reason, with a note after it.
+func raisedEarlier(f *Finding) bool {
+	return f.Status == "skipped" && (strings.HasPrefix(f.VerifierReason, alreadyRaised) || strings.HasPrefix(f.VerifierReason, removedReason) ||
+		strings.HasPrefix(f.VerifierReason, postedReason))
+}
+
 // sameSpotLines is how far apart (in lines) a finding may be from an earlier one and still be taken for it.
 const sameSpotLines = 3
 
@@ -419,8 +430,10 @@ func gate(fs []*Finding, env GateEnv, st *Stats) []*Finding {
 			stop(f, "skipped", alreadyRaised)
 			continue
 		}
-		if p, ok := env.Previous[f.Fingerprint]; ok && p.Status == "removed" { // a person deleted prism's comment for it: never posted again here
-			stop(f, "skipped", fmt.Sprintf("Removed on the pull request by %s (review %s).", p.Removed.who(), p.Review))
+		if p, ok := env.Previous[f.Fingerprint]; ok && p.Status == "removed" && (p.Removed == nil || p.Removed.Team || sameSpot(f, p, env)) {
+			// a person deleted prism's comment for it: never posted again here. One the team didn't delete, found at
+			// another spot, is verified first: the gate counts it only when it holds (keepRemoved marks it)
+			stop(f, "skipped", fmt.Sprintf(removedReason+"%s (review %s).", p.Removed.who(), p.Review))
 			f.Removed, f.Selected = p.Removed, false
 			continue
 		}

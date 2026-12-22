@@ -1543,7 +1543,7 @@ async function viewRepos() {
   names.sort((a, b) => (g.get(key(b))?.last_at || '').localeCompare(g.get(key(a))?.last_at || '') || a.localeCompare(b));
   if (!names.length) return mount(head(0) + emptyState({ icon: 'repo', title: 'No repositories yet', text: me.admin ? 'Add a repository to review it automatically, or start a review of any pull request.' : 'Repositories appear here after your first review.', action: me.admin ? { label: 'Add repository', href: '#/settings?sec=repos' } : { label: 'New review', attrs: 'data-new' } }));
   mount(head(names.length) + `<div class="toolbar"><label class="search">${ICON.search}<input type="search" data-search placeholder="Filter repositories" aria-label="Filter repositories"></label></div>
-    <table class="tbl"><thead><tr><th>Repository</th><th class="r">Reviews</th><th class="r">Waiting to post</th><th class="hide-sm">Last review</th><th class="r hide-sm">Rules</th><th class="hide-sm">Post rate, 90 days</th><th class="hide-sm">Automatic</th></tr></thead><tbody>${names.map((k) => {
+    <table class="tbl repo-t"><thead><tr><th>Repository</th><th class="r">Reviews</th><th class="r">Waiting to post</th><th class="hide-sm">Last review</th><th class="r hide-sm">Rules</th><th class="hide-sm">Post rate, 90 days</th><th class="hide-sm">Automatic</th></tr></thead><tbody>${names.map((k) => {
       const rs = g.get(key(k)) || { reviews: 0, triage: 0, last_at: '' }, t = rs.triage, lk = L[key(k)], ck = C[key(k)];
       return `<tr data-href="#/repos/${esc(k)}" data-repo="${esc(k)}"><td><a class="repo-n" href="#/repos/${esc(k)}">${ownerAvatar(k)}<span class="mono">${esc(k)}</span>${attSlot(k)}</a></td><td class="r mono">${rs.reviews}</td><td class="r mono">${t || '<span class="muted">—</span>'}</td>
         <td class="hide-sm muted">${rs.last_at ? agoHTML(rs.last_at) : '—'}</td><td class="r hide-sm">${lk?.count ? `<a class="mono" href="#/learnings/${esc(k)}">${lk.count}</a>` : '<span class="muted">—</span>'}</td><td class="hide-sm" data-rate>${sb('120px', 'il')}<span class="sr">Loading</span></td><td class="hide-sm">${ck ? `<a href="#/settings?sec=repos&repo=${enc(k)}">${ck.auto_review ? '<span class="dot green lead"></span>On' : 'On demand'}${ck.links?.length ? ` · ${ck.links.length} linked` : ''}</a>` : '<span class="muted">Off</span>'}</td></tr>`;
@@ -4450,6 +4450,7 @@ function followNote(r) {
 // scrolled, once its last step is in (it draws after ME_P; scrolling sooner would stop short on a shorter page);
 // `showAt` (a switch of view) shows the finding the review is on instead.
 async function reloadReview(r, tab = 'findings', label = 'Refreshing…', showAt = false) {
+  if (current?.id !== r.id) return false; // left while its caller waited (a slow post): never drawn over another page
   const my = NAV, y = scrollY;
   let x;
   try { x = await refreshing($('#panes', app), api(`/api/reviews/${enc(r.id)}`), label); } catch (e) { toast(e.message, true); return false; }
@@ -4462,6 +4463,22 @@ async function reloadReview(r, tab = 'findings', label = 'Refreshing…', showAt
   if (!showAt) scrollTo(0, y);
   return true;
 }
+
+// A paused or retried review left open: prism continues it by itself (recovery.go), so the page looks again and draws
+// what changed (continued in another review, a new time to wait for, not continued).
+function followPaused(pane, r, redraw) {
+  const my = NAV, was = JSON.stringify([r.resumed_by, r.recovery]);
+  const t = setInterval(async () => {
+    if (my !== NAV || !pane.isConnected) return clearInterval(t);
+    if (document.hidden) return;
+    const x = await api(`/api/reviews/${enc(r.id)}`, { quiet: true }).catch(() => null);
+    if (!x || my !== NAV || !pane.isConnected || JSON.stringify([x.resumed_by, x.recovery]) === was) return;
+    clearInterval(t);
+    refreshSummary();
+    redraw();
+  }, FOLLOW_MS);
+}
+const FOLLOW_MS = 5000;
 
 // the finding each open review was on, so the page drawn again (a sync, the chat, a comment posted) stays there
 const REVIEW_AT = new Map();
@@ -4622,7 +4639,11 @@ function renderReview(r, tab, showAt = false) {
   const setInc = (id, v) => { E.sel[id] = v; save(); $$(`input[data-id="${id}"]`).forEach((i) => (i.checked = v)); counts(); onSel?.(); };
   // posts findings left out of a posted review as one more comment review, then shows the review again
   const postMore = async (fs) => {
-    const res = await api(`/api/reviews/${rid}/more`, { method: 'POST', body: { comments: fs.map((f) => ({ finding_id: f.id, body: text(f) })) } });
+    let res;
+    try { res = await api(`/api/reviews/${rid}/more`, { method: 'POST', body: { comments: fs.map((f) => ({ finding_id: f.id, body: text(f) })) } }); } catch (err) {
+      if (err.status === 409) await reloadReview(r, curTab); // the page is behind (on the pull request already, bypassed): its button goes
+      throw err;
+    }
     fs.forEach((f) => delete E.more[f.id]); save();
     toast(`${plural(res.posted, 'comment')} posted`, { action: { label: 'View comments', href: res.url } });
     summaryStale();
@@ -4719,6 +4740,7 @@ function renderReview(r, tab, showAt = false) {
     el.setAttribute('aria-labelledby', `${pre}-${f.id}-t`);
     const incCtl = earlier(f) ? `<span class="cmt-inc" title="${esc(`Posted by an earlier review (carried over from ${f.carried_from})`)}">Posted earlier</span>`
       : setAside(f) && !wasPosted(f) ? '<span class="cmt-inc">Discarded</span>' : !canInc(f) ? '<span class="cmt-inc">In summary</span>'
+      : settledView && onPR(f) && !(r.submitted && wasPosted(f)) ? '<span class="cmt-inc" title="An earlier prism review of this pull request posted it">On the pull request</span>'
       : r.submitted ? (wasPosted(f) ? '<span class="cmt-inc">Posted</span>' : inc(f) ? '<span class="cmt-inc" title="Another prism review of this pull request posted it">On the pull request</span>' : canMore(f) ? `<span class="cmt-inc">${moreBtn(f)}</span>` : '<span class="cmt-inc">Not posted</span>')
       : settledView ? `<span class="cmt-inc">${inc(f) && !prClosed(r) ? (r.deferred ? 'Waiting' : 'Posting') : 'Not posted'}</span>` // read-only: nothing to tick
       : `<label class="cmt-inc"><input type="checkbox" data-id="${id}"${inc(f) ? ' checked' : ''}> ${f.in_diff ? 'Include' : 'Add to summary'}</label>`;
@@ -4770,10 +4792,12 @@ function renderReview(r, tab, showAt = false) {
         ${rc.state === 'needs_attention' ? `<p>${esc(rc.fix || '')}</p>` : `<p>prism continues it by itself${rc.until ? ` ${untilHTML(rc.until)}` : rc.reason === 'budget' ? ' when the monthly budget allows' : ''}, from where it stopped. Resume starts it now.</p>`}
         ${rc.done ? `<p class="muted">${esc(rc.done)}</p>` : ''}${rc.attempts > 1 ? `<p class="muted">Attempt ${num(rc.attempts)}</p>` : ''}
         <details><summary>Details</summary><p class="muted">${esc(cap(r.error || ''))}</p></details>`);
-    pane.innerHTML = `<div class="tri"><div class="tri-main">${rcBanner ? rcBanner : r.stopped ? banner('info', `<b>Review stopped</b><p>${r.error && r.error !== STOPPED_BY_YOU ? `${esc(cap(r.error.replace(/^Stopped: /, '')))}, so prism stopped this review before it finished.` : 'You stopped this review before it finished.'} Run it again to get findings.</p>`) : banner('critical', `<b>Review failed</b><p>${esc(cap(r.error))}</p>
+    // it carried on in another review: nothing to run again, whatever stopped this one
+    const contBanner = r.resumed_by && banner('info', `<b>Continued in another review</b><p>This review stopped before it finished, and review <a href="#/reviews/${enc(r.resumed_by)}">${esc(r.resumed_by)}</a> carried on from there.</p>
+        ${r.error ? `<details><summary>Details</summary><p class="muted">${esc(cap(r.error))}</p></details>` : ''}`);
+    pane.innerHTML = `<div class="tri"><div class="tri-main">${r.resumed_by ? contBanner : rcBanner ? rcBanner : r.stopped ? banner('info', `<b>Review stopped</b><p>${r.error && r.error !== STOPPED_BY_YOU ? `${esc(cap(r.error.replace(/^Stopped: /, '')))}, so prism stopped this review before it finished.` : 'You stopped this review before it finished.'} Run it again to get findings.</p>`) : banner('critical', `<b>Review failed</b><p>${esc(cap(r.error))}</p>
         ${/limit/i.test(r.error || '') ? `<p class="muted">${/5-hour|claude usage/i.test(r.error || '') ? 'Claude usage resets on a rolling window. Run the review again after the reset time.' : 'The model provider’s usage limit was reached. Run the review again once it resets, or raise the limit with your provider.'}</p>` : ''}
         ${r.explain_error && r.explain_error !== r.error ? `<p class="muted">Explainer: ${esc(r.explain_error)}</p>` : ''}`)}
-      ${r.resumed_by ? `<p class="muted">Resumed in review <a href="#/reviews/${enc(r.resumed_by)}">${esc(r.resumed_by)}</a>.</p>` : ''}
       <div class="rv-acts">${r.resumed_by || r.replaced_by ? '' : '<button class="btn primary" type="button" id="resume" title="Continue where it stopped: what it finished is kept, only the rest runs">Resume</button> '}<button class="btn${r.resumed_by || r.replaced_by ? ' primary' : ''}" type="button" id="retry">Review latest code…</button></div>
       <details class="evlog"><summary>What happened</summary><div class="log" aria-label="The review's progress feed"></div></details></div></div>`;
     $('#retry', pane).onclick = rerun;
@@ -4792,6 +4816,7 @@ function renderReview(r, tab, showAt = false) {
         location.hash = `#/reviews/${enc(res.id)}`;
       } catch (x) { toast(x.message, true); }
     }, { lock: [$('#retry', pane)] });
+    if (rc && !r.resumed_by) followPaused(pane, r, () => reloadReview(r, curTab));
     const ev = $('.evlog', pane);
     ev.addEventListener('toggle', () => { if (ev.open && !ev.dataset.loaded) { ev.dataset.loaded = '1'; eventLog($('.log', ev), r); } });
   };
@@ -4799,7 +4824,11 @@ function renderReview(r, tab, showAt = false) {
   // ----- review tab: one finding at a time, then submit -----
   const triage = (pane) => {
     if (failed) return failedView(pane);
-    const refuted = r.findings.filter((f) => f.status === 'refuted'), withdrawn = r.findings.filter((f) => f.status === 'withdrawn');
+    const refuted = r.findings.filter((f) => f.status === 'refuted' && !wasPosted(f) && !f.on_pr), withdrawn = r.findings.filter((f) => f.status === 'withdrawn');
+    // posted (by this review or another), then refuted when the description was edited (hook_prdesc.go): their comments
+    // are still on the pull request
+    const dropped = r.findings.filter((f) => f.status === 'refuted' && (wasPosted(f) || f.on_pr));
+    const riskThen = r.risk_before_edit ? ' at review time' : ''; // judged before that edit
     const N = items.length;
     const listView = N > 0 && pref('rvview', 'steps') === 'list'; // every finding on one page, then the last step
     // a settled review opens on its outcome (whatever was saved in this browser), one held for a person on its first
@@ -4827,7 +4856,7 @@ function renderReview(r, tab, showAt = false) {
     ].filter(([, v]) => v);
     const rows = (ds) => ds.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('');
     const dl = details.length ? `<dl class="dl sm">${rows(details)}</dl>` : '';
-    const about = `<details class="tri-about"><summary>About this PR${r.risk ? ` ${riskBadge(r.risk, ' risk')}` : ''}</summary><div class="tri-about-b">
+    const about = `<details class="tri-about"><summary>About this PR${r.risk ? ` ${riskBadge(r.risk, ` risk${riskThen}`)}` : ''}</summary><div class="tri-about-b">
         <div class="md">${md(r.summary || '')}</div>
         ${r.risk_reason ? `<p class="muted">${inline(esc(r.risk_reason))}</p>` : ''}
         ${r.questions.length ? `<h4>Questions for the author</h4><ol class="md">${r.questions.map((q) => `<li>${inline(esc(q))}</li>`).join('')}</ol>` : ''}
@@ -4835,10 +4864,10 @@ function renderReview(r, tab, showAt = false) {
         ${r.pr.body ? `<h4>Description by ${esc(r.pr.author || 'the author')}</h4><div class="md">${md(r.pr.body)}</div>` : ''}
         ${dl ? `<div class="about-dl"><h4>Details</h4>${dl}</div>` : ''}
       </div></details>`;
-    const sideRows = [r.risk && ['Risk', riskBadge(r.risk)], r.pr.author && ['Author', `${avatar(r.pr.author_avatar, 16)} ${esc(r.pr.author)}`], ...details].filter(Boolean);
+    const sideRows = [r.risk && ['Risk', riskBadge(r.risk, riskThen)], r.pr.author && ['Author', `${avatar(r.pr.author_avatar, 16)} ${esc(r.pr.author)}`], ...details].filter(Boolean);
     const side = sideRows.length ? `<aside class="tri-side" aria-label="Review details"><h3>Details</h3><dl class="dl sm">${rows(sideRows)}</dl></aside>` : '';
     const held = !r.submitted && personPosts(r) && !settledView
-      ? banner(r.post_error ? 'warning' : 'info', r.post_error ? `prism couldn’t post this review on GitHub: ${esc(r.post_error)}. Go through the findings, then post it at the end.` : 'This review waits for you: posting is held for a person on this repository. Choose Post or Skip for each finding, then post it at the end.')
+      ? banner(r.post_error ? 'warning' : 'info', r.post_error ? `prism couldn’t post this review: ${esc(r.post_error)}. Go through the findings, then post it at the end.` : 'This review waits for you: posting is held for a person on this repository. Choose Post or Skip for each finding, then post it at the end.')
       : '';
     // what people did on the pull request to prism's summary comment and its reviews (hook_prism_own.go)
     const who = (n) => esc(n.by || 'Someone');
@@ -4894,7 +4923,8 @@ function renderReview(r, tab, showAt = false) {
     const kbd = (k) => `<kbd>${k}</kbd>`;
 
     // why a finding isn't in what this review posts: "In the review summary" only for what summaryEntry really carries
-    const leftOut = (f) => (earlier(f) ? 'Posted on GitHub by an earlier review' : inSummary(f) ? 'In the review summary'
+    const leftOut = (f) => (earlier(f) ? 'Posted by an earlier review' : inSummary(f) ? 'In the review summary'
+      : onPR(f) ? 'On the pull request already: an earlier review posted this'
       : f.status === 'verified' ? 'Not posted by this review' : 'Not posted: only verified findings are posted');
     const step = (f) => {
       const ok = canInc(f) && !settledView; // choosing what to post is only for a review held for a person
@@ -4921,8 +4951,8 @@ function renderReview(r, tab, showAt = false) {
               <button class="btn primary" type="button" data-a="post"${decided(f) && inc(f) ? ' aria-pressed="true"' : ''}>Post this</button>
               <span class="muted tri-keys">${kbd('←')}${kbd('→')} move ${kbd('P')} post ${kbd('S')} skip ${kbd('E')} edit ${kbd('D')} bypass</span></div>`
             : ok ? `<div class="tri-acts"><p class="muted">Not posted: ${f.outcome === 'accepted' ? 'accepted as is' : 'discarded'}</p><button class="btn primary" type="button" data-a="next">Next</button></div>`
-            : earlier(f) ? `<div class="tri-acts"><p class="muted">Posted on GitHub by an earlier review of this pull request${OUTCOME[f.outcome] && f.outcome !== 'posted' ? ` · ${esc(OUTCOME[f.outcome].replace(/^Posted · /, ''))}` : ''}</p>${bypassable(f) ? bypassBtn('data-a="bypass"') : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`
-            : settledView ? `<div class="tri-acts"><p class="muted">${!r.submitted ? (prClosed(r) ? `Not posted: the pull request was ${esc(r.pr_state)}` : inc(f) ? (postStuck(r) ? 'Not posted: prism’s post needs attention' : 'prism is posting this on GitHub') : leftOut(f)) : r.submitted.none && inc(f) ? `Not posted by this review: ${esc(r.submitted.none)}` : inc(f) && !wasPosted(f) ? 'On the pull request already: another prism review of it posted this' : inc(f) ? `Posted on GitHub${OUTCOME[f.outcome] && f.outcome !== 'posted' ? ` · ${esc(OUTCOME[f.outcome].replace(/^Posted · /, ''))}` : ''}` : prClosed(r) && !earlier(f) && !inSummary(f) ? `Not posted: the pull request was ${esc(r.pr_state)}` : leftOut(f)}</p>${canInc(f) && bypassable(f) ? bypassBtn('data-a="bypass"') : ''}${canMore(f) ? moreBtn(f) : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`
+            : earlier(f) ? `<div class="tri-acts"><p class="muted">Posted by an earlier review of this pull request${OUTCOME[f.outcome] && f.outcome !== 'posted' ? ` · ${esc(OUTCOME[f.outcome].replace(/^Posted · /, ''))}` : ''}</p>${bypassable(f) ? bypassBtn('data-a="bypass"') : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`
+            : settledView ? `<div class="tri-acts"><p class="muted">${!r.submitted ? (onPR(f) ? leftOut(f) : prClosed(r) ? `Not posted: the pull request was ${esc(r.pr_state)}` : inc(f) ? (postStuck(r) ? 'Not posted: prism’s post needs attention' : 'prism is posting this') : leftOut(f)) : r.submitted.none && inc(f) && !wasPosted(f) ? `Not posted by this review: ${esc(r.submitted.none)}` : inc(f) && !wasPosted(f) ? 'On the pull request already: another prism review of it posted this' : inc(f) ? `Posted${OUTCOME[f.outcome] && f.outcome !== 'posted' ? ` · ${esc(OUTCOME[f.outcome].replace(/^Posted · /, ''))}` : ''}` : prClosed(r) && !earlier(f) && !inSummary(f) && !onPR(f) ? `Not posted: the pull request was ${esc(r.pr_state)}` : leftOut(f)}</p>${canInc(f) && bypassable(f) ? bypassBtn('data-a="bypass"') : ''}${canMore(f) ? moreBtn(f) : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`
             : `<div class="tri-acts"><p class="muted">${f.repo ? 'This reaches other repositories, so it is listed under Other repositories in the review summary.' : 'This is outside the changed lines, so it is added to the review summary automatically.'}</p>${bypassable(f) ? bypassBtn('data-a="bypass"') : ''}<button class="btn primary" type="button" data-a="next">Next</button></div>${convHTML(r, f)}`}
         </article>`;
       const act = (k) => $(`[data-a="${k}"]`, box);
@@ -4965,14 +4995,15 @@ function renderReview(r, tab, showAt = false) {
       // prism's post stopped and waits for a person (a crash loop): nothing is posting until someone presses Retry
       const stuck = !byPerson && !closed && postStuck(r), posting = !sub && !byPerson && !closed && !stuck;
       const who = me.login ? `as ${avatar(me.avatar_url, 16)} <b>${esc(me.login)}</b>` : 'with your gh account';
+      const onLines = post.length + (sub ? dropped.filter((f) => wasPosted(f) && !earlier(f)).length : 0);
       const lead = closed ? closedNote(r)
         : stuck ? 'prism stopped while posting this review, so nothing is being posted. It waits for Retry on the Problems page.'
         : r.deferred && !sub ? 'A newer review of this pull request is running. It posts instead; if it doesn’t finish, prism posts this one.'
         : none ? `prism had nothing new to post ${agoHTML(sub.at)}: ${esc(none)}.`
-        : `${post.length ? `${plural(post.length, 'comment')} ${sub ? 'posted' : posting ? 'being posted' : 'will be posted'} on the changed lines` : sub ? 'Only the summary was posted' : 'No line comments; only the summary will be posted'}${sub?.auto || posting ? ' by prism' : `, ${who}`}.`;
-      box.innerHTML = `<div class="tri-head"><span class="tri-n">${N ? (byPerson ? 'Last step' : `${num(N)} ${N === 1 ? 'finding' : 'findings'}`) : 'No findings'}</span>${N ? dots() : ''}</div>
+        : `${onLines ? `${plural(onLines, 'comment')} ${sub ? 'posted' : posting ? 'being posted' : 'will be posted'} on the changed lines` : sub ? 'Only the summary was posted' : 'No line comments; only the summary will be posted'}${sub?.auto || posting ? ' by prism' : `, ${who}`}.`;
+      box.innerHTML = `<div class="tri-head"><span class="tri-n">${N ? (byPerson ? 'Last step' : `${num(N)} ${N === 1 ? 'finding' : 'findings'}`) : dropped.length ? 'No open findings' : 'No findings'}</span>${N ? dots() : ''}</div>
         <article class="tri-card">
-          ${r.post_error && byPerson ? banner('warning', `prism couldn't post this review on GitHub: ${esc(r.post_error)}. Check it and post it below.`) : ''}
+          ${r.post_error && byPerson ? banner('warning', `prism couldn't post this review: ${esc(r.post_error)}. Check it and post it below.`) : ''}
           ${r.recovery && !r.submitted && !r.post_error ? banner(stuck ? 'critical' : 'warning', `<b>Posting: ${esc(recoveryLine(r.recovery))}</b><p>${stuck && r.recovery.fix ? `${esc(r.recovery.fix)} ` : ''}prism reads what is already on the pull request before it posts again, so nothing is posted twice.</p>`) : ''}
           ${r.manual && byPerson && !r.post_error ? banner('info', 'Posting is held for a person (Settings → Models and posting, or this repository’s settings). Check what will be posted, then post it below.') : ''}
           <h2 class="tri-title">${sub ? (none ? 'Nothing new to post' : sub.auto ? 'Posted by prism' : 'Posted') : closed ? `Not posted: the pull request was ${r.pr_state}` : stuck ? 'Not posted: needs attention' : posting ? (r.deferred ? 'Waiting for the newer review' : '<span class="spin"></span> Posting on GitHub') : 'Post this review'}</h2>
@@ -4980,9 +5011,9 @@ function renderReview(r, tab, showAt = false) {
           ${post.length ? `<div class="conv-h"><h4>${none ? 'Already on the pull request' : sub ? 'Posted' : closed || stuck ? 'Not posted' : 'Posting'}</h4>${r.submitted ? `<span class="muted">${r.watched_at ? `Replies and fixes checked ${agoHTML(r.watched_at)}` : 'Replies and fixes not checked yet'}</span>` : ''}</div><ul class="tri-list">${post.map(li).join('')}</ul>` : ''}
           ${still.length ? `<h4>Already commented on earlier</h4><ul class="tri-list">${still.map(li).join('')}</ul>` : ''}
           ${skipped.length && !sub ? `<h4>Skipped</h4><ul class="tri-list muted">${skipped.map(li).join('')}</ul>` : ''}
-          ${skipped.length && sub ? `<h4>Not posted</h4>${skipped.some(canMore) ? '<p class="hint">Tick the ones to post now. They go on the pull request as one more review comment each, without a summary.</p>' : ''}<ul class="tri-list">${skipped.map((f) => (canMore(f) ? li(f).replace('<div class="li-row">', () => `<div class="li-row"><input type="checkbox" data-more="${esc(f.id)}" aria-label="Post: ${esc(f.title)}"${E.more[f.id] ? ' checked' : ''}>`) : li(f))).join('')}</ul>
-          ${skipped.some(canMore) ? '<div class="tri-acts"><button class="btn primary" type="button" id="go-more"></button></div>' : ''}` : ''}
+          ${skipped.length && sub ? `<h4>Not posted</h4>${skipped.some(canMore) ? '<p class="hint">Tick the ones to post now. They go on the pull request as one more review comment each, without a summary.</p>' : ''}<ul class="tri-list">${skipped.map((f) => (canMore(f) ? li(f).replace('<div class="li-row">', () => `<div class="li-row"><input type="checkbox" data-more="${esc(f.id)}" aria-label="Post: ${esc(f.title)}"${E.more[f.id] ? ' checked' : ''}>`) : li(f))).join('')}</ul>` : ''}
           ${withdrawn.length ? `<details class="tri-ver"><summary>${plural(withdrawn.length, 'finding')} withdrawn from the chat, not posted</summary><ul class="tri-list">${withdrawn.map((f) => `<li><s>${inline(esc(f.title))}</s> <span class="muted">${esc(f.path.split('/').pop())}:${lineRange(f).slice(1)}</span>${f.outcome === 'conceded' ? ' <span class="pill">prism agreed on GitHub</span>' : ''}<p class="muted">${esc(f.withdrawn?.by || '')}: ${inline(esc(f.withdrawn?.reason || ''))}</p></li>`).join('')}</ul></details>` : ''}
+          ${dropped.length ? `<details class="tri-ver"><summary>${dropped.length} posted, no longer ${dropped.length === 1 ? 'applies' : 'apply'}</summary><ul class="tri-list">${dropped.map((f) => `<li><s>${inline(esc(f.title))}</s> <span class="muted">${esc(f.path.split('/').pop())}:${lineRange(f).slice(1)}</span><p class="muted">${inline(esc(f.verifier_reason || ''))}</p></li>`).join('')}</ul></details>` : ''}
           ${refuted.length ? `<details class="tri-ver"><summary>${refuted.length} disproved by the verifier, not posted</summary><ul class="tri-list">${refuted.map((f) => `<li><s>${inline(esc(f.title))}</s></li>`).join('')}</ul></details>` : ''}
           ${byPerson ? `<h4>Summary comment</h4>
           <div class="ed" id="sum-ed"></div>
@@ -4990,7 +5021,7 @@ function renderReview(r, tab, showAt = false) {
           <button class="lnk" type="button" id="sum-reset"${E.body == null ? ' hidden' : ''}>Reset to generated summary</button>
           <h4>Review type</h4>
           <div class="seg" role="radiogroup" aria-label="Review type">${[['COMMENT', 'Comment'], ...(me.admin ? [['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']] : [])].map(([v, l]) => `<label><input type="radio" name="ev" value="${v}"${(E.event || 'COMMENT') === v ? ' checked' : ''}><span>${l}</span></label>`).join('')}</div>` : ''}
-          <div class="tri-acts"><button class="btn" type="button" data-go="${N - 1}"${N ? '' : ' hidden'}>← Back</button>${byPerson ? '<button class="btn primary" type="button" id="go-sub">Post review</button>' : closed ? `<button class="btn primary" type="button" id="go-sub" disabled aria-describedby="closed-why">Post review</button><span class="sr" id="closed-why">${esc(closedNote(r))}</span>` : ''}</div>
+          <div class="tri-acts"><button class="btn" type="button" data-go="${N - 1}"${N ? '' : ' hidden'}>← Back</button>${sub && skipped.some(canMore) ? '<button class="btn primary" type="button" id="go-more"></button>' : ''}${byPerson ? '<button class="btn primary" type="button" id="go-sub">Post review</button>' : closed ? `<button class="btn primary" type="button" id="go-sub" disabled aria-describedby="closed-why">Post review</button><span class="sr" id="closed-why">${esc(closedNote(r))}</span>` : ''}</div>
         </article>`;
       if (posting && !r.deferred) { // prism is posting it: look again shortly (bounded), then show what happened
         const my = NAV, tries = (submitStep.tries = (submitStep.tries || 0) + 1);
@@ -5251,7 +5282,7 @@ function rvcCard(m, p, i, can, st, r) {
   const target = p.op === 'rerun' ? '' : p.op === 'add' ? `<span class="mono">${esc(p.path)}:${p.line}${p.end_line ? `-${p.end_line}` : ''}</span>`
     : `<button class="lnk" type="button" data-find="${esc(p.finding_id)}">${inline(esc(f?.title || p.was?.title || p.finding_id))}</button>`;
   const what = p.op === 'withdraw' ? (p.posted ? 'prism replies in its GitHub thread that it was wrong, resolves the thread, and the finding leaves the review.' : 'The finding leaves the review and is never posted.')
-    : p.op === 'edit' ? (p.posted ? 'prism edits its comment on GitHub.' : 'The finding’s text changes before it is posted.')
+    : p.op === 'edit' ? (p.posted ? 'prism edits its posted comment.' : 'The finding’s text changes before it is posted.')
     : p.op === 'add' ? 'A verified finding, posted with the review.' : 'A new review of this pull request at its latest commit, continuing from this one: every finding is verified again with these notes.';
   const res = p.result && p.op === 'rerun' ? ` · <a href="#/reviews/${enc(p.result)}">open the new review</a>` : '';
   const learned = { held: 'lesson waits for the merge into the main branch', rule: 'learned a rule', proposal: 'proposed a rule for an admin', dropped: 'lesson not learned', asked: 'asked on the PR whether to remember the lesson', confirmed: 'lesson confirmed, waits for the merge into the main branch', asking: 'asking the PR’s people to confirm the lesson on GitHub', rejected: 'lesson dropped on GitHub' }[p.learned];
@@ -5984,7 +6015,7 @@ function explainerTab(pane, r) {
   const canPost = r.status === 'done' && !r.replay && !prClosed(r) && (lenses.length || ex.sequence);
   const postBar = !canPost ? '' : r.stale
     ? `<p class="muted">A newer review of this pull request posts its diagrams${r.newer ? `: <a href="#/reviews/${enc(r.newer)}">open the newer review</a>` : ''}.</p>`
-    : `<div class="ex-post"><button class="btn sm" type="button" data-post-diagrams>Post diagrams</button> <span class="muted">Puts these diagrams on the pull request again, in prism’s summary comment when it has one.</span></div>`;
+    : `<div class="ex-post"><button class="btn sm" type="button" data-post-diagrams>Post diagrams</button> <span class="muted">Puts these diagrams on the pull request again, ${r.trigger ? 'in prism’s summary comment when it has one' : 'in a comment of their own'}.</span></div>`;
   pane.innerHTML = `<div class="ex">${postBar}<div class="md">${md(ex.story)}</div>
     ${lenses.length ? `<h2 class="ex-h">What changed</h2>${lenses.length > 1 ? `<div class="lenses" role="group" aria-label="Lenses">${lenses.map((l, i) => `<button type="button" data-l="${i}" aria-pressed="false">${esc(l.title)}</button>`).join('')}</div>` : ''}
     <p class="ldesc"></p>
@@ -6841,7 +6872,7 @@ async function asksPanel(repo, my, reload) {
     if (act === 'drop' && !(await confirmDlg({ title: 'Drop this lesson?', text: 'prism won’t learn it. It stays in the history here, where you can restore it.', action: 'Drop' }))) return;
     try {
       const a = await busy(b, { send: 'Sending…', skip: 'Learning…', keep: 'Keeping…', drop: 'Dropping…' }[act], api(`/api/learnings/${repoPath(repo)}/asks/${li.dataset.id}`, { method: 'POST', body: { action: act } }), { lock: $$('button', li) });
-      toast({ send: 'Asked on GitHub', skip: a.needs_admin ? 'Not asked: an admin adds it once the PR merges' : a.state === 'waiting' ? 'Not asked: used once the PR merges' : 'Learned without asking', keep: a.state === 'waiting' ? 'Kept: used once the PR merges' : 'Kept: the next review follows it', drop: 'Dropped' }[act]);
+      toast({ send: 'Asked on the pull request', skip: a.needs_admin ? 'Not asked: an admin adds it once the PR merges' : a.state === 'waiting' ? 'Not asked: used once the PR merges' : 'Learned without asking', keep: a.state === 'waiting' ? 'Kept: used once the PR merges' : 'Kept: the next review follows it', drop: 'Dropped' }[act]);
       if (act === 'keep' || act === 'skip') await refreshing($('#lrules'), reload());
     } catch (x) { toast(x.message, true); }
     asksPanel(repo, my, reload);
@@ -6854,7 +6885,7 @@ async function asksPanel(repo, my, reload) {
 // attention comes first. Every item is listed: a long list shows its first PROB_PAGE and a button for the rest.
 const PROB_PAGE = 50;
 const PROB_ST = { needs_attention: ['red', 'Needs attention'], retrying: ['accent', 'Retrying'], paused: ['', 'Paused'] };
-const WORK_KIND = { review: 'Review', post: 'Posting a review', webhook: 'GitHub delivery', job: 'Background job', decisions: 'Saving decisions', thread: 'Reply in a thread', mention: 'Answering a question', asks: 'Lesson questions', repo: 'Repository', poll: 'Checking for edits' };
+const WORK_KIND = { review: 'Review', post: 'Posting a review', press: 'Posting a review', webhook: 'GitHub delivery', job: 'Background job', decisions: 'Saving decisions', thread: 'Reply in a thread', mention: 'Answering a question', asks: 'Lesson questions', repo: 'Repository', poll: 'Checking for edits' };
 async function viewProblems() {
   const my = NAV;
   const head = (meta = []) => pageHeader({ top: true, title: 'Problems', meta });

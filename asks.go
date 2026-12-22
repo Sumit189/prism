@@ -12,7 +12,8 @@ package main
 //     PR's author and the people who argued in that thread, once each across the round, only people who can decide,
 //     never bots.
 //   - Before the merge an answer is recorded and nothing is learned: a yes is "waiting" and applied at the merge with no
-//     second question, a no drops the lesson at once. A question nobody answered counts its days from the merge.
+//     second question, a no drops the lesson at once. A reaction taken back by then stops counting, and the votes left
+//     decide again (takeBack); each person has one vote, their last. A question nobody answered counts its days from the merge.
 //   - Who decides (askEligible, askgh.go, the one place): people GitHub's permission API says can write (canWrite:
 //     write, maintain or admin), and the people reviewing this pull request: requested, or with a submitted review (on a
 //     public repository only a member's or collaborator's, or one that had been asked for). A comment's
@@ -32,7 +33,8 @@ package main
 //   - Reactions have no webhook event, so a pass every 15 minutes (the "asks" job) reads each open question's reactions and
 //     the PR's new comments with conditional requests (a 304 costs no rate limit), gives way to the rate-limit
 //     guard, and stops reading a pull request once all its lessons are settled (before the merge it reads less and less
-//     often, pollEarly; a yes that waits for the merge is still read, for a 👎, and once more at the merge). Comments also come by the webhook
+//     often, pollEarly; a yes that waits for the merge is still read, for a 👎, and once more at the merge; so is what a
+//     reaction decided before the merge, mayReopen). Comments also come by the webhook
 //     (askHook). Every vote is an event on the ask, deduped by its GitHub id, and every question carries a marker
 //     (prism:ask key=…) that prism looks for before posting: restarts and duplicate deliveries never ask twice.
 //
@@ -247,37 +249,33 @@ func (a *lessonAsk) addEvent(e askEvent) bool {
 // votes are the logins of eligible people who said keep and drop, as things stand for its current wording. A "change:"
 // is a yes to its own wording, and what came before it was about another. A keep said before a correction's update is on
 // GitHub was about the wording people could see: it doesn't count for the corrected one (a drop still stops it).
+// Each person has one vote, the last they gave: a changed mind is no disagreement.
 func (a *lessonAsk) votes() (up, down []string) {
 	cur, after, set := a.current(), a.after(), a.setBy()
 	unseen := a.Update != nil && a.Update.ID == 0
-	add := func(list []string, by string) []string {
-		if slices.ContainsFunc(list, func(x string) bool { return strings.EqualFold(x, by) }) {
-			return list
-		}
-		return append(list, by)
-	}
-	for _, e := range a.Events {
-		if !e.Eligible {
-			continue
-		}
+	last := map[string]int{} // by login: the index of the vote that counts
+	for i, e := range a.Events {
 		counts := (e.Kind == "reaction" && e.On != 0 && e.On == cur) || (e.Kind == "comment" && e.ID > after)
 		if set != nil {
 			counts = counts && (e.ID >= set.ID || e.Kind == "reaction" && replyAfter(e.At, set.At))
 		}
-		if !counts {
+		counts = counts && (e.Vote == "up" && !unseen || e.Vote == "change" && set != nil && e.ID == set.ID || e.Vote == "down")
+		if !e.Eligible || !counts {
 			continue
 		}
-		switch e.Vote {
-		case "up":
-			if !unseen {
-				up = add(up, e.By)
-			}
-		case "change":
-			if set != nil && e.ID == set.ID {
-				up = add(up, e.By)
-			}
-		case "down":
-			down = add(down, e.By)
+		by := strings.ToLower(e.By)
+		if p, ok := last[by]; !ok || !replyAfter(a.Events[p].At, e.At) {
+			last[by] = i
+		}
+	}
+	for i, e := range a.Events {
+		if p, ok := last[strings.ToLower(e.By)]; !ok || p != i {
+			continue
+		}
+		if e.Vote == "down" {
+			down = append(down, e.By)
+		} else {
+			up = append(up, e.By)
 		}
 	}
 	return up, down
@@ -600,8 +598,8 @@ func (a *lessonAsk) evaluate() []askEffect {
 		if len(down) == 0 {
 			return nil
 		}
-		if len(up) == 0 {
-			up = []string{a.DecidedBy}
+		if len(up) == 0 && !slices.ContainsFunc(down, func(x string) bool { return strings.EqualFold(x, a.DecidedBy) }) {
+			up = []string{a.DecidedBy} // someone who said yes and now says no changed their mind: nobody disagrees
 		}
 	}
 	if a.waitsMerge() && len(down) == 0 && slices.ContainsFunc(a.Events, func(e askEvent) bool { return e.Eligible && e.Vote == "pending" }) {
@@ -1046,7 +1044,7 @@ func askPass() {
 		}
 	}
 	retryFixes()
-	for _, p := range askPRs(askTakesAnswers) {
+	for _, p := range askPRs(askReadsReactions) {
 		if paused, _ := pollPaused(); paused {
 			return
 		}

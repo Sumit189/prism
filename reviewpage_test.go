@@ -58,6 +58,7 @@ func TestUIReviewPagePlaceAndLabels(t *testing.T) {
 		"const OUTCOME = { posted: 'Posted', skipped: 'Skipped' };\n" +
 		"function page(r, E, REVIEW_AT, listView) {\n" +
 		uiLines(t, js, "  const inSummary = (f) =>", "  const decided = (f) =>") +
+		uiLines(t, js, "  const onPR = (f) =>", "  const onPR = (f) =>") +
 		"  const items = r.findings, N = items.length;\n" +
 		uiLines(t, js, "    let at = settledView ? -1 :", "    if (listView) at = N;") +
 		uiLines(t, js, "    const leftOut = (f) =>", "'Not posted: only verified findings are posted');") +
@@ -98,10 +99,18 @@ const lo = page(auto, { sel: {} }, new Map(), false).leftOut;
 ok(lo(f('a')) === 'Not posted by this review', 'verified in the diff: ' + lo(f('a')));
 ok(lo(f('b', { in_diff: false })) === 'In the review summary', 'verified outside the diff: ' + lo(f('b', { in_diff: false })));
 ok(lo(f('c', { status: 'uncertain' })) === 'In the review summary', 'uncertain medium');
-ok(lo(f('d', { carried_from: 'old', outcome: 'posted' })) === 'Posted on GitHub by an earlier review', 'carried over');
+ok(lo(f('d', { carried_from: 'old', outcome: 'posted' })) === 'Posted by an earlier review', 'carried over');
 ok(lo(f('e', { status: 'skipped' })) === 'Not posted: only verified findings are posted', 'skipped');
+// found again: its comment is on the pull request from an earlier review, so it is never "Not posted"
+const again = f('g', { status: 'skipped', verifier_reason: 'Already raised on this PR by an earlier prism review.' });
+ok(lo(again) === 'On the pull request already: an earlier review posted this', 'found again: ' + lo(again));
 `
 	runNode(t, script)
+	// the one-page view's card says it too, before the label a finding left out gets
+	cmt := uiLines(t, js, "    const incCtl = ", "Add to summary'}</label>`;")
+	if a, b := strings.Index(cmt, ": settledView && onPR(f) && !(r.submitted && wasPosted(f)) ?"), strings.Index(cmt, "Not posted"); a < 0 || a > b {
+		t.Error("the card of a finding found again says Not posted")
+	}
 }
 
 // A redraw (a sync, a posted comment) puts the page back where it was only once the last step is drawn: that step
@@ -114,11 +123,11 @@ func TestUIReloadReviewScrollsAfterTheLastStep(t *testing.T) {
 	}
 	fn := js[i : i+strings.Index(js[i:], "\n}\n")+3]
 	script := `
-let NAV = 1, cleanup = () => {}, current = null, log = [];
+let NAV = 1, cleanup = () => {}, current = { id: 'r1' }, log = [];
 const app = {}, scrollY = 900, enc = encodeURIComponent, $ = () => null, toast = (m) => log.push('toast ' + m);
 const refreshing = (el, p) => p, api = async () => ({ id: 'r1' });
 const scrollTo = (x, y) => log.push('scroll ' + y);
-function renderReview(x, tab, showAt) { log.push('render'); return new Promise((res) => setTimeout(() => { log.push('drawn'); res(); }, 5)); }
+function renderReview(x, tab, showAt) { log.push('render'); current = { id: x.id }; return new Promise((res) => setTimeout(() => { log.push('drawn'); res(); }, 5)); }
 ` + fn + `
 (async () => {
   await reloadReview({ id: 'r1' });
@@ -126,6 +135,11 @@ function renderReview(x, tab, showAt) { log.push('render'); return new Promise((
   log = [];
   await reloadReview({ id: 'r1' }, 'findings', 'Switching…', true);
   if (log.join() !== 'render,drawn') { console.log('switch:', log.join()); process.exit(1); }
+  // the person opened another page while a comment was being posted: the review isn't drawn over it
+  for (const c of [null, { id: 'r2' }]) {
+    log = []; current = c;
+    if (await reloadReview({ id: 'r1' }) || log.length) { console.log('left:', log.join()); process.exit(1); }
+  }
 })();
 `
 	runNode(t, script)
@@ -256,6 +270,200 @@ const stuck = { status: 'done', recovery: { state: 'needs_attention', reason: 'c
 ok(statusKey(stuck) === 'attention' && postStuck(stuck), 'a post that needs a person shows as ' + statusKey(stuck));
 ok(!postStuck({ status: 'done', recovery: { state: 'retrying' } }), 'a retried post is still posting');
 ok(statusKey({ status: 'done' }) === 'posting', 'a finished review prism is posting');
+`
+	runNode(t, script)
+}
+
+// A link to what a pull request taught opens with the panel's title below the sticky top bar, not behind it.
+func TestUILearnedLinkClearsTheTopBar(t *testing.T) {
+	if !strings.Contains(readUI(t, "style.css"), "#rv-learned { scroll-margin-top: calc(var(--top) + ") {
+		t.Error("style.css: #rv-learned scrolls to the top of the window, behind the sticky top bar")
+	}
+}
+
+// The Repositories table fits a narrow window (a sidebar beside it at 900 wide): the post rate loses its bar, not its
+// number, and the headings may wrap, so no column is pushed off the page.
+func TestUIRepositoriesTableFitsNarrowWindows(t *testing.T) {
+	if !strings.Contains(readUI(t, "app.js"), `<table class="tbl repo-t"><thead><tr><th>Repository</th>`) {
+		t.Error("app.js: the Repositories table lacks its repo-t class")
+	}
+	css := readUI(t, "style.css")
+	i := strings.Index(css, ".repo-t th { white-space: normal; }")
+	if i < 0 || !strings.Contains(css[i:], ".repo-t .rate .bar { display: none; }") {
+		t.Fatal("style.css: the Repositories table doesn't shrink on a narrow page")
+	}
+	if at := strings.LastIndex(css[:i], "@container (max-width: 860px) {"); at < 0 || strings.Contains(css[at:i], "\n}") {
+		t.Error("style.css: the Repositories table should shrink by the page's width (@container), not always")
+	}
+}
+
+// The outcome step of a posted review has one sticky bar: with a second one below it, "Post selected comments" stayed
+// behind "← Back" until the end of the card.
+func TestUIOutcomeStepHasOneActionBar(t *testing.T) {
+	js := readUI(t, "app.js")
+	step := uiLines(t, js, "    const submitStep = async () => {", "        </article>`;")
+	if n := strings.Count(step, `class="tri-acts"`); n != 1 {
+		t.Errorf("the outcome step has %d sticky bars, want 1", n)
+	}
+	if bar := step[strings.LastIndex(step, `class="tri-acts"`):]; !strings.Contains(bar, `id="go-more"`) || !strings.Contains(bar, "← Back") {
+		t.Error("Back and Post selected comments should share the bar")
+	}
+}
+
+// Post comment refused because the page is behind (the comment is on the pull request already, a teammate bypassed the
+// finding): the review is drawn again, so the button goes. Another failure keeps the page, to press again.
+func TestUIPostCommentRefusedRedrawsTheReview(t *testing.T) {
+	script := `
+let status = 409, drawn = 0;
+const api = async () => { throw Object.assign(new Error('refused'), { status }); };
+const reloadReview = async () => { drawn++; return true; };
+const E = { more: { f1: true } }, rid = 'r1', r = { id: 'r1' }, curTab = 'findings';
+const text = () => 'body', save = () => {}, toast = () => {}, plural = () => '', summaryStale = () => {};
+` + uiLines(t, readUI(t, "app.js"), "  const postMore = async (fs) => {", "\n  };") + `
+const ok = (c, m) => { if (!c) { console.log(m); process.exit(1); } };
+(async () => {
+  let said = '';
+  await postMore([{ id: 'f1' }]).catch((e) => (said = e.message));
+  ok(said === 'refused' && drawn === 1, 'a 409 should redraw and still say why: ' + said + ' ' + drawn);
+  status = 502; said = '';
+  await postMore([{ id: 'f1' }]).catch((e) => (said = e.message));
+  ok(said === 'refused' && drawn === 1, 'a failed post should keep the page: ' + said + ' ' + drawn);
+})();
+`
+	runNode(t, script)
+}
+
+// Post diagrams says where they go: prism's summary comment only for a review prism started (wantsSticky), and a
+// comment of their own for one a person started.
+func TestUIPostDiagramsHintSaysWhere(t *testing.T) {
+	script := "const bar = (r) => { const canPost = true;\n" +
+		uiLines(t, readUI(t, "app.js"), "  const postBar = !canPost ? '' : r.stale", "data-post-diagrams>") + `
+return postBar; };
+const ok = (c, m) => { if (!c) { console.log(m); process.exit(1); } };
+const hand = bar({}), auto = bar({ trigger: { source: 'github' } });
+ok(!hand.includes('summary comment') && hand.includes('in a comment of their own'), 'started by hand: ' + hand);
+ok(auto.includes('in prism’s summary comment when it has one'), 'started by prism: ' + auto);
+`
+	runNode(t, script)
+}
+
+// A description edit can refute findings that were posted: their comments are still on the pull request, so the
+// outcome step counts them as posted and lists them apart from what the verifier disproved before posting. The risk
+// was judged against the old text, and says so.
+func TestUIPostedFindingsRefutedLater(t *testing.T) {
+	js := readUI(t, "app.js")
+	script := uiLines(t, js, "const esc = (s) =>", "const esc = (s) =>") + uiLines(t, js, "const plural = (n, w) =>", "const plural = (n, w) =>") + `
+const inline = (s) => s, lineRange = () => 'L1', who = '', none = undefined, closed = false, stuck = false, posting = false, post = [];
+const why = 'Re-checked after the title or description was edited: the text no longer says so';
+const step = (all, sub, edited) => {
+  const r = { risk_before_edit: edited, findings: all, submitted: sub }, prClosed = () => false, closedNote = () => '', agoHTML = () => '';
+` + uiLines(t, js, "  const wasPosted = (f) =>", "  const earlier = (f) =>") +
+		uiLines(t, js, "    const refuted = r.findings.filter(", "    const refuted = r.findings.filter(") +
+		uiLines(t, js, "    const dropped = r.findings.filter(", "    const riskThen = ") +
+		uiLines(t, js, "      const onLines = ", "      const onLines = ") +
+		uiLines(t, js, "      const lead = closed ?", "`, ${who}`}.`;") +
+		"  return { lead, riskThen, html: `" + uiLines(t, js, "          ${dropped.length ?", "disproved by the verifier, not posted") + "` };\n};\n" + `
+const ok = (c, m) => { if (!c) { console.log(m); process.exit(1); } };
+const f = (id, o) => ({ id, title: 'T' + id, path: 'a.go', status: 'refuted', ...o });
+const auto = { auto: true };
+let s = step([f(1, { outcome: 'posted', verifier_reason: why }), f(2, { outcome: 'posted', verifier_reason: why }), f(3, {})], auto, true);
+ok(s.lead === '2 comments posted on the changed lines by prism.', 'posted, then refuted: ' + s.lead);
+ok(s.html.includes('2 posted, no longer apply') && s.html.includes('1 disproved by the verifier, not posted'), s.html);
+ok(s.riskThen === ' at review time', 'the risk should say when it was judged: ' + s.riskThen);
+s = step([f(3, {})], auto);
+ok(s.lead === 'Only the summary was posted by prism.' && !s.html.includes('no longer appl') && s.riskThen === '', 'never posted: ' + s.lead + s.html);
+// carried over: an earlier review posted it, so this one doesn't count it
+s = step([f(4, { outcome: 'posted', carried_from: 'old', verifier_reason: why })], auto);
+ok(s.lead === 'Only the summary was posted by prism.' && s.html.includes('1 posted, no longer applies'), 'carried over: ' + s.lead + s.html);
+// left out of this post because another review's comment for it was there: on the pull request, but not from this one
+s = step([f(5, { on_pr: true, verifier_reason: why })], auto);
+// a later review carries the refuted finding, but judged its own risk against the new text
+ok(s.riskThen === '', 'a risk judged after the edit: ' + s.riskThen);
+ok(s.lead === 'Only the summary was posted by prism.' && s.html.includes('1 posted, no longer applies') && !s.html.includes('not posted'), 'posted by another review: ' + s.lead + s.html);
+`
+	runNode(t, script)
+}
+
+// A review that never posted (the pull request closed first) can hold a finding whose comment is on the pull request
+// from an earlier one: its card and its step say so, never that prism is posting it.
+func TestUIUnpostedReviewFindingOnThePR(t *testing.T) {
+	js := readUI(t, "app.js")
+	line := uiLines(t, js, `            : settledView ? `, `data-a="next">Next`)
+	i, j := strings.Index(line, "${!r.submitted ?"), strings.Index(line, "}</p>")
+	if i < 0 || j < i {
+		t.Fatal("the step's line on where the finding is not found in app.js")
+	}
+	script := `
+const esc = (s) => s, OUTCOME = {}, inSummary = () => false, earlier = () => false, setAside = () => false, canInc = () => true, canMore = () => false;
+const postStuck = () => false, prClosed = (r) => !!r.pr_state, wasPosted = (f) => f.outcome === 'posted', inc = (f) => wasPosted(f) || !!f.selected;
+const ALREADY = 'x', settledView = true, id = 'f1', moreBtn = () => '';
+` + uiLines(t, js, "  const onPR = (f) =>", "  const onPR = (f) =>") +
+		uiLines(t, js, "    const leftOut = (f) =>", "'Not posted: only verified findings are posted');") +
+		"const step = (r, f) => `" + line[i:j+1] + "`;\nconst card = (r, f) => {\n" +
+		uiLines(t, js, "    const incCtl = ", "Add to summary'}</label>`;") + `  return incCtl; };
+const ok = (c, m) => { if (!c) { console.log(m); process.exit(1); } };
+const on = { status: 'verified', in_diff: true, outcome: 'posted' }, off = { status: 'verified', in_diff: true, selected: true };
+for (const r of [{ pr_state: 'closed' }, {}]) {
+  ok(step(r, on) === 'On the pull request already: an earlier review posted this', 'step: ' + step(r, on));
+  ok(card(r, on).includes('>On the pull request<'), 'card: ' + card(r, on));
+}
+ok(step({ pr_state: 'closed' }, off) === 'Not posted: the pull request was closed' && step({}, off) === 'prism is posting this', 'not on it: ' + step({}, off));
+ok(card({ submitted: {} }, on).includes('>Posted<'), 'posted by this review: ' + card({ submitted: {} }, on));
+`
+	runNode(t, script)
+}
+
+// A page left open on a paused review looks again until prism continues it, then draws it once; it stops when the
+// page is left.
+func TestUIPausedReviewIsFollowed(t *testing.T) {
+	js := readUI(t, "app.js")
+	script := `
+let NAV = 1, drawn = 0, sums = 0, tick, cleared = 0, now = { recovery: { state: 'paused', until: 'a' } };
+const enc = encodeURIComponent, document = { hidden: false }, pane = { isConnected: true };
+const setInterval = (f) => { tick = f; return 1; }, clearInterval = () => { cleared++; };
+const api = async () => now, refreshSummary = () => { sums++; };
+` + uiLines(t, js, "function followPaused(", "const FOLLOW_MS = 5000;") + `
+const ok = (c, m) => { if (!c) { console.log(m); process.exit(1); } };
+(async () => {
+  const r = { id: 'r1', recovery: { state: 'paused', until: 'a' } };
+  followPaused(pane, r, () => { drawn++; });
+  await tick();
+  ok(!drawn && !cleared, 'drawn again while still paused');
+  now = { resumed_by: 'r2' };
+  await tick();
+  ok(drawn === 1 && sums === 1 && cleared === 1, 'not drawn once when it continued');
+  followPaused(pane, r, () => { drawn++; });
+  NAV++;
+  await tick();
+  ok(drawn === 1 && cleared === 2, 'still looking after the page was left');
+})();
+`
+	runNode(t, script)
+	if !strings.Contains(js, "if (rc && !r.resumed_by) followPaused(pane, r, () => reloadReview(r, curTab));") {
+		t.Error("the paused view doesn't follow the review")
+	}
+}
+
+// A review that carried on in another one says so, and never that it failed or to run it again; a failed one still does.
+func TestUIContinuedReviewIsNotFailed(t *testing.T) {
+	js := readUI(t, "app.js")
+	script := `
+const esc = (s) => String(s), enc = esc, cap = esc, num = esc, untilHTML = esc, STOPPED_BY_YOU = 'x', rerun = null, curTab = 'findings';
+const recoveryLine = (rc) => 'Paused: ' + rc.message, banner = (k, h) => '[' + k + ']' + h, followed = [];
+const followPaused = (p, r) => followed.push(r.id), reloadReview = () => {}, $ = (s) => (s === '#resume' ? null : { addEventListener() {} });
+const draw = (r) => { const rid = r.id;
+` + uiLines(t, js, "  const failedView = (pane) => {", "\n  };") + `
+  const pane = {}; failedView(pane); return pane.innerHTML; };
+const ok = (c, m) => { if (!c) { console.log(m); process.exit(1); } };
+const limit = 'Claude usage limit reached: 5-hour limit';
+for (const recovery of [undefined, { state: 'paused', message: 'limit' }]) {
+  const h = draw({ id: 'a', error: limit, resumed_by: 'b', recovery });
+  ok(h.includes('[info]<b>Continued in another review') && h.includes('#/reviews/b'), 'not said to have continued: ' + h);
+  ok(!/Review failed|Run the review again|Paused|id="resume"/.test(h), 'still says it failed: ' + h);
+}
+ok(draw({ id: 'c', error: limit }).includes('Review failed'), 'a failed review');
+ok(!followed.length, 'followed for nothing');
+ok(draw({ id: 'd', error: limit, recovery: { state: 'paused', message: 'limit' } }).includes('Paused') && followed.join() === 'd', 'a paused review');
 `
 	runNode(t, script)
 }

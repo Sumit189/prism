@@ -163,7 +163,9 @@ var postedOnPR = func(owner, name string, num int) (lines map[string]bool, summa
 // review doesn't finish.
 func autoPost(r *Review) {
 	// the summary comment is drawn last, on every path, once the post settled and the PR's lock is released: one
-	// write with the final state, not one at the review's end and another after the post (stickyDone isn't a doneHook)
+	// write with the final state, not one at the review's end and another after the post (stickyDone isn't a doneHook).
+	// It is due from here on: a stop anywhere before it still brings the comment up to date at the next start
+	stickyDue(r)
 	defer stickyDone(r)
 	r.mu.Lock()
 	ended, replay := r.Status != "done" && r.Status != "running", r.Replay

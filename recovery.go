@@ -25,7 +25,8 @@ package main
 //   - the outbox: before prism posts a review on GitHub it records the intent (the post row), and the post carries
 //     prism's review marker; a retry or a restart reads the markers on the pull request first, so a review, comment or
 //     summary is never posted twice. A same-change suggestion carries its own marker and is checked the same way
-//     (commentLanded).
+//     (commentLanded). A person's press is recorded too ("press" work), only to be recorded as posted if it landed.
+//     The work ends after the review is stored as posted, never before: a stop in between is reconciled at start.
 //   - conversations: prism's replies in its comments' threads (reply.go) are work too: a failure or a pause waits for
 //     the policy instead of being dropped.
 //   - webhooks: each delivery is stored when it arrives (a redelivery's id is already there: ignored), processed,
@@ -913,7 +914,7 @@ func failedLately(kind, target string) bool {
 // workLink is where a person sees the work in prism.
 func workLink(w Work) string {
 	switch w.Kind {
-	case "review", "post", "sticky":
+	case "review", "post", "press", "sticky":
 		return "#/reviews/" + w.Target
 	case "thread": // "<review> <fingerprint> <kind>"
 		id, _, _ := strings.Cut(w.Target, " ")
@@ -944,6 +945,7 @@ func workLink(w Work) string {
 // that work records its own end.
 var workers = map[string]func(Work) error{
 	"review":    retryReview,
+	"press":     retryPress, // a person's post cut off by a stop: recorded if it landed, never posted for them
 	"post":      retryPost,
 	"webhook":   retryWebhook,
 	"job":       retryJob,
@@ -992,7 +994,7 @@ func recoveryTick(now time.Time) int {
 	var due []Work
 	err := dbRows(`SELECT `+workCols+` FROM work
 		WHERE (status IN ('paused', 'retrying', 'needs_attention') AND next_at <= $1) OR (status = 'paused' AND reason = 'budget' AND $2)
-		ORDER BY CASE kind WHEN 'review' THEN 0 WHEN 'post' THEN 1 WHEN 'webhook' THEN 2 ELSE 3 END, created_at, id`,
+		ORDER BY CASE kind WHEN 'review' THEN 0 WHEN 'press' THEN 1 WHEN 'post' THEN 2 WHEN 'webhook' THEN 3 ELSE 4 END, created_at, id`,
 		[]any{now, overBudget() == ""}, func(r pgx.Rows) error {
 			w, err := scanWork(r)
 			due = append(due, w)
@@ -1305,7 +1307,7 @@ func recoverReviews() {
 		if r == nil {
 			continue
 		}
-		outbox := false
+		outbox, held := false, false
 		if w, ok := getWork(workID("post", id)); ok && w.Status != "done" {
 			outbox = true
 		}
@@ -1319,9 +1321,15 @@ func recoverReviews() {
 		case outbox: // its post was under way: the outbox finishes it (recoverWork)
 		default:
 			r.Manual, r.Deferred = true, false
+			held = true
 		}
 		r.mu.Unlock()
 		r.save()
+		if held { // the stop came before autoPost: its summary comment still says "Reviewing"
+			if w, ok := getWork(workID("sticky", id)); !ok || w.Status == "done" {
+				stickyDue(r)
+			}
+		}
 		// what a cut-off review left in its scratch folder (a checkpoint whose database write the stop cut short)
 		// goes to the database now: the resume reads it from there, and a lost disk later costs nothing
 		r.persistArtifacts()
@@ -1430,6 +1438,69 @@ func postBegin(r *Review, in postIntent) {
 	workSet("post", id, title, "running", in)
 }
 
+// pressIntent is what a person's press ("press" work: Post review, Post comment) is about to post, recorded before
+// it calls GitHub: Bodies by finding id, as they pressed it. More: a post after the review was posted (postMore).
+type pressIntent struct {
+	Event  string            `json:"event,omitempty"`
+	Bodies map[string]string `json:"bodies"`
+	More   bool              `json:"more,omitempty"`
+}
+
+func pressBegin(r *Review, in pressIntent) {
+	r.mu.Lock()
+	id, title := r.ID, reviewTitle(r)
+	r.mu.Unlock()
+	workSet("press", id, title, "running", in)
+}
+
+// pressInDoubt: a post of r, a person's or prism's, was cut off or failed in a way that may have left it on the pull
+// request, and nobody has looked there since.
+func pressInDoubt(r *Review) bool {
+	r.mu.Lock()
+	doubt := postInDoubt(r)
+	r.mu.Unlock()
+	w, ok := getWork(workID("press", r.ID))
+	return doubt || (ok && w.Status != "done")
+}
+
+// retryPress ends a person's press that a stop cut off: what landed on the pull request is recorded as posted, as they
+// posted it. What didn't is theirs to press again: prism never posts it for them.
+func retryPress(w Work) error {
+	var in pressIntent
+	if err := json.Unmarshal(w.body, &in); err != nil {
+		return fmt.Errorf("the kept post can't be read: %w", err)
+	}
+	r, err := getReviewErr(w.Target)
+	if err != nil || r == nil {
+		return err
+	}
+	r.mu.Lock()
+	owner, name, num := r.PR.Owner, r.PR.Repo, r.PR.Number
+	r.mu.Unlock()
+	defer lockPRPosts(owner, name, num)()
+	r.mu.Lock()
+	posted := r.Submitted != nil
+	for _, f := range r.Findings {
+		if postedOutcome(f.Outcome) { // recorded before the stop
+			delete(in.Bodies, f.ID)
+		}
+	}
+	r.mu.Unlock()
+	if posted != in.More || (in.More && len(in.Bodies) == 0) {
+		return nil
+	}
+	on, said, err := postedOnPR(owner, name, num)
+	if err != nil {
+		return err
+	}
+	if in.More {
+		moreLanded(r, in.Bodies, on, said)
+	} else {
+		postLanded(r, on, said, in.Event, in.Bodies, false)
+	}
+	return nil
+}
+
 // postLanded: the pull request already carries this review (a post whose answer, or whose record, was lost). It is
 // recorded as posted instead of being posted again: its findings on the pull request (on, by fingerprint) are labelled
 // posted, so the watcher follows their threads; a "nothing new" note settles it as one, so the next push edits it.
@@ -1483,6 +1554,7 @@ func postLanded(r *Review, on map[string]bool, said map[string]string, event str
 	}
 	r.save()
 	workDone("post", r.ID)
+	workDone("press", r.ID) // a person's press a stop cut off: this is what became of it
 	r.emit(Event{Message: "Already on the pull request: a post prism made before was found there"})
 	return true
 }
@@ -1569,12 +1641,45 @@ func retryPost(w Work) error {
 		posted := r.Submitted != nil
 		r.mu.Unlock()
 		if !posted {
-			autoPost(r)
+			landed, err := recordLanded(r)
+			if err != nil && postEnded(r, err) { // couldn't read the pull request: later, as autoPost
+				r.save()
+				return errLater
+			}
+			if !landed {
+				autoPost(r)
+			}
 		}
 	}
 	// autoPost recorded its end; one that decided not to post leaves nothing to do
 	dbExec(`UPDATE work SET status = 'done', updated_at = now() WHERE id = $1 AND status = 'running'`, w.ID)
 	return errLater
+}
+
+// recordLanded records r as posted when the pull request carries it already. A retry asks before autoPost, which may
+// decide not to post it any more (a newer review of the pull request, posting held since) without looking there.
+func recordLanded(r *Review) (bool, error) {
+	r.mu.Lock()
+	owner, name, num := r.PR.Owner, r.PR.Repo, r.PR.Number
+	r.mu.Unlock()
+	landed, err := func() (bool, error) {
+		defer lockPRPosts(owner, name, num)()
+		r.mu.Lock()
+		posted := r.Submitted != nil
+		r.mu.Unlock()
+		if posted { // by a person, while this waited for the lock
+			return false, nil
+		}
+		on, said, err := postedOnPR(owner, name, num)
+		return err == nil && postLanded(r, on, said, "", nil, true), err
+	}()
+	if landed { // as autoPost ends: the older reviews that waited for it, then the summary comment
+		for _, w := range otherReviews(r).waiting {
+			settle(w, "a newer review of this pull request posts instead", "")
+		}
+		stickyDone(r)
+	}
+	return landed, err
 }
 
 // ---- webhooks ----
@@ -2046,6 +2151,8 @@ func recoverAtStart() {
 			r.mu.Lock()
 			if r.Submitted == nil {
 				r.Recovery = &Recovery{State: w.Status, Reason: w.Reason, Message: w.Message, Fix: w.Fix, Attempts: w.Attempts}
+			} else { // posted and stored as posted: the stop only came before the work's end was written
+				workDone("post", r.ID)
 			}
 			r.mu.Unlock()
 			r.save()

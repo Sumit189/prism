@@ -37,17 +37,34 @@ func stickyStart(r *Review) {
 	}
 }
 
+// stickyDue records that r's summary comment is still to be written ("queued": it only waits), for a stop before
+// stickyDone writes it.
+func stickyDue(r *Review) {
+	if wantsSticky(r) && !stickySuperseded(r) {
+		workSet("sticky", r.ID, stickyTitle(r), "queued", nil)
+	}
+}
+
+func stickyTitle(r *Review) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return "Update the summary comment on " + reviewTitle(r)
+}
+
 // stickyDone writes the summary comment's last state as "sticky" work (recovery.go): marked running before the
 // edit, so a stop in the middle is due again at start, and a failed edit is retried by the policy, rather than the
 // comment saying "Reviewing" for good.
 func stickyDone(r *Review) {
-	if wantsSticky(r) && !stickySuperseded(r) {
-		r.mu.Lock()
-		id, title := r.ID, "Update the summary comment on "+reviewTitle(r)
-		r.mu.Unlock()
-		workSet("sticky", id, title, "running", nil)
-		workEnded("sticky", id, title, postSticky(r))
+	if !wantsSticky(r) {
+		return
 	}
+	if stickySuperseded(r) { // maybe since stickyDue: another review's to write now
+		workDone("sticky", r.ID)
+		return
+	}
+	title := stickyTitle(r)
+	workSet("sticky", r.ID, title, "running", nil)
+	workEnded("sticky", r.ID, title, postSticky(r))
 }
 
 // retrySticky writes a review's summary comment again from its state now (recovery.go's workers).
@@ -333,7 +350,7 @@ func renderSticky(r *Review, now time.Time) string {
 		fmt.Fprintf(&b, "⚠️ %s\n", publicError(r.Error, r.Stopped))
 	default:
 		v, u, rf := r.Stats.Verified, r.Stats.Uncertain, r.Stats.Refuted
-		fmt.Fprintf(&b, "**Risk: %s** · %d verified · %d %s a human · %d refuted by the verifier", orDash(riskWord[r.Risk]), v, u, map[bool]string{true: "needs", false: "need"}[u == 1], rf)
+		fmt.Fprintf(&b, "**Risk: %s**%s · %d verified · %d %s a human · %d refuted by the verifier", orDash(riskWord[r.Risk]), map[bool]string{true: " at review time"}[r.RiskBeforeEdit], v, u, map[bool]string{true: "needs", false: "need"}[u == 1], rf)
 		if head != "" {
 			fmt.Fprintf(&b, " · at `%s`", head)
 		}

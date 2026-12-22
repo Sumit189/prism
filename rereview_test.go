@@ -816,3 +816,21 @@ func TestRefutedStaleNumbering(t *testing.T) {
 		t.Fatalf("previous text: %q", got)
 	}
 }
+
+// A finding a description edit refuted is carried into the next review, but the risk that review judges read the new
+// text: only a risk taken from the base is still from before the edit.
+func TestRereviewRiskAfterDescriptionEdit(t *testing.T) {
+	base := &Review{Risk: "medium", RiskBeforeEdit: true, Findings: []*Finding{{ID: "f1", Status: "refuted"}}}
+	cp := &contPlan{mode: modeCarry, snap: base}
+	for _, c := range []struct {
+		risk string
+		ran  bool
+		want bool
+	}{{"high", true, false}, {"medium", true, false}, {"low", true, true}, {"", false, true}} {
+		r := &Review{}
+		r.overviewLocked(rawReview{Risk: c.risk}, c.ran, cp, nil, nil)
+		if r.RiskBeforeEdit != c.want {
+			t.Errorf("risk %q (ran %v): before the edit %v, want %v", c.risk, c.ran, r.RiskBeforeEdit, c.want)
+		}
+	}
+}

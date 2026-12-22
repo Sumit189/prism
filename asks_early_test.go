@@ -56,6 +56,11 @@ func newEarly(t *testing.T) *earlyEnv {
 		e.gh.mu.Lock()
 		defer e.gh.mu.Unlock()
 		th := ghThread{ID: "TA", IsResolved: e.isRes}
+		if e.isRes { // by prism
+			th.ResolvedBy = &struct {
+				Login string `json:"login"`
+			}{"prism-bot"}
+		}
 		first := ghThreadComment{DatabaseID: topA, URL: "https://github.com/acme/api/pull/7#discussion_r100", Body: "A finding.\n\n<!-- prism:fp=" + fpA + " sev=low cat=bug conf=0.90 -->"}
 		first.Author.Login = "prism-bot"
 		th.Comments.Nodes = []ghThreadComment{first}
@@ -198,12 +203,14 @@ func TestEarlyAskSurvivesRestart(t *testing.T) {
 		name  string
 		stop  func(e *earlyEnv, a *lessonAsk)
 		posts int
+		isRes bool // the thread was still resolved by prism at the restart
 	}{
 		{"posted, the question's row not written", func(e *earlyEnv, a *lessonAsk) {
 			a.State, a.CommentID, a.URL, a.Events = askPosting, 0, "", nil
 			saveAsk(a)
-		}, 1},
-		{"posted, the conversation not saved", func(e *earlyEnv, a *lessonAsk) {}, 1},
+		}, 1, false},
+		{"posted, the conversation not saved", func(e *earlyEnv, a *lessonAsk) {}, 1, false},
+		{"posted and resolved, the conversation not saved", func(e *earlyEnv, a *lessonAsk) {}, 1, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEarly(t)
@@ -213,7 +220,7 @@ func TestEarlyAskSurvivesRestart(t *testing.T) {
 			e.rv.mu.Lock()
 			e.rv.Findings[0].Talk = nil
 			e.rv.mu.Unlock()
-			e.isRes = false
+			e.isRes = c.isRes
 			if err := e.job(); err != nil {
 				t.Fatal(err)
 			}
@@ -1098,6 +1105,133 @@ func TestEarlyLateNo(t *testing.T) {
 		e.merge("main")
 		if e.one().State != askConfirmed {
 			t.Fatalf("the yes was lost with the comment: %+v", e.one())
+		}
+	})
+}
+
+// 2. A 👍 or 👎 taken back before the merge stops counting, whichever read finds it: the votes left decide. Swapping
+// one's own vote is a change of mind, not two people disagreeing.
+func TestEarlyReactionTakenBack(t *testing.T) {
+	type step func(e *earlyEnv, q int64)
+	react := func(login, c string) step { return func(e *earlyEnv, q int64) { e.gh.react(q, login, c) } }
+	unreact := func(login, c string) step { return func(e *earlyEnv, q int64) { e.gh.unreact(q, login, c) } }
+	for _, c := range []struct {
+		name          string
+		first, then   []step
+		before, after string // the state after first, and after then
+		by            string // who decided it then
+		merged        string // the state once it merged
+	}{
+		{"a yes", []step{react("dev", "+1")}, []step{unreact("dev", "+1")}, askWaiting, askAsking, "", askAsking},
+		{"one yes of two", []step{react("dev", "+1"), react("maint", "+1")}, []step{unreact("dev", "+1")}, askWaiting, askWaiting, "maint", askConfirmed},
+		{"a yes swapped for a no", []step{react("dev", "+1")}, []step{unreact("dev", "+1"), react("dev", "-1")}, askWaiting, askRejected, "dev", askRejected},
+		{"a no added to one's own yes", []step{react("dev", "+1")}, []step{react("dev", "-1")}, askWaiting, askRejected, "dev", askRejected},
+		{"a no", []step{react("dev", "-1")}, []step{unreact("dev", "-1")}, askRejected, askAsking, "", askAsking},
+		{"a no swapped for a yes", []step{react("dev", "-1")}, []step{unreact("dev", "-1"), react("dev", "+1")}, askRejected, askWaiting, "dev", askConfirmed},
+		{"the no of a disagreement", []step{react("dev", "+1"), react("maint", "-1")}, []step{unreact("maint", "-1")}, askAdmin, askWaiting, "dev", askConfirmed},
+		{"a yes someone else objects to", []step{react("dev", "+1")}, []step{unreact("dev", "+1"), react("maint", "-1")}, askWaiting, askRejected, "maint", askRejected},
+	} {
+		for _, pass := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, a pass before the merge %v", c.name, pass), func(t *testing.T) {
+				e := newEarly(t)
+				a := e.ask()
+				for _, s := range c.first {
+					s(e, a.CommentID)
+				}
+				askPass()
+				if got := e.one(); got.State != c.before {
+					t.Fatalf("first: %+v", got)
+				}
+				posts := len(e.gh.posted())
+				for _, s := range c.then {
+					s(e, a.CommentID)
+				}
+				if pass {
+					askPass()
+					got := e.one()
+					if got.State != c.after || got.DecidedBy != c.by {
+						t.Fatalf("then: %s by %q, want %s by %q: %+v", got.State, got.DecidedBy, c.after, c.by, got)
+					}
+					if s, _ := heldStatus(t, a.HeldID); (s == "dropped") != (c.after == askRejected) {
+						t.Errorf("the held lesson: %s", s)
+					}
+					if c.after == askAsking {
+						wantIn(t, "the comment", e.gh.body(a.CommentID), "👍 yes · 👎 no")
+						if e.learned() != "asked" {
+							t.Errorf("the conversation says %s", e.learned())
+						}
+					}
+				}
+				e.merge("main")
+				got := e.one()
+				if got.State != c.merged || got.DecidedBy != c.by || (rulesOf("acme", "api") != "") != (c.merged == askConfirmed) {
+					t.Fatalf("merged: %s by %q, rules %q", got.State, got.DecidedBy, rulesOf("acme", "api"))
+				}
+				if n := len(e.gh.posted()); n != posts {
+					t.Errorf("said an admin will settle it: %v", e.gh.posted())
+				}
+			})
+		}
+	}
+}
+
+// 2. Only GitHub's whole list says a vote was taken back: not a read that failed, one that found nothing new (304), the
+// comment gone, a list cut at a page, nor the same list read again after a restart.
+func TestEarlyVoteOutlivesReads(t *testing.T) {
+	for _, vote := range []struct{ content, state string }{{"+1", askWaiting}, {"-1", askRejected}} {
+		t.Run(vote.content, func(t *testing.T) {
+			e := newEarly(t)
+			a := e.ask()
+			e.gh.react(a.CommentID, "dev", vote.content)
+			askPass()
+			stands := func(what string) {
+				t.Helper()
+				askPolled.reset()
+				readReactions("acme", "api", 7)
+				if got := e.one(); got.State != vote.state || got.DecidedBy != "dev" {
+					t.Fatalf("%s: %+v", what, got)
+				}
+			}
+			n := e.gh.notMod
+			stands("nothing new")
+			if e.gh.notMod == n {
+				t.Fatal("not a 304")
+			}
+			for _, st := range []int{500, 502, 403, 429} {
+				e.gh.reactErr = st
+				stands(fmt.Sprint(st))
+				resetRate()
+			}
+			e.gh.reactErr = 0
+			e.gh.noComment = true
+			stands("the comment gone")
+			e.gh.noComment = false
+			etags.reset()
+			stands("a restart")
+			page := make([]askGHReaction, 100)
+			for i := range page {
+				page[i] = askGHReaction{ID: int64(i), Content: "heart", User: ghHookUser{Login: fmt.Sprint("u", i), Type: "User"}}
+			}
+			recordReactions("acme", "api", 7, a.CommentID, page)
+			stands("a page of a longer list")
+		})
+	}
+	t.Run("GitHub down at the merge", func(t *testing.T) {
+		e := newEarly(t)
+		a := e.ask()
+		e.gh.react(a.CommentID, "dev", "-1")
+		askPass()
+		e.gh.unreact(a.CommentID, "dev", "-1")
+		e.gh.react(a.CommentID, "dev", "+1")
+		e.gh.reactErr = 502
+		e.merge("main")
+		if got := e.one(); got.State != askRejected || got.MergedAt != "" {
+			t.Fatalf("settled without a last look: %+v", got)
+		}
+		e.gh.reactErr = 0
+		askPass()
+		if got := e.one(); got.State != askConfirmed || !strings.Contains(rulesOf("acme", "api"), "parseMoney()") {
+			t.Fatalf("the pass didn't finish it: %+v", got)
 		}
 	})
 }

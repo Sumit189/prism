@@ -342,6 +342,7 @@ func prDescRecheck(pw prDescWork) error {
 				}
 				rv.Stats.Refuted++
 				x.Status, x.VerifierReason = "refuted", note
+				rv.RiskBeforeEdit = true // the page and the summary comment say so next to the risk
 				changed = true
 			case "confirmed", "uncertain":
 				x.VerifierReason = note

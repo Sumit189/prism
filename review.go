@@ -245,6 +245,8 @@ type Review struct {
 	// HeadsUps: code in another repository that reads what this PR changed, with no break shown ("may affect"): not
 	// findings, listed under Other repositories (xrepo.go)
 	HeadsUps []HeadsUp `json:"heads_ups,omitempty"`
+	// RiskBeforeEdit: Risk was judged before a description edit refuted one of the findings (hook_prdesc.go).
+	RiskBeforeEdit bool `json:"risk_before_edit,omitempty"`
 	// Trigger says who started a review that ran without a person in the app (webhook, Action, Slack, PR comment).
 	Trigger *Trigger `json:"trigger,omitempty"`
 	Sticky  string   `json:"sticky,omitempty"` // the summary comment's URL, once posted
@@ -1658,6 +1660,9 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	all := mergeAdvisoryFindings(append(findings, carried...), advFindings, adv.ran(), &stats)
 	r.Findings, r.Stats, r.HeadsUps = all, stats, heads
 	r.mu.Unlock()
+	if r.pin == "" {
+		keepRemoved(r)
+	}
 	r.save()
 
 	verify, verdicts := r.carryVerdicts(verify, prevRv, prevVerdicts, focusFiles, env)
@@ -1702,7 +1707,7 @@ func (r *Review) review(ctx context.Context, in prInput) error {
 	anchorInDiff(r.Findings, env.Diff)
 	finalize(r.Findings, &r.Stats, priors)
 	for _, f := range r.Findings {
-		if f.CarriedFrom != "" && in.PostedFPs[f.Fingerprint] { // its comment is on the PR already
+		if f.Removed != nil || (f.CarriedFrom != "" && in.PostedFPs[f.Fingerprint]) { // its comment was deleted there, or is on the PR already
 			f.Selected = false
 		}
 	}

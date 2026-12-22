@@ -145,7 +145,11 @@ func TestPerfWatchAndPollTargetsIndexed(t *testing.T) {
 	mk("w3", 3, "running", false)
 	var w []watchTarget
 	var p []prPollTarget
-	plans := plansOf(t, func() { w, p = watchTargets(), prPollTargets() })
+	// On three rows the planner's choice is a toss-up: give it a table where the partial indexes clearly win.
+	plans := plansOf(t, func() { w, p = watchTargets(), prPollTargets() },
+		`INSERT INTO reviews (id, repo, number, status, created_at, replay, card, doc)
+			SELECT 'fill' || g, 'acme/api', g, 'done', now(), true, '{}', '{}' FROM generate_series(1, 3000) g`,
+		"ANALYZE reviews")
 	if len(w) != 1 || w[0].Num != 1 || w[0].Owner != "Acme" {
 		t.Fatalf("watch targets: %+v", w)
 	}

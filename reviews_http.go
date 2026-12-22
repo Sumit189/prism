@@ -216,7 +216,7 @@ func reviewRoutes(api registrar) {
 		defer lockPRPosts(rv.PR.Owner, rv.PR.Repo, rv.PR.Number)()
 		url, err := submitReview(rv, in.Event, in.Body, bodies, false)
 		if err != nil {
-			return nil, err
+			return nil, postErr("couldn't post the review", err)
 		}
 		noteAudit(r, "", "github", url, "findings", slices.Sorted(maps.Keys(bodies))) // what this person posted as prism (bodies: what was posted), and where
 		return map[string]string{"url": url}, nil
@@ -253,7 +253,7 @@ func reviewRoutes(api registrar) {
 		noteAudit(r, "", "pr", fmt.Sprintf("%s/%s#%d", rv.PR.Owner, rv.PR.Repo, rv.PR.Number), "comments", len(bodies))
 		url, n, err := postMore(rv, bodies)
 		if err != nil {
-			return nil, err
+			return nil, postErr("couldn't post the comments", err)
 		}
 		noteAudit(r, "", "github", url, "findings", slices.Sorted(maps.Keys(bodies))) // what this person posted as prism (bodies: what was posted), and where
 		return map[string]any{"url": url, "posted": n}, nil

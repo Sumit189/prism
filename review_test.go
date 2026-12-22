@@ -341,7 +341,8 @@ func TestIncrementalSamePatchCopiesWithoutClaude(t *testing.T) {
 	f := &Finding{ID: "f1", Path: "lib/a.js", Line: 15, Severity: "medium", Category: "bug", Title: "Changed line is wrong", Body: "b", Status: "verified",
 		InDiff: true, Selected: true, Confidence: 0.9, Fingerprint: fingerprint("lib/a.js", "Changed line is wrong"),
 		Evidence: []Evidence{{Path: "lib/a.js", Line: 15, Code: "line 15 changed"}}}
-	prevReview(t, "o-r-1-prev", head1, diff1, f).Explainer = &Explainer{Sequence: "sequenceDiagram\n  A->>B: call"}
+	prev := prevReview(t, "o-r-1-prev", head1, diff1, f)
+	prev.Explainer, prev.RiskBeforeEdit = &Explainer{Sequence: "sequenceDiagram\n  A->>B: call"}, true
 
 	// the base moves: three lines inserted at the top of the same file, then the PR is rebased onto it
 	mustGit(t, tree, "checkout", "-q", "-b", "newbase", mb)
@@ -367,6 +368,9 @@ func TestIncrementalSamePatchCopiesWithoutClaude(t *testing.T) {
 	}
 	if g := r.Findings[0]; g.Line != 18 || g.Evidence[0].Line != 18 || !g.InDiff || !g.Selected || g == f {
 		t.Errorf("copied finding not re-anchored: %+v", g)
+	}
+	if !r.RiskBeforeEdit {
+		t.Error("the copied risk was judged before the description edit too")
 	}
 	if f.Line != 15 {
 		t.Error("the previous review must not change")

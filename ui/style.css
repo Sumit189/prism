@@ -496,6 +496,7 @@ p.dlg-x.muted { font-size: calc(13px * var(--fs)); margin-top: calc(-1 * var(--s
 .tri-edit { display: flex; flex-direction: column; gap: var(--s2); border-top: 1px solid var(--line); padding-top: var(--s3); }
 .tri-edit .row { display: flex; gap: var(--s3); align-items: center; }
 .tri-acts { position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; margin: var(--s1) calc(-1 * var(--s5)) 0; padding: var(--s3) var(--s5); background: var(--bg); border-top: 1px solid var(--line); border-radius: 0 0 var(--r2) var(--r2); }
+.tri-acts:not(:has(> :not([hidden]))) { display: none; } /* nothing to press */
 .tri-acts .tri-keys { margin-left: auto; display: flex; align-items: center; gap: var(--s1); font-size: calc(13px * var(--fs)); }
 .tri-acts .tri-keys kbd + kbd { margin-left: 0; }
 .tri-acts .btn { height: 36px; padding: 0 var(--s4); }
@@ -746,6 +747,11 @@ span.cmt-inc { color: var(--fg-muted); cursor: default; }
   .ov { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .ex-stage { grid-template-columns: minmax(0, 1fr); }
   .insp { border-left: 0; border-top: 1px solid var(--line); height: auto; max-height: 50vh; }
+}
+@container (max-width: 860px) { /* the Repositories table: every column stays, the post rate without its bar */
+  .repo-t th { white-space: normal; }
+  .repo-t .rate .bar { display: none; }
+  .repo-t [data-rate] .skel { max-width: 48px; }
 }
 @container (max-width: 860px) {
   .files { grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
@@ -1943,6 +1949,7 @@ select[aria-busy="true"] { pointer-events: none; background-image: url("data:ima
 #rv-fol:empty { display: none; }
 
 /* what a pull request taught (hook_learned.go): review page panel, the held lessons' banner, the Learnings page */
+#rv-learned { scroll-margin-top: calc(var(--top) + var(--s4)); } /* a learned link scrolls here, under the sticky top bar */
 #rv-learned:empty { display: none; }
 .lrn h3 { margin: 0 0 var(--s2); }
 .lrn-l { list-style: none; padding: 0; margin: .4em 0; display: grid; gap: var(--s3); }

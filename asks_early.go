@@ -59,7 +59,57 @@ const askTakesAnswers = `(state = 'asking' OR (state = 'waiting' AND body->>'out
 // takesAnswers: an answer on GitHub can still change what becomes of it.
 func (a *lessonAsk) takesAnswers() bool { return a.State == askAsking || a.votedYes() }
 
-// undecide takes a confirmation that waits for the merge back to a question.
+// mayReopen: people dropped it, or disagreed, with a reaction that counted, and its pull request hasn't merged:
+// nothing but that reaction being taken back changes it (recordReactions).
+func (a *lessonAsk) mayReopen() bool {
+	return a.waitsMerge() && (a.State == askRejected && a.Outcome == "rejected" || a.State == askAdmin && a.Outcome == "conflict") &&
+		slices.ContainsFunc(a.Events, func(e askEvent) bool { return e.Kind == "reaction" && e.Eligible })
+}
+
+// askMayReopen is mayReopen in SQL, and askReadsReactions the asks whose reactions are read.
+const (
+	askMayReopen = `(` + askBeforeMerge + ` AND (body->>'state' = 'rejected' AND body->>'outcome' = 'rejected' OR body->>'state' = 'admin' AND body->>'outcome' = 'conflict')
+		AND body->'events' @> '[{"kind": "reaction", "eligible": true}]')`
+	askReadsReactions = `(` + askTakesAnswers + ` OR ` + askMayReopen + `)`
+)
+
+// takeBack stops the reactions on comment on that count and are no longer in rs, everything GitHub lists there now,
+// from counting, and says whether there were any. They stay in the history.
+func (a *lessonAsk) takeBack(on int64, rs []askGHReaction) (back bool) {
+	if len(rs) >= 100 { // one page of a longer list: a reaction missing from it may be on the next
+		return false
+	}
+	there := map[string]bool{}
+	for _, r := range rs {
+		there[reactionKey(on, r)] = true
+	}
+	for i := range a.Events {
+		if e := &a.Events[i]; e.Kind == "reaction" && e.On == on && e.Eligible && !there[e.Key] {
+			e.Key = fmt.Sprintf("back:%d:%s", i, e.Key) // reacting again is a new answer
+			e.Eligible, e.Note, back = false, "taken back before the lesson was decided", true
+		}
+	}
+	return back
+}
+
+// reopen takes the ask back to a question, a lesson people dropped held again; false when it was dropped otherwise since.
+func (a *lessonAsk) reopen() bool {
+	if a.State == askRejected {
+		var id int64
+		heldMu.Lock()
+		err := dbScan(`UPDATE held_learning SET status = 'held', note = '', settled_at = NULL WHERE id = $1 AND status = 'dropped' AND note = $2 RETURNING id`,
+			[]any{a.HeldID, a.Note}, &id)
+		heldMu.Unlock()
+		if err != nil {
+			log.Printf("lesson ask %d: holding its lesson again: %v", a.ID, err)
+			return false
+		}
+	}
+	a.undecide()
+	return true
+}
+
+// undecide takes what people decided before the merge back to a question.
 func (a *lessonAsk) undecide() {
 	a.State, a.Outcome, a.DecidedBy, a.Note = askAsking, "", "", ""
 	if a.waitsMerge() {
@@ -468,10 +518,11 @@ func asksFollowPR(o, n string, num int) {
 	if dbScan(`SELECT EXISTS (SELECT 1 FROM lesson_asks WHERE repo = $1 AND number = $2 AND `+askBeforeMerge+`)`, []any{repoKey(o, n), num}, &early); !early {
 		return
 	}
-	// A yes is learned below, for good: a 👎 since the last pass (or since the poll stopped) is read first.
+	// A yes is learned below, for good: a 👎 since the last pass (or since the poll stopped), or a reaction taken back,
+	// is read first.
 	read := true
 	if now := loadPRLearn(o, n, num); now.Settled && now.IntoMain && githubConnected() &&
-		len(loadAsks(`repo = $1 AND number = $2 AND state = 'waiting' AND `+askTakesAnswers+` AND `+askBeforeMerge, repoKey(o, n), num)) > 0 {
+		len(loadAsks(`repo = $1 AND number = $2 AND (state = 'waiting' AND `+askTakesAnswers+` AND `+askBeforeMerge+` OR `+askMayReopen+`)`, repoKey(o, n), num)) > 0 {
 		read = readReactions(o, n, num)
 	}
 	lk := askLock(o, n, num)
@@ -490,7 +541,7 @@ func asksFollowPR(o, n string, num int) {
 		}
 		switch {
 		case merged:
-			if a.votedYes() && !read {
+			if (a.votedYes() || a.mayReopen()) && !read {
 				continue // GitHub couldn't show its reactions now: still waiting, and the pass tries again
 			}
 			now := pollClock().UTC()
@@ -533,7 +584,7 @@ func askStragglers() []askPR {
 	var out []askPR
 	err := dbRows(`SELECT DISTINCT a.body->>'repo', a.number FROM lesson_asks a JOIN pull_requests p ON p.repo = a.repo AND p.number = a.number
 		WHERE `+askBeforeMerge+` AND ((a.state IN ('queued', 'posting', 'asking', 'admin', 'waiting') AND p.settled_at IS NOT NULL)
-		OR (a.body ? 'was' AND (p.settled_at IS NULL OR p.into_main)))`, nil, func(r pgx.Rows) error {
+		OR (p.into_main AND `+askMayReopen+`) OR (a.body ? 'was' AND (p.settled_at IS NULL OR p.into_main)))`, nil, func(r pgx.Rows) error {
 		var repo string
 		var p askPR
 		if err := r.Scan(&repo, &p.num); err != nil {

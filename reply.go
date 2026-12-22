@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -304,6 +305,41 @@ func replyBody(text, fp string) string { return answerText(text) + "\n\n" + repl
 
 func answerText(text string) string { return safeText(clipReply(strings.TrimSpace(text), 1500)) }
 
+// threadAnswer is the answer a conversation job is about to post, kept in its work row before it is: to which reply (On,
+// Edit) and at which head.
+type threadAnswer struct {
+	On      int64  `json:"on,omitempty"`
+	Edit    string `json:"edit,omitempty"`
+	Head    string `json:"head,omitempty"`
+	Verdict string `json:"verdict"`
+	Reply   string `json:"reply"`
+	Lesson  string `json:"lesson,omitempty"`
+}
+
+// landedAnswer is the answer j recorded before posting it, when it is in the thread already: prism's last reply there,
+// to the same reply h (as last edited) and, for a fix job, at the same head.
+func landedAnswer(j threadJob, t ghThread, h *ghThreadComment, head, me string) (was threadAnswer, landed bool) {
+	w, ok := getWork(workID("thread", threadTarget(j)))
+	if !ok || json.Unmarshal(w.body, &was) != nil || was.Reply == "" || (j.Kind == "fix" && was.Head != head) {
+		return was, false
+	}
+	if h == nil {
+		h = &ghThreadComment{}
+	}
+	return was, was.On == h.DatabaseID && was.Edit == h.EditedAt && repeatsLastReply(t, me, was.Reply)
+}
+
+// replyAsk is the question in prism's answer to h (asks_early.go), when that answer is in the thread already.
+func replyAsk(j threadJob, t ghThread, h *ghThreadComment, me string) *lessonAsk {
+	if j.Kind != "reply" || h == nil {
+		return nil
+	}
+	if a := askForReply(j.Owner, j.Name, j.Num, j.FP, h); a != nil && markedIn(t.Comments.Nodes, a.Key, me) != nil {
+		return a
+	}
+	return nil
+}
+
 // runThreadJob does one job, and records how it ended (recovery.go retries a failure by its kind).
 func runThreadJob(j threadJob) error {
 	err := doThreadJob(&j) // it may move j to the thread and head as GitHub has them now
@@ -362,11 +398,23 @@ func doThreadJob(j *threadJob) error {
 	if found { // replies prism answers as mentions (mention.go) aren't this job's: one answer each
 		fresh = threadForReplies(raw, j.Owner, j.Name, me, writers)
 	}
-	if !found || !slices.Contains(threadJobsFor(&fc, fresh, pt.State, pt.HeadSHA, me), j.Kind) {
-		return nil
+	due := func(t ghThread) bool {
+		return found && slices.Contains(threadJobsFor(&fc, t, pt.State, pt.HeadSHA, me), j.Kind)
+	}
+	h := lastHuman(fresh, me)
+	was, landed := landedAnswer(*j, fresh, h, pt.HeadSHA, me)
+	if !due(fresh) {
+		// prism answered and resolved the thread, and stopped before the conversation was saved: this job still ends it
+		open := fresh
+		open.IsResolved = false
+		if !found || !resolvedByPrism(fresh, &fc, me) || !due(open) {
+			return nil
+		}
+		if a := replyAsk(*j, raw, h, me); !landed && a == nil {
+			return nil
+		}
 	}
 	j.Thread, j.Head = fresh, pt.HeadSHA
-	h := lastHuman(j.Thread, me)
 	// the reply prism already dealt with was edited: its answer, if it gave one, is edited rather than repeated
 	var answer *ghThreadComment
 	edited := j.Kind == "reply" && h != nil && fc.Talk != nil && replyEditedSince(h, fc.Talk)
@@ -386,8 +434,17 @@ func doThreadJob(j *threadJob) error {
 		ask = askForReply(j.Owner, j.Name, j.Num, j.FP, h)
 	}
 	resumed := ask != nil
+	// a stop after the reply was posted and before the conversation was saved: that reply is in the thread, so the job
+	// ends with the answer it recorded before posting (threadAnswer), without the model and without a second reply
+	said := threadAnswer{Head: j.Head}
+	if h != nil {
+		said.On, said.Edit = h.DatabaseID, h.EditedAt
+	}
+	landed = landed && !resumed
 	if resumed {
 		out.Verdict, out.Reply, out.Lesson = "agree", ask.Answer, ask.Original
+	} else if landed {
+		out.Verdict, out.Reply, out.Lesson = was.Verdict, was.Reply, was.Lesson
 	} else {
 		dir, err := prHead(j.Owner, j.Name, j.Num, j.Head)
 		if err != nil {
@@ -509,10 +566,14 @@ func doThreadJob(j *threadJob) error {
 			}
 		}
 		if !asked {
+			said.Verdict, said.Reply, said.Lesson = out.Verdict, out.Reply, out.Lesson
+			workSet("thread", threadTarget(*j), "", "running", said)
 			if err := replyToThread(j.Owner, j.Name, j.Num, top, replyBody(out.Reply, j.FP)); err != nil {
 				return fmt.Errorf("reply: %w", err)
 			}
 		}
+		tk.Replies++
+	} else if landed {
 		tk.Replies++
 	}
 	if editAnswer {

@@ -6,6 +6,7 @@ package main
 // repos, index, talk).
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
@@ -16,7 +17,9 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -338,11 +341,11 @@ func submitReview(rv *Review, event, body string, bodies map[string]string, auto
 	rv.mu.Lock()
 	if rv.Submitted != nil || rv.posting { // prism posting by itself and a person pressing Post at the same moment
 		rv.mu.Unlock()
-		return "", codeErr{409, "this review is already posted (or being posted) on GitHub"}
+		return "", codeErr{409, "this review is already posted (or being posted)"}
 	}
 	if rv.Status != "done" || rv.Replay { // a running, stopped or failed review, or an eval replay, is never posted
 		rv.mu.Unlock()
-		return "", codeErr{409, "only a finished review can be posted on GitHub"}
+		return "", codeErr{409, "only a finished review can be posted"}
 	}
 	rv.posting = true
 	defer func() { rv.mu.Lock(); rv.posting = false; rv.mu.Unlock() }()
@@ -378,7 +381,9 @@ func submitReview(rv *Review, event, body string, bodies map[string]string, auto
 	// the PR already). A comment another review of this PR put on the same lines is not posted again either (the
 	// caller holds the PR's posting lock, so no other post lands in between).
 	if !auto {
-		if on, said, err := postedOnPR(pr.Owner, pr.Repo, pr.Number); err != nil {
+		if on, said, err := postedOnPR(pr.Owner, pr.Repo, pr.Number); err != nil && pressInDoubt(rv) { // posting could repeat it
+			return "", codeErr{502, "an earlier post of this review may be on the pull request already, and its comments can't be read right now; try again in a moment: " + err.Error()}
+		} else if err != nil {
 			log.Printf("post %s: reading the pull request's comments: %v", rv.ID, err) // posted all the same: a person is there to see it
 		} else if postLanded(rv, on, said, event, bodies, false) {
 			rv.mu.Lock()
@@ -403,17 +408,29 @@ func submitReview(rv *Review, event, body string, bodies map[string]string, auto
 		return "", err
 	}
 	body = withSummaryFooter(body) + "\n" + reviewMarker(rv.ID) // the footer, in the public build (license.go); the outbox's marker (recovery.go)
+	// before GitHub is called, for a stop in between; prism's own is in the outbox already (postBegin)
+	if !auto {
+		pressBegin(rv, pressIntent{Event: event, Bodies: bodies})
+	}
 	url, err := postReview(newGH(), pr, head, event, body, comments)
 	if err != nil {
+		if !auto { // the person is told, and a second press reads the pull request first
+			workDone("press", rv.ID)
+		}
 		return "", err
 	}
 	rv.mu.Lock()
 	rv.Submitted = &Submitted{URL: url, At: time.Now().Format(time.RFC3339), Event: event, Auto: auto}
-	rv.PostError = ""
+	rv.PostError, rv.Recovery = "", nil
 	rv.mu.Unlock()
-	postEnded(rv, nil)                    // a person's post ends prism's failed one too: it leaves Problems
 	recordSubmit(rv, event, bodies, auto) // the review is posted: a label the database refuses is kept and written later
 	rv.save()
+	// last, once the review is stored as posted: a stop before this leaves the work open, and the start reads the
+	// pull request (postLanded) instead of taking the review for one nobody posted
+	postEnded(rv, nil) // a person's post ends prism's failed one too: it leaves Problems
+	if !auto {
+		workDone("press", rv.ID)
+	}
 	return url, nil
 }
 
@@ -478,14 +495,14 @@ func postMore(rv *Review, bodies map[string]string) (string, int, error) {
 		return "", 0, codeErr{409, "this review isn't posted yet: post it first"}
 	case rv.posting:
 		rv.mu.Unlock()
-		return "", 0, codeErr{409, "this review is being posted on GitHub right now"}
+		return "", 0, codeErr{409, "this review is being posted right now"}
 	case rv.Replay:
 		rv.mu.Unlock()
 		return "", 0, codeErr{409, "an evaluation replay is never posted"}
 	}
-	byID, fps := map[string]*Finding{}, map[string]string{}
+	byID := map[string]*Finding{}
 	for _, f := range rv.Findings {
-		byID[f.ID], fps[f.ID] = f, f.Fingerprint
+		byID[f.ID] = f
 	}
 	for id := range bodies {
 		f := byID[id]
@@ -525,7 +542,7 @@ func postMore(rv *Review, bodies map[string]string) (string, int, error) {
 	rv.mu.Lock()
 	if rv.posting || rv.Submitted == nil {
 		rv.mu.Unlock()
-		return "", 0, codeErr{409, "this review is being posted on GitHub right now"}
+		return "", 0, codeErr{409, "this review is being posted right now"}
 	}
 	rv.posting = true
 	head := rv.PR.HeadSHA
@@ -540,28 +557,11 @@ func postMore(rv *Review, bodies map[string]string) (string, int, error) {
 	}
 	on, said, err := postedOnPR(pr.Owner, pr.Repo, pr.Number)
 	if err != nil { // without knowing what is on the PR, posting could repeat it
-		return "", 0, codeErr{502, "couldn't read the pull request's comments from GitHub: " + err.Error()}
+		return "", 0, codeErr{502, "couldn't read the pull request's comments: " + postWhy(err)}
 	}
-	var already []string
-	lost := map[string]string{}
-	for id, text := range bodies {
-		// a finding outside the diff goes into the review's body: if a summary on the PR lists it, that would repeat it
-		if on[fps[id]] || (!byID[id].InDiff && said[fps[id]] != "") {
-			if on[fps[id]] {
-				lost[id] = text
-			}
-			delete(bodies, id)
-			already = append(already, id)
-		}
-	}
-	if len(already) > 0 { // the page stops offering them
-		markOnPR(rv, already)
-		if lostOwnPosts(rv, lost); len(lost) > 0 { // an earlier press of this one landed, its answer lost: posted
-			recordSubmit(rv, "COMMENT", lost, true)
-		}
-		rv.save()
-	}
+	moreLanded(rv, bodies, on, said)
 	if len(bodies) == 0 {
+		workDone("press", rv.ID) // an earlier press a stop cut off, if there was one: recorded now
 		return "", 0, codeErr{409, "nothing to post: these comments are already on the pull request"}
 	}
 	rv.mu.Lock()
@@ -570,8 +570,10 @@ func postMore(rv *Review, bodies map[string]string) (string, int, error) {
 	if err != nil {
 		return "", 0, err
 	}
+	pressBegin(rv, pressIntent{Bodies: bodies, More: true})
 	url, err := postReview(newGH(), pr, head, "COMMENT", body, comments)
 	if err != nil {
+		workDone("press", rv.ID) // the person is told, and a second press reads the pull request first
 		return "", 0, err
 	}
 	rv.mu.Lock()
@@ -581,7 +583,38 @@ func postMore(rv *Review, bodies map[string]string) (string, int, error) {
 	// auto: label only what was posted (the rest were decided, or not, when the review was posted)
 	recordSubmit(rv, "COMMENT", bodies, true)
 	rv.save()
+	workDone("press", rv.ID)
 	return url, len(bodies), nil
+}
+
+// moreLanded takes out of bodies (finding id -> text) what prism's comments on the pull request already carry (on and
+// said: postedOnPR), so the page stops offering it. A comment an earlier press of this review put there, its answer
+// or its record lost, is recorded as posted.
+func moreLanded(rv *Review, bodies map[string]string, on map[string]bool, said map[string]string) {
+	var already []string
+	lost := map[string]string{}
+	rv.mu.Lock()
+	for _, f := range rv.Findings {
+		text, ok := bodies[f.ID]
+		// a finding outside the diff goes into the review's body: if a summary on the PR lists it, that would repeat it
+		if !ok || (!on[f.Fingerprint] && (f.InDiff || said[f.Fingerprint] == "")) {
+			continue
+		}
+		if on[f.Fingerprint] {
+			lost[f.ID] = text
+		}
+		delete(bodies, f.ID)
+		already = append(already, f.ID)
+	}
+	rv.mu.Unlock()
+	if len(already) == 0 {
+		return
+	}
+	markOnPR(rv, already)
+	if lostOwnPosts(rv, lost); len(lost) > 0 { // an earlier press of this one landed, its answer lost: posted
+		recordSubmit(rv, "COMMENT", lost, true)
+	}
+	rv.save()
 }
 
 // postReview is a variable so tests never reach GitHub.
@@ -668,6 +701,43 @@ type codeErr struct {
 }
 
 func (e codeErr) Error() string { return e.msg }
+
+var urlInText = regexp.MustCompile(`(?: at)? ?https?://\S+`)
+
+// postWhy is why a call for a person's post failed, in the words the page shows them: the reason, without GitHub's
+// name or an address prism called. Only for what a person reads: the retries classify the error itself (classifyErr).
+func postWhy(err error) string {
+	if isNoGitHub(err) { // the API answers it with what to do (routes)
+		return err.Error()
+	}
+	why := err.Error()
+	var ae *APIError
+	var ue *url.Error
+	var oe *net.OpError
+	switch {
+	case classifyErr(err).Reason == "github_limit":
+		return "too many requests right now; try again in a few minutes"
+	case errors.As(err, &ae):
+		why = fmt.Sprintf("%s (%d)", cmp.Or(strings.TrimSpace(ae.Msg), http.StatusText(ae.Status), "refused"), ae.Status)
+	case errors.As(err, &ue) && ue.Timeout():
+		return "no answer in time"
+	case errors.As(err, &ue) && errors.As(err, &oe) && oe.Op == "dial":
+		return "no connection could be made"
+	case errors.As(err, &ue):
+		return "the connection dropped before an answer came"
+	}
+	why = urlInText.ReplaceAllString(why, "")
+	return strings.NewReplacer("the GitHub App", "prism's App", "GitHub's answer", "the answer", "GitHub ", "", "GitHub", "").Replace(why)
+}
+
+// postErr is what a posting route answers when a call failed under it: postWhy's reason after what. prism's own
+// refusals (codeErr) are said as they are.
+func postErr(what string, err error) error {
+	if err == nil || errors.As(err, new(codeErr)) {
+		return err
+	}
+	return codeErr{502, what + ": " + postWhy(err)}
+}
 
 func decode(r *http.Request, v any) error {
 	if err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 8<<20)).Decode(v); err != nil {

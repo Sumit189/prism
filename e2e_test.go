@@ -131,6 +131,7 @@ var e2eReal = struct {
 	enqueueMention   func(mentionJob) bool
 	reactEyes        func(string, string, bool, int64)
 	postIssueComment func(string, string, int, string) error
+	readQuestion     func(mentionJob) (string, bool, error)
 	setStatus        func(string, string, string, string, string, string) error
 	postedOnPR       func(string, string, int) (map[string]bool, map[string]string, error)
 	branchGuarded    func(string, string, string) (bool, error)
@@ -147,7 +148,7 @@ var e2eReal = struct {
 	askKick          func(string, string, int)
 	askAsync         func(func())
 	repoVisibility   func(string, string) (string, error)
-}{enqueueThread, enqueueMention, reactEyes, postIssueComment, setStatus, postedOnPR, branchGuarded, fetchPR, fetchPRStates,
+}{enqueueThread, enqueueMention, reactEyes, postIssueComment, readQuestion, setStatus, postedOnPR, branchGuarded, fetchPR, fetchPRStates,
 	prStateRefresh, ghDefaultBranch, ghBranchExists, graphTree, graphOnMerge, dreamTree, graphCheck, remoteHead, askKick, askAsync,
 	repoVisibility}
 
@@ -409,7 +410,7 @@ func (h *e2eHarness) setup(t *testing.T) {
 	enqueueThread, enqueueMention, reactEyes, postIssueComment, setStatus = r.enqueueThread, r.enqueueMention, r.reactEyes, r.postIssueComment, r.setStatus
 	postedOnPR, branchGuarded, fetchPR, fetchPRStates, prStateRefresh = r.postedOnPR, r.branchGuarded, r.fetchPR, r.fetchPRStates, r.prStateRefresh
 	ghDefaultBranch, ghBranchExists, graphTree, graphOnMerge, dreamTree = r.ghDefaultBranch, r.ghBranchExists, r.graphTree, r.graphOnMerge, r.dreamTree
-	graphCheck, remoteHead, askKick, askAsync, repoVisibility = r.graphCheck, r.remoteHead, r.askKick, r.askAsync, r.repoVisibility
+	readQuestion, graphCheck, remoteHead, askKick, askAsync, repoVisibility = r.readQuestion, r.graphCheck, r.remoteHead, r.askKick, r.askAsync, r.repoVisibility
 	appTokenFor = installTokenFor // a real installation token, minted by the stand-in with the App key made below
 	githubConnected = appConnected
 	requireIndex = true

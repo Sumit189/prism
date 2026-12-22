@@ -536,12 +536,12 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 
 -- Background work and its recovery (recovery.go): one row per unit of work, id "kind:target" (review:<id>,
--- post:<review id>, webhook:<delivery id>, job:<job> [<what it worked on>]). status is queued, running, paused,
+-- post:<review id>, press:<review id>, webhook:<delivery id>, job:<job> [<what it worked on>]). status is queued, running, paused,
 -- retrying, needs_attention or done; attempts counts failures in a row, crashes the times prism stopped while it ran;
 -- next_at is when it is tried again (NULL: when a person, or the budget, says so); failing_since starts the 24 hours
 -- after which a transient failure needs attention; class and reason are the last failure's (classifyErr), detail its
 -- text for admins; checkpoint points at what a retry continues from; body is what a retry needs (a webhook
--- delivery until it is processed, a post's intent). Finished rows are pruned after 30 days.
+-- delivery until it is processed, a post's or a press's intent, a thread reply's answer). Finished rows are pruned after 30 days.
 CREATE TABLE IF NOT EXISTS work (
   id            text PRIMARY KEY,
   kind          text NOT NULL,

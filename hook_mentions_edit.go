@@ -15,6 +15,10 @@ package main
 //     on is a new question or review command (once per comment ever, as for a new comment); a review command already
 //     handled is never started again, and taking it out does nothing.
 //   - A deleted question: prism's answer becomes one line, "The question was deleted.".
+//   - A question taken back (deleted, or edited so it no longer asks prism) while prism answers it: no event can stop
+//     the answer, so the answering itself reads the question again (questionTakenBack): before the model runs, before
+//     a change is made and pushed, before the answer is posted and right after. It asks GitHub, not the events, so it
+//     holds without a webhook and after a restart.
 //   - An answer to a lesson ask (asks.go) that changes: before the lesson is decided, prism forgets what it read from
 //     the comment and reads it again; after, the change is recorded on the ask and, if the lesson is a rule and the
 //     comment counted, an admin gets a proposal in the learnings chat. A rule is never changed here.
@@ -24,6 +28,8 @@ package main
 // Edits of prism's answers go through editOwnComment: a failure is work recovery.go retries.
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -145,6 +151,118 @@ func oneLineOf(e *hookEvent, q question, ans int64, text string) (int, string) {
 	return 200, "prism's answer now says: " + text
 }
 
+// ---- a question taken back while it is answered ----
+
+// readQuestion reads a question as it is on GitHub now; gone: it was deleted. A variable so tests never reach GitHub.
+var readQuestion = func(j mentionJob) (body string, gone bool, err error) {
+	path := fmt.Sprintf("repos/%s/%s/issues/comments/%d", j.Owner, j.Name, j.CommentID)
+	switch {
+	case j.Review:
+		path = fmt.Sprintf("repos/%s/%s/pulls/%d/reviews/%d", j.Owner, j.Name, j.Num, j.CommentID)
+	case j.inThread():
+		path = fmt.Sprintf("repos/%s/%s/pulls/comments/%d", j.Owner, j.Name, j.CommentID)
+	}
+	var out struct {
+		Body string `json:"body"`
+	}
+	err = retryBlip(context.Background(), func() error { return newGH().do("GET", path, nil, &out) })
+	var ae *APIError
+	if errors.As(err, &ae) && (ae.Status == 404 || ae.Status == 410) {
+		return "", true, nil
+	}
+	return out.Body, false, err
+}
+
+// questionUnread: GitHub couldn't show the question, so prism can't tell whether it is still asked. Nothing was posted,
+// or with posted its answer was; either way the question is work recovery.go tries again (mentionWorker).
+type questionUnread struct {
+	err    error
+	posted bool
+}
+
+func (e *questionUnread) Error() string { return "reading the question again: " + e.err.Error() }
+func (e *questionUnread) Unwrap() error { return e.err }
+
+// questionGone is the one line that takes the answer's place when the question was deleted, or edited so it no longer
+// asks prism anything; "" while it is still asked.
+func questionGone(j mentionJob) (string, error) {
+	kind := j.answerKind()
+	if j.Review {
+		kind = kindReview
+	}
+	const deleted = "The question was deleted."
+	if handledOnce(kind, strconv.FormatInt(j.CommentID, 10), "deleted") { // its event came already
+		return deleted, nil
+	}
+	body, gone, err := readQuestion(j)
+	switch {
+	case err != nil:
+		return "", &questionUnread{err: err}
+	case gone:
+		return deleted, nil
+	case body == j.Body: // unchanged, whatever prism is called by now
+		return "", nil
+	case kind == kindIssueComment && reviewCommand(body) != nil:
+		return nowReviewRequest, nil
+	case !isPrismMention(body) || (isLessonsCmd(body) && !isLessonsCmd(j.Body)):
+		return "The question was edited and no longer asks prism anything.", nil
+	}
+	return "", nil
+}
+
+const nowReviewRequest = "The question was changed into a review request."
+
+// questionTakenBack: the question is gone (questionGone), so it gets no answer; one that is on GitHub already (the
+// question went as it was posted, or before an edit's new answer) becomes the one line. One changed into a review
+// request is cut down only when this job has just posted its answer (posted): until then the comment on record may be
+// the reply to that request, and the edit itself cuts down an older answer.
+func questionTakenBack(j mentionJob, posted bool) (bool, error) {
+	why, err := questionGone(j)
+	if why == "" {
+		return false, err
+	}
+	log.Printf("mention %s by %s (comment %d): not answered: %s", mentionKey(j), j.By, j.CommentID, why)
+	if why == nowReviewRequest && !posted {
+		return true, nil
+	}
+	if ans := answerOf(j.Owner, j.Name, j.Num, j.answerKind(), j.CommentID); ans != 0 {
+		err := editOwnComment(j.Owner, j.Name, j.answerKind(), ans, withMarker(why, fmt.Sprintf("<!-- prism:mention id=%d -->", j.CommentID)))
+		if err != nil && err != errCommentGone && err != errPersonEdited {
+			log.Printf("mention %s: cutting down the answer: %v (retried by itself)", mentionKey(j), err)
+		}
+	}
+	return true, nil
+}
+
+// postAnswer posts prism's answer to a question that is still asked, and cuts it down when the question went as it was
+// posted: its event may have come before the answer was on record. From then on the events find the answer; the
+// question is put on the poll's list, or one deleted before the poll ever listed it would never be missed. With pushed (the
+// answer says what prism did to the branch) it is posted even when GitHub can't show the question.
+func postAnswer(j mentionJob, text string, pushed bool) error {
+	if back, err := questionTakenBack(j, false); back || err != nil && !pushed {
+		return err
+	}
+	if err := postMentionReply(j, text); err != nil {
+		return err
+	}
+	if pool() != nil && !j.Review { // a submitted review can't be deleted
+		top := j.TopID
+		if top == j.CommentID { // it started its thread
+			top = 0
+		}
+		if err := dbExec(`INSERT INTO poll_comments (repo, number, kind, id, author, reply_to) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+			repoKey(j.Owner, j.Name), j.Num, j.answerKind(), j.CommentID, j.By, top); err != nil {
+			log.Printf("mention %s: remembering the question: %v", mentionKey(j), err)
+		}
+	}
+	_, err := questionTakenBack(j, true)
+	var un *questionUnread
+	if errors.As(err, &un) { // looked at again later: without a webhook nothing else may say it went
+		un.posted = true
+	}
+	return err
+}
+
 // ---- the queue: a question still waiting for its answer ----
 
 // queuedQuestion changes a question waiting in the mention queue (not the one being answered now): with drop it is
@@ -236,7 +354,7 @@ func editOnce(e *hookEvent) (int, string) {
 		code, msg := hookIssueCommentCreated(e)
 		if answered && mentionRefused(e, q) == "" {
 			queuedQuestion(e.Owner, e.Name, e.Num, q.id, "", true)
-			_, m := oneLineOf(e, q, ans, "The question was changed into a review request.")
+			_, m := oneLineOf(e, q, ans, nowReviewRequest)
 			msg += "; " + m
 		}
 		return code, msg

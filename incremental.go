@@ -181,6 +181,7 @@ func (r *Review) copyIfUnchanged(ctx context.Context, prev *Review, tree, diffTe
 	}
 	r.mu.Lock()
 	r.Summary, r.Risk, r.RiskReason, r.Walkthrough, r.Checklist, r.Questions = cp.Summary, cp.Risk, cp.RiskReason, cp.Walkthrough, cp.Checklist, cp.Questions
+	r.RiskBeforeEdit = cp.RiskBeforeEdit
 	r.Findings, r.Stats, r.Explainer, r.ExplainErr, r.Coverage, r.Model = cp.Findings, cp.Stats, cp.Explainer, cp.ExplainErr, cp.Coverage, cp.Model
 	r.Related, r.HeadsUps = cp.Related, cp.HeadsUps // the other repositories it read, and its heads-ups about them
 	r.SameChange = cp.SameChange                    // same pull request, same audience

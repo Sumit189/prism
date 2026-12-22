@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -420,6 +421,192 @@ func TestPostDiagrams(t *testing.T) {
 	}
 }
 
+// diagramsGH is a GitHub that keeps acme/api#4's conversation: script answers a call first ("PATCH", "POST", "GET":
+// a status, -1 to do it and drop the answer, or -2 to drop the connection and do nothing).
+type diagramsGH struct {
+	sync.Mutex
+	next   int64
+	live   map[int64]string // the comments on the pull request, all prism's
+	others []map[string]any // someone else's
+	script map[string][]int
+	calls  []string
+}
+
+func newDiagramsGH(t *testing.T) *diagramsGH {
+	t.Helper()
+	g := &diagramsGH{next: 77, live: map[int64]string{}, script: map[string][]int{}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.Lock()
+		defer g.Unlock()
+		var in struct{ Body string }
+		json.NewDecoder(r.Body).Decode(&in)
+		if r.Method != "GET" {
+			g.calls = append(g.calls, r.Method)
+		}
+		st := 0
+		if q := g.script[r.Method]; len(q) > 0 {
+			st, g.script[r.Method] = q[0], q[1:]
+		}
+		if st > 0 {
+			w.WriteHeader(st)
+			fmt.Fprint(w, `{"message":"Server Error"}`)
+			return
+		}
+		drop := func() {
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				c.Close()
+			}
+		}
+		if st == -2 {
+			drop()
+			return
+		}
+		comment := func(id int64) map[string]any {
+			return map[string]any{"id": id, "body": g.live[id], "user": ownBot, "html_url": fmt.Sprintf("https://github.com/acme/api/pull/4#issuecomment-%d", id)}
+		}
+		var out any = []any{}
+		switch r.Method {
+		case "POST":
+			g.live[g.next] = in.Body
+			out = comment(g.next)
+			g.next++
+		case "PATCH":
+			var id int64
+			fmt.Sscanf(r.URL.Path, "/repos/acme/api/issues/comments/%d", &id)
+			if _, ok := g.live[id]; !ok {
+				w.WriteHeader(404)
+				fmt.Fprint(w, `{"message":"Not Found"}`)
+				return
+			}
+			g.live[id] = in.Body
+			out = comment(id)
+		case "GET":
+			if strings.HasSuffix(r.URL.Path, "/issues/4/comments") {
+				cs := append([]map[string]any{}, g.others...)
+				for id := range g.live {
+					cs = append(cs, comment(id))
+				}
+				out = cs
+			}
+		}
+		if st < 0 {
+			drop()
+			return
+		}
+		json.NewEncoder(w).Encode(out)
+	}))
+	oldB, oldW, oldIDs := ghAPIBase, blipWait, postedIDs
+	ghAPIBase, blipWait = srv.URL+"/", time.Millisecond
+	postedIDs = newRecent[string, struct{}](100) // its ids are other people's comments in other tests
+	t.Cleanup(func() { srv.Close(); ghAPIBase, blipWait, postedIDs = oldB, oldW, oldIDs })
+	return g
+}
+
+// Post diagrams never leaves two live copies: a failed edit posts a new comment only when the old one is gone, and
+// prism's marker is looked for on the pull request before posting, and again after a post that failed.
+func TestPostDiagramsNeverTwice(t *testing.T) {
+	h, _, _ := ownEnv(t)
+	g := newDiagramsGH(t)
+	rv := postedReview(t, "dt1", "h1")
+	rv.Explainer = &Explainer{Sequence: "sequenceDiagram\n  A->>B: call"}
+	press := func(id, step string, code int, calls string, live ...int64) string {
+		t.Helper()
+		g.calls = nil
+		w := do(t, h, "POST", "/api/reviews/"+id+"/diagrams", `{}`, map[string]string{"X-Token": "tok"})
+		g.Lock() // a call whose answer was dropped may still be ending
+		defer g.Unlock()
+		if w.Code != code || strings.Join(g.calls, " ") != calls || len(g.live) != len(live) {
+			t.Fatalf("%s: %d %s, calls %v, live %v", step, w.Code, w.Body, g.calls, g.live)
+		}
+		for _, id := range live {
+			if _, ok := g.live[id]; !ok {
+				t.Fatalf("%s: live %v, want %v", step, g.live, live)
+			}
+		}
+		return w.Body.String()
+	}
+	// someone else's comment with the marker pasted in is never taken for prism's
+	g.others = []map[string]any{{"id": 5, "body": "x\n" + diagramsMarker, "user": ownPerson}}
+	// the pull request can't be read: nothing is posted blind
+	g.script["GET"] = []int{403}
+	press("dt1", "unreadable", 502, "")
+	// the first post landed, its answer was lost: found on the pull request, so it is a success
+	g.script["POST"] = []int{-1}
+	if b := press("dt1", "answer lost", 200, "POST", 77); !strings.Contains(b, "issuecomment-77") {
+		t.Fatalf("its address: %s", b)
+	}
+	press("dt1", "second press", 200, "PATCH", 77)
+	// prism has no record of it (the pull request couldn't be read after the lost answer): found by its marker
+	rv.DiagramsID, rv.DiagramsURL = 0, ""
+	press("dt1", "no record", 200, "PATCH", 77)
+	if rv.DiagramsID != 77 {
+		t.Fatalf("not recorded: %d", rv.DiagramsID)
+	}
+	// an edit that fails for a while, is refused, or loses its answer posts nothing
+	for _, st := range []int{502, 403, -1} {
+		g.script["PATCH"] = []int{st}
+		press("dt1", fmt.Sprint("edit fails with ", st), 502, "PATCH", 77)
+	}
+	// a newer review's diagrams replace the older one's in the same comment
+	rv2 := postedReview(t, "dt2", "h2")
+	rv2.Explainer = rv.Explainer
+	press("dt2", "newer review", 200, "PATCH", 77)
+	if !strings.Contains(g.live[77], "diagrams of `h2`") {
+		t.Fatalf("the comment: %q", g.live[77])
+	}
+	// gone (404, or 410): a new one
+	delete(g.live, 77)
+	press("dt2", "deleted", 200, "PATCH POST", 78)
+	g.script["PATCH"] = []int{410}
+	delete(g.live, 78)
+	press("dt2", "deleted, 410", 200, "PATCH POST", 79)
+	// a person edited it: theirs stays, and the next press edits prism's new one
+	markPersonEdited(kindIssueComment, "acme/api", 79, "")
+	press("dt2", "a person's text", 200, "POST", 79, 80)
+	rv2.DiagramsID = 0
+	press("dt2", "after a person's text", 200, "PATCH", 79, 80)
+}
+
+// Diagrams on the pull request before its review was posted aren't that review: Post review still posts it.
+func TestPostDiagramsThenReview(t *testing.T) {
+	h, _, _ := ownEnv(t)
+	g := newDiagramsGH(t)
+	oldP, oldOn := postReview, postedOnPR
+	t.Cleanup(func() { postReview, postedOnPR = oldP, oldOn })
+	postReview = postReviewReal
+	postedOnPR = func(owner, name string, num int) (map[string]bool, map[string]string, error) {
+		return prismMarkers(newGH(), owner, name, num)
+	}
+	rv := postedReview(t, "dr1", "h1")
+	rv.Submitted, rv.Findings[0].Outcome = nil, ""
+	rv.Explainer = &Explainer{Sequence: "sequenceDiagram\n  A->>B: call"}
+	tok := map[string]string{"X-Token": "tok"}
+	if w := do(t, h, "POST", "/api/reviews/dr1/diagrams", `{}`, tok); w.Code != 200 || len(g.live) != 1 {
+		t.Fatalf("Post diagrams: %d %s", w.Code, w.Body)
+	}
+	w := do(t, h, "POST", "/api/reviews/dr1/submit", `{"event":"COMMENT","body":"S","comments":[{"finding_id":"f1","body":"Boom"}]}`, tok)
+	if w.Code != 200 || strings.Join(g.calls, " ") != "POST POST" || rv.Submitted == nil || rv.Findings[0].Outcome != "posted" {
+		t.Fatalf("Post review after the diagrams: %d %s, calls %v", w.Code, w.Body, g.calls)
+	}
+}
+
+// An older review's press that waited for the pull request's lock while a newer review finished: the two share one
+// comment, so it must not put the older head's diagrams over the newer ones.
+func TestPostDiagramsOlderWaited(t *testing.T) {
+	ownEnv(t)
+	g := newDiagramsGH(t)
+	old := postedReview(t, "dw1", "h1")
+	old.Explainer = &Explainer{Sequence: "sequenceDiagram\n  A->>B: call"}
+	rv := postedReview(t, "dw2", "h2")
+	rv.Explainer = old.Explainer
+	if _, err := postDiagrams(rv); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postDiagrams(old); err == nil || !strings.Contains(err.Error(), "newest review") || !strings.Contains(g.live[77], "diagrams of `h2`") {
+		t.Fatalf("the older review's press: %v, the comment %q", err, g.live[77])
+	}
+}
+
 // GitHub can't say whether the person who deleted prism's comment can write: nothing is marked yet (a non-writer's
 // mark would be frozen), the delivery answers 5xx and its retry records it as the writer's it was.
 func TestPrismCommentDeletedWriteAccessUnknown(t *testing.T) {
@@ -439,5 +626,210 @@ func TestPrismCommentDeletedWriteAccessUnknown(t *testing.T) {
 	}
 	if len(ownDecisions(t, "removed")) != 1 {
 		t.Fatal("the writer's deletion didn't teach")
+	}
+}
+
+// Prism's comment on a high finding is deleted by someone without write access, by a bot, or by someone polling can't
+// name: a later head that still has the problem fails the gate, for as long as it has it. A writer's deletion, or an
+// admin's bypass of the removed finding, settles it.
+func TestRemovedCommentStillGatesLaterHeads(t *testing.T) {
+	for _, c := range []struct{ name, by, state string }{
+		{"no write access", "outsider", "failure"}, {"a bot", "cleanup[bot]", "failure"}, {"polled", "", "failure"},
+		{"polled after the push", "late", "failure"}, {"polled, its thread never seen", "unseen", "failure"}, {"a writer", "maintainer", "success"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, send, _ := ownEnv(t)
+			oldReply, oldResolve := replyToThread, resolveThread
+			t.Cleanup(func() { replyToThread, resolveThread = oldReply, oldResolve })
+			replyToThread = func(string, string, int, int64, string) error { return nil }
+			resolveThread = func(string) error { return nil }
+			rv := postedReview(t, "rg1", "h1")
+			if c.by != "unseen" { // the watcher has seen the comment's thread
+				rv.Findings[0].Thread = &ThreadInfo{Comment: 331, State: "open"}
+				rv.save()
+			}
+			var poll func(ids ...int64)
+			switch c.by {
+			case "outsider", "cleanup[bot]", "maintainer":
+				if code, msg := send("pull_request_review_comment", map[string]any{"action": "deleted", "pull_request": ownPR, "sender": map[string]any{"login": c.by},
+					"comment": map[string]any{"id": 331, "body": findingComment("Boom"), "user": ownBot}}); code != 200 {
+					t.Fatal(msg)
+				}
+			default: // the poll lists the comment, then finds it gone: no sender and no text, only the thread's comment id
+				poll = func(ids ...int64) {
+					t.Helper()
+					var cs []polledGHComment
+					for _, id := range ids {
+						cs = append(cs, polledGHComment{ID: id, User: ghHookUser{Login: "prism-bot[bot]"}})
+					}
+					cfg, _ := repoConfig("acme", "api")
+					if err := comparePolled(cfg, 4, kindReviewComment, "pull_request_review_comment", cs); err != nil {
+						t.Fatal(err)
+					}
+				}
+				poll(331)
+				if c.by != "late" {
+					poll()
+				}
+				if got := rv.Findings[0].Removed != nil; got != (c.by == "") {
+					t.Fatalf("recorded as removed: %v", got)
+				}
+			}
+			// push reviews the next head: the model finds the problem again, and its comment isn't on the PR any more
+			push := func(id, head string) *Review {
+				_, prev := previousRuns("acme", "api", 4, id, nil)
+				f := &Finding{ID: "f1", Fingerprint: ownFP, Severity: "high", Category: "bug", Path: "a.go", Line: 3, Title: "Nil map write"}
+				gate([]*Finding{f}, GateEnv{Previous: prev}, &Stats{})
+				if f.Status != "skipped" {
+					t.Fatalf("%s: not skipped from the history: %+v", id, f)
+				}
+				later := &Review{ID: id, Status: "done", seq: reviewSeq.Add(1), CreatedAt: time.Now().Format(time.RFC3339), PR: PRInfo{Owner: "acme", Repo: "api", Number: 4, HeadSHA: head}, Findings: []*Finding{f}}
+				putReview(t, later)
+				return later
+			}
+			check := func(when string, r *Review, want string) {
+				t.Helper()
+				if state, desc := statusOf(r, true, settledEarlier(r)); state != want {
+					t.Fatalf("%s: %s (%s), want %s", when, state, desc, want)
+				}
+				if high := triggerStatus(r).VerifiedHigh; (high > 0) != (want == "failure") {
+					t.Fatalf("%s: the Action's high count is %d", when, high)
+				}
+			}
+			r2 := push("rg2", "h2")
+			check("the next head", r2, c.state)
+			if c.by == "unseen" {
+				return // nothing says it was removed: a later review verifies it anew
+			}
+			if c.by == "late" {
+				poll()
+				check("once the poll found the deletion", r2, c.state)
+			}
+			r3 := push("rg3", "h3")
+			check("the head after", r3, c.state)
+			r3.Findings[0].VerifierReason += "\n\nCarried over from review rg2 (this file's change is the same as then)."
+			check("carried over", r3, c.state)
+			if c.state == "failure" {
+				admin := c.by == ""
+				if _, _, _, _, err := bypassFinding(r3, "f1", "accepted", "", "bob", admin); err != nil {
+					t.Fatal(err)
+				}
+				check("a bypass", r3, map[bool]string{true: "success", false: "failure"}[admin])
+			}
+		})
+	}
+}
+
+// Prism's comment is deleted while the next head is being reviewed: that review's copy, carried over from before the
+// deletion, is marked too. A writer's deletion settles it there; anyone else's doesn't; neither posts it again.
+func TestRemovedDuringNextReview(t *testing.T) {
+	for _, team := range []bool{true, false} {
+		testHome(t)
+		tree, mb2, head1, diff1, head2, diff2 := forcePushFixture(t)
+		_, fs := forcePushBase(t, head1, diff1)
+		a := fs["a"]
+		a.Severity, a.Outcome = "high", "posted"
+		var l claudeLog
+		l.stub(t, func(string) rawReview {
+			if n := markFindings("o", "r", 1, a.Fingerprint, "", func(f *Finding) bool { f.Removed = &PrismNote{By: "x", Team: team}; return true }); n != 1 {
+				t.Errorf("marked %d copies", n)
+			}
+			return rawReview{Summary: "s", Risk: "low"}
+		})
+		r := &Review{ID: "o-r-1-new", Status: "running", CreatedAt: time.Now().Format(time.RFC3339), PR: PRInfo{Owner: "o", Repo: "r", Number: 1, HeadSHA: head2}}
+		if err := r.review(context.Background(), prInput{Tree: tree, MergeBase: mb2, DiffArgs: []string{mb2, "HEAD"}, DiffText: diff2}); err != nil {
+			t.Fatal(err)
+		}
+		got := byPath(r.Findings)["a.js"]
+		if len(got) != 1 || got[0].Removed == nil || got[0].Removed.Team != team || got[0].Selected {
+			t.Fatalf("team %v: the copy isn't marked: %+v", team, got)
+		}
+		want := map[bool]string{true: "success", false: "failure"}[team]
+		if state, desc := statusOf(r, true, settledEarlier(r)); state != want {
+			t.Fatalf("team %v: %s (%s), want %s", team, state, desc, want)
+		}
+	}
+}
+
+// The poll found the deletion first and can't say whose it was; the webhook that names a writer comes later (GitHub
+// answered 5xx, or it was redelivered): theirs counts, and teaches once.
+func TestRemoverNamedAfterPoll(t *testing.T) {
+	for _, seen := range []bool{true, false} { // whether the poll could tell which finding it was
+		_, send, _ := ownEnv(t)
+		rv := postedReview(t, "rn1", "h1")
+		if seen {
+			rv.Findings[0].Thread = &ThreadInfo{Comment: 341, State: "open"}
+			rv.save()
+		}
+		cfg, _ := repoConfig("acme", "api")
+		for _, cs := range [][]polledGHComment{{{ID: 341, User: ghHookUser{Login: "prism-bot[bot]"}}}, nil} {
+			if err := comparePolled(cfg, 4, kindReviewComment, "pull_request_review_comment", cs); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := rv.Findings[0].Removed != nil; got != seen {
+			t.Fatalf("recorded by the poll: %v", got)
+		}
+		for range 2 {
+			if code, msg := send("pull_request_review_comment", map[string]any{"action": "deleted", "pull_request": ownPR, "sender": ownPerson,
+				"comment": map[string]any{"id": 341, "body": findingComment("Boom"), "user": ownBot}}); code != 200 {
+				t.Fatal(msg)
+			}
+		}
+		if n := rv.Findings[0].Removed; n == nil || n.By != "maintainer" || !n.Team || len(ownDecisions(t, "removed")) != 1 {
+			t.Fatalf("seen %v: the writer isn't recorded once: %+v, %d decisions", seen, n, len(ownDecisions(t, "removed")))
+		}
+	}
+}
+
+// A removed finding the team didn't settle counts without a verifier only where it was: the same title at another
+// spot is verified first, and one a verifier refuted since stays refuted.
+func TestRemovedElsewhereIsVerified(t *testing.T) {
+	ownEnv(t)
+	rv := postedReview(t, "re1", "h1")
+	rv.Findings[0].Removed = &PrismNote{By: "outsider"}
+	again := func(line int) *Finding {
+		_, prev := previousRuns("acme", "api", 4, "later", nil)
+		f := &Finding{ID: "f1", Fingerprint: ownFP, Severity: "high", Category: "bug", Path: "a.go", Line: line, Title: "Nil map write", Confidence: 0.9}
+		lines := func(string) []string { return make([]string, 300) }
+		if v := gate([]*Finding{f}, GateEnv{Previous: prev, Read: lines, ReadBase: lines}, &Stats{}); (len(v) == 1) != (f.Status == "") {
+			t.Fatalf("verify %d, status %q", len(v), f.Status)
+		}
+		return f
+	}
+	if f := again(4); !raisedEarlier(f) {
+		t.Fatalf("the same spot: %+v", f)
+	}
+	if f := again(200); f.Status != "" {
+		t.Fatalf("another spot isn't verified: %+v", f)
+	}
+	rv.Findings[0].Removed.Team = true
+	if f := again(200); f.Status != "skipped" || !prismSetAside(f) {
+		t.Fatalf("the team's deletion: %+v", f)
+	}
+	rv.Findings[0].Removed.Team, rv.Findings[0].Status, rv.Findings[0].Outcome = false, "refuted", "" // a later review's copy
+	if f := again(4); f.Status != "skipped" || raisedEarlier(f) {
+		t.Fatalf("refuted since: %+v", f)
+	}
+}
+
+// The comment is gone and the poll hasn't recorded it: an admin's bypass as accepted settles the finding found again.
+func TestAdminBypassSettlesBeforePoll(t *testing.T) {
+	ownEnv(t)
+	old := replyToThread
+	t.Cleanup(func() { replyToThread = old })
+	replyToThread = func(string, string, int, int64, string) error { return nil }
+	postedReview(t, "ab1", "h1").Findings[0].Thread = &ThreadInfo{Comment: 351, State: "open"}
+	later := &Review{ID: "ab2", Status: "done", seq: reviewSeq.Add(1), CreatedAt: time.Now().Format(time.RFC3339), PR: PRInfo{Owner: "acme", Repo: "api", Number: 4, HeadSHA: "h2"},
+		Findings: []*Finding{{ID: "f1", Fingerprint: ownFP, Status: "skipped", VerifierReason: postedReason + "ab1.", Severity: "high", Category: "bug", Path: "a.go", Line: 3, Title: "Nil map write"}}}
+	putReview(t, later)
+	if state, _ := statusOf(later, true, settledEarlier(later)); state != "failure" {
+		t.Fatal(state)
+	}
+	if _, _, _, _, err := bypassFinding(later, "f1", "accepted", "", "ana", true); err != nil {
+		t.Fatal(err)
+	}
+	if state, desc := statusOf(later, true, settledEarlier(later)); state != "success" {
+		t.Fatalf("%s (%s) after an admin's bypass", state, desc)
 	}
 }

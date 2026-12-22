@@ -65,6 +65,9 @@ var errNoChange = &changeErr{"prism made no change: working on it changed no cod
 
 var errBranchMoved = &changeErr{"The branch changed while prism was working on this, so it didn't push. Ask again to make the change on the new head."}
 
+// errTakenBack: the question was deleted or edited away before the push.
+var errTakenBack = errors.New("nobody asks for the change any more")
+
 // changeResult is what one change run produced.
 type changeResult struct {
 	Summary    string
@@ -77,7 +80,8 @@ type changeResult struct {
 }
 
 // mentionChange answers a request to change code and returns the reply to post: what prism pushed, or the change
-// proposed (with one sentence on why prism didn't push it). A variable, so tests can stand in for it.
+// proposed (with one sentence on why prism didn't push it); "" when the question was taken back before
+// the push. A variable, so tests can stand in for it.
 var mentionChange = func(j mentionJob, mc *mentionCtx, out mentionOut) string {
 	proposal := strings.TrimSpace(out.Reply)
 	if proposal == "" {
@@ -89,6 +93,8 @@ var mentionChange = func(j mentionJob, mc *mentionCtx, out mentionOut) string {
 		log.Printf("mention %s by %s (comment %d): change: %v", mentionKey(j), j.By, j.CommentID, err)
 		var ce *changeErr
 		switch {
+		case err == errTakenBack:
+			return ""
 		case ch != nil && errors.As(err, &ce): // prism's checks refused what the run changed: show that, and why
 			return ch.proposal(j) + "\n\n" + ce.why
 		case errors.As(err, &ce): // no change to show (declined, nothing changed, the branch moved...): the first proposal
@@ -196,7 +202,8 @@ var fetchPR = func(owner, name string, num int) (*ghPR, error) {
 }
 
 // pushStillAllowed is canPush again, right before the push, with the repository's settings and the pull request as
-// they are now: the edit run can take minutes, in which an admin may turn pushing off or someone may close the PR.
+// they are now: the edit run can take minutes, in which an admin may turn pushing off, someone may close the PR or
+// the person may take the request back (then the reason is "").
 func pushStillAllowed(j mentionJob) (bool, string) {
 	c, ok := repoConfig(j.Owner, j.Name)
 	if !ok {
@@ -207,7 +214,17 @@ func pushStillAllowed(j mentionJob) (bool, string) {
 		log.Printf("mention %s: reading the pull request before pushing: %v", mentionKey(j), err)
 		return false, "prism couldn't read the pull request again before pushing, so it didn't push and the change is yours to apply."
 	}
-	return canPush(c, pr, j)
+	if ok, why := canPush(c, pr, j); !ok {
+		return false, why
+	}
+	switch why, err := questionGone(j); { // last, so nothing slow comes between it and the push
+	case err != nil:
+		log.Printf("mention %s: %v", mentionKey(j), err)
+		return false, "prism couldn't read the request again before pushing, so it didn't push and the change is yours to apply."
+	case why != "":
+		return false, "" // nor is an answer posted (runMention)
+	}
+	return true, ""
 }
 
 // makeChange runs the edit in a fresh worktree of the PR head and checks it; with push it also commits and pushes.
@@ -264,6 +281,9 @@ func makeChange(j mentionJob, mc *mentionCtx, out mentionOut, push bool) (*chang
 		return ch, err // the reply shows what the run changed, and why prism didn't push it
 	}
 	if ok, why := pushStillAllowed(j); !ok {
+		if why == "" {
+			return nil, errTakenBack
+		}
 		ch.NotPushed = why
 		return ch, nil
 	}

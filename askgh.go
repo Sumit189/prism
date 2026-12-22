@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -1054,7 +1055,7 @@ func handleAskComment(o, n string, num int, kind string, c askGHComment) (handle
 				key += fmt.Sprintf(":%d", a.Item)
 			}
 			e := askEvent{Key: key, Kind: "comment", By: login, ID: c.ID, URL: c.HTMLURL, Text: clipRunes(cmp1(cmd.Text, askText(c.Body)), 1500),
-				Vote: cmd.Vote, Eligible: eligible, Note: why}
+				Vote: cmd.Vote, Eligible: eligible, Note: why, At: c.at()} // GitHub's time, to order it with reactions
 			if eligible && cmd.Vote == "fix" {
 				e.Vote = "pending"
 			}
@@ -1067,9 +1068,6 @@ func handleAskComment(o, n string, num int, kind string, c askGHComment) (handle
 				if cmd.Vote == "fix" {
 					e.Vote = "none"
 				}
-			}
-			if cmd.Vote == "change" {
-				e.At = c.at() // GitHub's time: reactions before it were to another wording
 			}
 			if !a.addEvent(e) {
 				continue // the webhook and the pass both brought it
@@ -1170,7 +1168,7 @@ func cmpID(a, b int64) int64 {
 func pollAsks(o, n string, num int) {
 	lk := askLock(o, n, num)
 	lk.Lock()
-	asks := loadAsks(`repo = $1 AND number = $2 AND `+askTakesAnswers, repoKey(o, n), num)
+	asks := loadAsks(`repo = $1 AND number = $2 AND `+askReadsReactions, repoKey(o, n), num)
 	since := ""
 	for _, a := range loadAsks(`repo = $1 AND number = $2 AND body->>'asked_at' <> ''`, repoKey(o, n), num) {
 		if since == "" || a.AskedAt < since {
@@ -1227,17 +1225,25 @@ func pollAsks(o, n string, num int) {
 	readReactions(o, n, num) // as things are after the replies
 }
 
-// readReactions reads the reactions on each question of a pull request that an answer can still change: open ones, and
-// a yes that waits for the merge. ok is false when some couldn't be read now (a later read may).
+// reactionLocks: one read of a pull request's reactions at a time (the pass, the merge). A list read earlier and
+// recorded later would look like people taking their reactions back.
+var reactionLocks [64]sync.Mutex
+
+// readReactions reads the reactions on each question of a pull request that an answer can still change: open ones, a
+// yes that waits for the merge, and until then what a reaction decided (it may be taken back). ok is false when some
+// couldn't be read now (a later read may).
 func readReactions(o, n string, num int) (ok bool) {
 	if paused, _ := pollPaused(); paused {
 		return false
 	}
+	rl := prLock(reactionLocks[:], o, n, num)
+	rl.Lock()
+	defer rl.Unlock()
 	ok = true
 	gh, lk := newGH(), askLock(o, n, num)
 	lk.Lock()
 	cur, uncounted := map[int64]string{}, map[int64]bool{}
-	for _, a := range loadAsks(`repo = $1 AND number = $2 AND `+askTakesAnswers, repoKey(o, n), num) {
+	for _, a := range loadAsks(`repo = $1 AND number = $2 AND `+askReadsReactions, repoKey(o, n), num) {
 		if id := a.current(); id != 0 {
 			cur[id] = a.commentKind()
 			// someone whose reaction didn't count may have been asked to review since: GitHub's list is the same then
@@ -1264,7 +1270,7 @@ func readReactions(o, n string, num int) (ok bool) {
 		if err != nil {
 			var ae *APIError
 			if a := askOnComment(o, n, num, id); a != nil && errors.As(err, &ae) && ae.Status == 404 {
-				if !a.votedYes() { // a yes given before the comment was deleted stands
+				if a.takesAnswers() && !a.votedYes() { // a yes given before the comment was deleted stands
 					unask(a.ID) // someone deleted the comment: the merge asks about the lesson, as if it never was
 				}
 				continue
@@ -1281,7 +1287,13 @@ func readReactions(o, n string, num int) (ok bool) {
 	return ok
 }
 
-// recordReactions records 👍 and 👎 on a question (on) as votes of each ask it is the current question of. prism's
+// reactionKey is a reaction's key as an event.
+func reactionKey(on int64, r askGHReaction) string {
+	return fmt.Sprintf("rx:%d:%s:%s", on, strings.ToLower(r.User.Login), r.Content)
+}
+
+// recordReactions records 👍 and 👎 on a question (on) as votes of each ask it is the current question of, and those
+// recorded before that are gone from rs, GitHub's whole list as read just now, as taken back. prism's
 // own account never counts: a reaction carries no marker to tell a person on a shared account from prism. retry: a
 // reaction was left unrecorded because GitHub couldn't say whether its author can write.
 func recordReactions(o, n string, num int, on int64, rs []askGHReaction) (retry bool) {
@@ -1292,11 +1304,20 @@ func recordReactions(o, n string, num int, on int64, rs []askGHReaction) (retry 
 	lk := askLock(o, n, num)
 	lk.Lock()
 	var effs []askEffect
-	for _, a := range loadAsks(`repo = $1 AND number = $2 AND `+askTakesAnswers, repoKey(o, n), num) {
+	for _, a := range loadAsks(`repo = $1 AND number = $2 AND `+askReadsReactions, repoKey(o, n), num) {
 		if a.current() != on || (a.Reword && a.Update == nil) {
 			continue
 		}
-		added := false
+		added := a.takeBack(on, rs)
+		switch {
+		case !a.takesAnswers(): // decided: only a reaction taken back opens it again
+			if !added || !a.reopen() {
+				continue
+			}
+		case added && a.State == askWaiting: // it may be what confirmed it: the votes left decide
+			a.undecide()
+		}
+		back := added
 		for _, r := range rs {
 			vote := map[string]string{"+1": "up", "-1": "down"}[r.Content]
 			login := r.User.Login
@@ -1306,7 +1327,7 @@ func recordReactions(o, n string, num int, on int64, rs []askGHReaction) (retry 
 			if a.Update == nil && a.WordedAt != "" && a.oldAnswer(r.CreatedAt) {
 				continue // to the earlier wording of this comment
 			}
-			key := fmt.Sprintf("rx:%d:%s:%s", on, strings.ToLower(login), r.Content)
+			key := reactionKey(on, r)
 			had := a.event(key)
 			if had != nil && had.Eligible {
 				continue
@@ -1331,6 +1352,9 @@ func recordReactions(o, n string, num int, on int64, rs []askGHReaction) (retry 
 		}
 		if added {
 			saveAskLogged(a)
+			if back {
+				effs = append(effs, askEffect{edit: a})
+			}
 			effs = append(effs, a.evaluate()...)
 		}
 	}

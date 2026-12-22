@@ -537,6 +537,7 @@ func (r *Review) overviewLocked(raw rawReview, ran bool, cp *contPlan, alias, id
 	b := cp.snap
 	if !ran { // nothing was reviewed again: the base's overview stands
 		r.Summary, r.Risk, r.RiskReason, r.Questions, r.Walkthrough = b.Summary, b.Risk, b.RiskReason, nonNil(b.Questions), nonNil(b.Walkthrough)
+		r.RiskBeforeEdit = b.RiskBeforeEdit
 		r.Checklist = []ChecklistItem{}
 		for _, c := range b.Checklist {
 			c.FindingID = ids[c.FindingID]
@@ -549,7 +550,7 @@ func (r *Review) overviewLocked(raw rawReview, ran bool, cp *contPlan, alias, id
 		r.Summary = b.Summary
 	}
 	if risk := map[string]int{"low": 0, "medium": 1, "high": 2}; risk[b.Risk] > risk[r.Risk] {
-		r.Risk, r.RiskReason = b.Risk, b.RiskReason
+		r.Risk, r.RiskReason, r.RiskBeforeEdit = b.Risk, b.RiskReason, b.RiskBeforeEdit
 	}
 	r.Walkthrough = []WalkItem{}
 	for _, w := range b.Walkthrough {

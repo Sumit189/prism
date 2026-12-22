@@ -1265,7 +1265,7 @@ func postSameChange(rv *Review, id, body string) (string, error) {
 	}
 	url, landed, err := commentLanded(pr, "same:"+fp)
 	if err != nil {
-		return "", codeErr{502, "couldn't read the pull request's comments before posting: " + err.Error()}
+		return "", codeErr{502, "couldn't read the pull request's comments before posting: " + postWhy(err)}
 	}
 	if !landed {
 		_, url, err = askComment(pr.Owner, pr.Repo, pr.Number, withMarker(withMarker(safeText(clipRunes(body, 60000)), sameMarker(fp)), summaryMarker))
@@ -1344,7 +1344,7 @@ func sameChangeRoutes(api registrar) {
 			}
 			url, err := postSameChange(rv, sid, in.Body)
 			if err != nil {
-				return nil, err
+				return nil, postErr("couldn't post the comment", err)
 			}
 			return map[string]string{"url": url}, nil
 		case "bypass":

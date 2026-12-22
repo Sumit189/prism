@@ -74,7 +74,8 @@ func statusDone(r *Review) {
 // settledEarlier: fingerprints of prism comments on this PR that the team settled (teamSettled). A finding found
 // again counts as still open unless it is here: a comment no review here knows about (deleted, or posted by another
 // prism) is open. A comment a team member deleted, or that went with a review they dismissed on this head, is set
-// aside (prismSetAside) and stays so for a later review that finds it again.
+// aside (prismSetAside) and stays so for a later review that finds it again. So does one an admin
+// bypassed (bypassSettles): prism resolved its thread, or it has none left to resolve.
 func settledEarlier(r *Review) map[string]bool {
 	r.mu.Lock()
 	owner, name, num, head := r.PR.Owner, r.PR.Repo, r.PR.Number, r.PR.HeadSHA
@@ -86,7 +87,8 @@ func settledEarlier(r *Review) map[string]bool {
 		}
 		o.mu.Lock()
 		for _, f := range o.Findings {
-			gone := (f.Removed != nil && f.Removed.Team) || (f.ReviewDismissed != nil && f.ReviewDismissed.Team && f.ReviewDismissed.Head == head)
+			gone := (f.Removed != nil && f.Removed.Team) || (f.ReviewDismissed != nil && f.ReviewDismissed.Team && f.ReviewDismissed.Head == head) ||
+				(f.Bypassed != nil && f.Bypassed.Admin)
 			if teamSettled(f) || gone {
 				settled[f.Fingerprint] = true
 			}
@@ -152,7 +154,7 @@ func gateCounts(r *Review, settled map[string]bool) (by, still map[string]int) {
 		case prismSetAside(f): // the team removed prism's comment or dismissed its review (hook_prism_own.go)
 		case f.Status == "verified":
 			by[f.Severity]++
-		case f.Status == "skipped" && f.VerifierReason == alreadyRaised && !settled[f.Fingerprint]:
+		case raisedEarlier(f) && !settled[f.Fingerprint]: // its comment deleted by anyone else settles nothing
 			still[f.Severity]++
 		case f.Status == "skipped" && setAsideOutcome(f.Outcome) && !bypassSettles(f):
 			still[f.Severity]++ // one member set a protected finding aside (gate carried their bypass): an admin settles it

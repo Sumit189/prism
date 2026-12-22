@@ -370,11 +370,11 @@ var editReviewComment = func(owner, name string, id int64, body string) error {
 func prismThread(owner, name string, num int, fp string) (t ghThread, me string, ok bool, err error) {
 	me = prismLogin()
 	if me == "" {
-		return t, "", false, codeErr{502, "couldn't read prism's GitHub login; try again"}
+		return t, "", false, codeErr{502, "couldn't read prism's login; try again"}
 	}
 	pt, err := fetchThreads(owner, name, num)
 	if err != nil {
-		return t, me, false, codeErr{502, "couldn't read the pull request's conversations from GitHub: " + err.Error()}
+		return t, me, false, codeErr{502, "couldn't read the pull request's conversations: " + postWhy(err)}
 	}
 	t, ok = prismThreads(pt.Threads, me)[fp]
 	return t, me, ok && len(t.Comments.Nodes) > 0 && t.Comments.Nodes[0].DatabaseID != 0, nil
@@ -448,7 +448,7 @@ func answerThread(pr PRInfo, fp string, known *ThreadInfo, text string, resolve 
 		err = nil // the answer was lost (a timeout), not the reply: GitHub has it, and a second press must not repeat it
 	}
 	if err != nil {
-		return false, false, codeErr{502, "couldn't reply on GitHub: " + err.Error()}
+		return false, false, codeErr{502, "couldn't reply on the pull request: " + postWhy(err)}
 	}
 	if done || id == "" || !resolve {
 		return true, false, nil
@@ -546,15 +546,15 @@ func applyEdit(rv *Review, p *FindingProposal, by string) error {
 			return err
 		}
 		if !ok {
-			return codeErr{409, "this finding isn't a line comment on GitHub (it is in the posted review's summary), so prism can't edit it there"}
+			return codeErr{409, "this finding isn't a line comment on the pull request (it is in the posted review's summary), so prism can't edit it there"}
 		}
 		if _, edited := personEdited(kindReviewComment, t.Comments.Nodes[0].DatabaseID); edited || nf.PersonEdited != nil {
 			return codeErr{409, "a person edited prism's comment on the pull request, so prism keeps their text there"}
 		}
 		if err := editReviewComment(pr.Owner, pr.Repo, t.Comments.Nodes[0].DatabaseID, withFindingMarker(nf.Comment, &nf)); err != nil {
-			return codeErr{502, "couldn't edit prism's comment on GitHub: " + err.Error()}
+			return codeErr{502, "couldn't edit prism's comment: " + postWhy(err)}
 		}
-		p.Note = "prism edited its comment on GitHub."
+		p.Note = "prism edited its posted comment."
 	}
 	now := time.Now().Format(time.RFC3339)
 	rv.mu.Lock()
@@ -608,7 +608,7 @@ func applyAdd(rv *Review, p *FindingProposal, by string) error {
 	var why string
 	switch {
 	case rv.Submitted != nil:
-		why = "this review is already posted on GitHub; run it again with guidance instead"
+		why = "this review is already posted; run it again with guidance instead"
 	case !canComment(commentable(rv.Files), p.Path, end, start):
 		why = "that line isn't in this pull request's diff"
 	case findingByFP(rv, fp) != nil:

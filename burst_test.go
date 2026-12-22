@@ -16,6 +16,7 @@ type burstGitHub struct {
 	mu        sync.Mutex
 	now, most int
 	seen      map[string]int
+	want      int // the first reads wait until this many run at once (0: they don't)
 }
 
 func newBurst(t *testing.T) *burstGitHub {
@@ -31,8 +32,13 @@ func newBurst(t *testing.T) *burstGitHub {
 		b.seen[r.URL.Path]++
 		b.now++
 		b.most = max(b.most, b.now)
+		for end := time.Now().Add(5 * time.Second); b.most < b.want && time.Now().Before(end); { // a busy machine starts them slowly
+			b.mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			b.mu.Lock()
+		}
 		b.mu.Unlock()
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond) // long enough for one too many to show
 		b.mu.Lock()
 		b.now--
 		b.mu.Unlock()
@@ -80,6 +86,7 @@ func TestBurstOfPullRequests(t *testing.T) {
 	for _, c := range []struct{ set, want int }{{0, 1}, {3, 3}} {
 		t.Run(fmt.Sprint(c.want), func(t *testing.T) {
 			b := newBurst(t)
+			b.want = c.want
 			updateSettings(func(s *Settings) { s.ReviewsAtOnce = c.set })
 			var all []*Review
 			for repo := range 8 {

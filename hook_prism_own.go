@@ -24,10 +24,13 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -123,7 +126,7 @@ func hookPrismCommentEdited(e *hookEvent) (int, string) {
 func hookPrismCommentDeleted(e *hookEvent) (int, string) {
 	c := e.H.Comment
 	kind := e.commentKind()
-	if handledOnce(kind, hookObject(e), "deleted") {
+	if handledOnce(kind, hookObject(e), "deleted") && !namesRemover(e) {
 		return 200, "this deletion of prism's comment was handled already"
 	}
 	note, err := prismNote(e, c.ID)
@@ -150,7 +153,7 @@ func hookPrismCommentDeleted(e *hookEvent) (int, string) {
 	case kind == kindReviewComment && fp != "":
 		var d *Decision
 		n := markFindings(e.Owner, e.Name, e.Num, fp, "", func(f *Finding) bool {
-			if f.Removed != nil {
+			if f.Removed != nil && (f.Removed.By != "" || note.By == "") {
 				return false
 			}
 			nn := note
@@ -173,6 +176,55 @@ func hookPrismCommentDeleted(e *hookEvent) (int, string) {
 	}
 	e.once()
 	return 200, msg
+}
+
+// namesRemover: the event says who deleted prism's comment for a finding, and the poll, which can't, recorded the
+// deletion first (a webhook that came late, or was answered 503 and tried again).
+func namesRemover(e *hookEvent) bool {
+	fp := findingFP(e)
+	if fp == "" || e.H.Sender.Login == "" {
+		return false
+	}
+	held, named := false, false
+	markPR(e.Owner, e.Name, e.Num, func(rv *Review, _ bool) bool {
+		for _, f := range rv.Findings {
+			if f.Fingerprint == fp {
+				held, named = true, named || (f.Removed != nil && f.Removed.By != "")
+			}
+		}
+		return false
+	})
+	return held && !named
+}
+
+// keepRemoved marks r's findings whose comment was deleted on the pull request while r was being reviewed, or that
+// were not skipped from the history (carried over, an advisory, another spot). r's findings are in place by now, so a
+// deletion from here on marks them itself (markFindings).
+func keepRemoved(r *Review) {
+	r.mu.Lock()
+	owner, name, num := r.PR.Owner, r.PR.Repo, r.PR.Number
+	r.mu.Unlock()
+	removed := map[string]*PrismNote{}
+	for _, o := range reviewsOfPR(owner, name, num) {
+		if o == r {
+			continue
+		}
+		o.mu.Lock()
+		for _, f := range o.Findings {
+			if f.Removed != nil && f.Fingerprint != "" && (removed[f.Fingerprint] == nil || removed[f.Fingerprint].By == "") {
+				removed[f.Fingerprint] = f.Removed
+			}
+		}
+		o.mu.Unlock()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, f := range r.Findings {
+		if n := removed[f.Fingerprint]; n != nil && f.Removed == nil {
+			nn := *n
+			f.Removed = &nn
+		}
+	}
 }
 
 // summaryComment: the deleted comment was prism's summary comment. It carries the marker; a deletion the poll found
@@ -542,22 +594,83 @@ func clearSummaryGone(owner, name string, num int) {
 // diagramsMarker marks the comment Post diagrams puts on a pull request as prism's (ownMarker).
 const diagramsMarker = "<!-- prism:diagrams -->"
 
-// putDiagrams edits prism's diagrams comment id (0: none yet) or, when there is none or it can't be edited (a person
-// deleted it), posts a new one. Through the posting module (own.go). A variable so tests never reach GitHub.
-var putDiagrams = func(owner, name string, num int, id int64, body string) (ghPosted, error) {
-	if id != 0 {
-		err := editCommentText(owner, name, kindIssueComment, id, body)
-		if err == nil {
-			return ghPosted{ID: id}, nil
-		}
-		log.Printf("diagrams comment %d on %s/%s#%d: %v; posting a new one", id, owner, name, num, err)
+var commentURL = regexp.MustCompile(`#(?:issuecomment-|discussion_r)(\d+)$`)
+
+// commentURLID reads a comment's id from the address GitHub gives it (0: none there).
+func commentURLID(url string) int64 {
+	m := commentURL.FindStringSubmatch(url)
+	if m == nil {
+		return 0
 	}
-	return postConversationComment(owner, name, num, body)
+	id, _ := strconv.ParseInt(m[1], 10, 64)
+	return id
+}
+
+// putDiagrams edits prism's diagrams comment id (0: none known) or, when there is none or it is gone (a person deleted
+// it), posts a new one: never two of them. Any other failed edit is an error, not a new comment, and before posting,
+// and again after a failed post, the pull request is read for a diagrams comment prism has no record of (GitHub took
+// it and the answer was lost). Through the posting module (own.go). A variable so tests never reach GitHub.
+var putDiagrams = func(owner, name string, num int, id int64, body string) (ghPosted, error) {
+	edit := func(id int64) (gone bool, err error) {
+		err = editCommentText(owner, name, kindIssueComment, id, body)
+		var ae *APIError
+		return errors.As(err, &ae) && (ae.Status == 404 || ae.Status == 410), err
+	}
+	if id != 0 {
+		gone, err := edit(id)
+		if !gone {
+			return ghPosted{ID: id}, err
+		}
+		log.Printf("diagrams comment %d on %s/%s#%d is gone: %v", id, owner, name, num, err)
+	}
+	on, err := diagramsOnPR(owner, name, num, id)
+	if err != nil { // without knowing what is on the PR, posting could repeat it
+		return ghPosted{}, fmt.Errorf("reading the pull request's comments: %w", err)
+	}
+	if on.ID != 0 {
+		if gone, err := edit(on.ID); !gone {
+			return on, err
+		}
+	}
+	out, err := postConversationComment(owner, name, num, body)
+	if err != nil {
+		if on, rerr := diagramsOnPR(owner, name, num, id, on.ID); rerr == nil && on.ID != 0 {
+			return on, nil
+		}
+	}
+	return out, err
+}
+
+// diagramsOnPR is prism's newest diagrams comment on the pull request, found by its marker (ID 0: none). One a person
+// edited is theirs now, and those in not are known to be gone: neither counts.
+func diagramsOnPR(owner, name string, num int, not ...int64) (ghPosted, error) {
+	me := prismLogin()
+	if me == "" { // anyone can paste the marker into a comment
+		return ghPosted{}, errors.New("prism's login can't be read right now; try again")
+	}
+	var cs []ghComment
+	if err := retryBlip(context.Background(), func() (err error) {
+		cs, err = prCommentsErr(newGH(), owner, name, num)
+		return err
+	}); err != nil {
+		return ghPosted{}, err
+	}
+	var out ghPosted
+	for _, c := range cs {
+		if c.kind() != kindIssueComment || c.ID <= out.ID || slices.Contains(not, c.ID) || !strings.Contains(c.Body, diagramsMarker) ||
+			!isPrismComment(kindIssueComment, c.ID, c.User.Login, c.Body, me) {
+			continue
+		}
+		if _, ok := personEdited(kindIssueComment, c.ID); !ok {
+			out = ghPosted{ID: c.ID, HTMLURL: c.HTMLURL}
+		}
+	}
+	return out, nil
 }
 
 // postDiagrams puts the explainer's diagrams of the newest finished review on its pull request again, for a
 // person: the summary comment when the repository has it (the diagrams are in it), otherwise one comment of their
-// own, edited on a second press unless a person edited it. It returns the comment's address.
+// own, edited on a second press (a newer review's too) unless a person edited it. It returns the comment's address.
 func postDiagrams(rv *Review) (string, error) {
 	rv.mu.Lock()
 	owner, name, num, head, ex, exErr := rv.PR.Owner, rv.PR.Repo, rv.PR.Number, rv.PR.HeadSHA, rv.Explainer, rv.ExplainErr
@@ -569,7 +682,7 @@ func postDiagrams(rv *Review) (string, error) {
 	if wantsSticky(rv) {
 		clearSummaryGone(owner, name, num)
 		if err := postSticky(rv); err != nil {
-			return "", codeErr{502, "couldn't post the diagrams: " + err.Error()}
+			return "", codeErr{502, "couldn't post the diagrams: " + postWhy(err)}
 		}
 		rv.mu.Lock()
 		defer rv.mu.Unlock()
@@ -579,9 +692,14 @@ func postDiagrams(rv *Review) (string, error) {
 	if len(at) > 7 {
 		at = at[:7]
 	}
-	body := fmt.Sprintf("**prism's diagrams of `%s`**\n%s\n%s\n%s", at, safeText(strings.Join(lines, "\n")), diagramsMarker, reviewMarker(rv.ID))
+	// not the review's own marker (reviewMarker): Post review would take this comment for the review, and post nothing
+	body := fmt.Sprintf("**prism's diagrams of `%s`**\n%s\n%s", at, safeText(strings.Join(lines, "\n")), diagramsMarker)
 	unlock := lockPRPosts(owner, name, num)
 	defer unlock()
+	// under the lock: a newer review may have finished, and put its diagrams in the same comment, while this waited
+	if newer := newerReview(rv); newer != "" {
+		return "", codeErr{409, "post from the newest review of this pull request (" + newer + ")"}
+	}
 	rv.mu.Lock()
 	id, url := rv.DiagramsID, rv.DiagramsURL
 	rv.mu.Unlock()
@@ -590,7 +708,7 @@ func postDiagrams(rv *Review) (string, error) {
 	}
 	out, err := putDiagrams(owner, name, num, id, body)
 	if err != nil {
-		return "", codeErr{502, "couldn't post the diagrams: " + err.Error()}
+		return "", codeErr{502, "couldn't post the diagrams: " + postWhy(err)}
 	}
 	if out.ID != id || out.HTMLURL != "" {
 		url = out.HTMLURL
@@ -659,7 +777,7 @@ func prismOwnRoutes(api registrar) {
 		noteAudit(r, "", "pr", fmt.Sprintf("%s/%s#%d", owner, name, num), "summary", true)
 		clearSummaryGone(owner, name, num)
 		if err := postSticky(rv); err != nil {
-			return nil, codeErr{502, "couldn't post the summary: " + err.Error()}
+			return nil, codeErr{502, "couldn't post the summary: " + postWhy(err)}
 		}
 		rv.mu.Lock()
 		url := rv.Sticky

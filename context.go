@@ -488,7 +488,8 @@ func formatExisting(cs []ghComment, me string) (string, map[string]bool) {
 // prismMarkers: the fingerprints prism's own comments on the PR carry, on lines (fp) and in summaries (sfp, with
 // the heading they were listed under: "v" or "u", see summaryEntry), and under "review:<id>" the address of a whole
 // review prism posted (its marker: the outbox, recovery.go), also under "none:<id>" when that was its "nothing new" note,
-// and under "same:<fp>" a same-change suggestion prism posted. It fails rather than return a partial picture.
+// under "same:<fp>" a same-change suggestion prism posted, and under "mention:<kind>:<id>" its
+// answer to that question. It fails rather than return a partial picture.
 func prismMarkers(gh *GH, owner, repo string, num int) (lines map[string]bool, summaries map[string]string, err error) {
 	me := prismLogin()
 	lines, summaries = map[string]bool{}, map[string]string{}
@@ -515,7 +516,10 @@ func prismMarkers(gh *GH, owner, repo string, num int) (lines map[string]bool, s
 		if m := sameIDMarker.FindStringSubmatch(c.Body); m != nil { // a same-change suggestion prism posted (commentLanded)
 			summaries["same:"+m[1]] = c.HTMLURL
 		}
-		if m := reviewIDMarker.FindStringSubmatch(c.Body); m != nil { // a whole review prism posted: the outbox reads it
+		for _, m := range answerMarker.FindAllStringSubmatch(c.Body, -1) { // prism's answer to a question (retryMention)
+			summaries["mention:"+c.kind()+":"+m[1]] = c.HTMLURL
+		}
+		if m := reviewIDMarker.FindStringSubmatch(c.Body); m != nil && !strings.Contains(c.Body, diagramsMarker) { // a whole review prism posted (not its diagrams): the outbox reads it
 			summaries["review:"+m[1]] = c.HTMLURL
 			if strings.Contains(c.Body, nothingNewTag) { // its "nothing new" note (postNothingNew)
 				summaries["none:"+m[1]] = c.HTMLURL
@@ -580,7 +584,7 @@ func previousRuns(owner, repo string, num int, self string, posted map[string]bo
 			}
 			st, by, rm := f.Status, (*FindingNote)(nil), (*PrismNote)(nil)
 			switch {
-			case f.Removed != nil: // deleted on the pull request: a later review skips it (gate)
+			case f.Removed != nil && (f.Removed.Team || f.Status != "refuted"): // deleted on the pull request: a later review skips it (gate); one refuted since stays refuted unless the team deleted it
 				st, rm = "removed", f.Removed
 			case posted[f.Fingerprint] || f.Outcome == "posted" || f.Outcome == "posted_edited" || f.Outcome == "addressed":
 				st = "posted"

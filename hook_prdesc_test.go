@@ -22,6 +22,7 @@ type prdescEnv struct {
 	runs     map[string]int    // verifier runs per finding id
 	verdicts map[string]string // finding id -> verdict
 	stickies int
+	sticky   string // the last summary comment
 	send     func(event, body string) (int, string)
 }
 
@@ -68,6 +69,7 @@ func newPRDescEnv(t *testing.T) *prdescEnv {
 	upsertSticky = func(_, _ string, _ int, body string) (string, error) {
 		p.mu.Lock()
 		p.stickies++
+		p.sticky = body
 		p.mu.Unlock()
 		return "https://github.com/acme/api/pull/9#issuecomment-1", nil
 	}
@@ -75,7 +77,7 @@ func newPRDescEnv(t *testing.T) *prdescEnv {
 		PR: PRInfo{Owner: "acme", Repo: "api", Number: 9, Title: "Retry uploads", Body: "Retries the upload three times.\n\n- [ ] tests\n\nFixes #12",
 			Base: "main", HeadSHA: "abc1234", Author: "alice"},
 		Sticky: "https://github.com/acme/api/pull/9#issuecomment-1", Submitted: &Submitted{URL: "u", At: "t"},
-		Stats: Stats{Verified: 2, Uncertain: 1},
+		Stats: Stats{Verified: 2, Uncertain: 1}, Risk: "high",
 		Findings: []*Finding{
 			{ID: "f1", Fingerprint: "aaaaaaaaaaaa", Path: "a.go", Line: 12, Severity: "medium", Category: "bug", Status: "verified", Outcome: "posted",
 				Title: "Retries once, not three times as the PR description says", Body: "The loop runs once.", Thread: &ThreadInfo{Comment: 501}},
@@ -122,6 +124,9 @@ func TestPREditedRechecksDependentFindings(t *testing.T) {
 		f2.Status != "verified" || f2.VerifierReason != "" || f3.Status != "uncertain" || !strings.Contains(f3.VerifierReason, "Re-checked") {
 		t.Errorf("findings: %+v %+v %+v", f1, f2, f3)
 	}
+	if !rv.RiskBeforeEdit { // the page and the summary comment say the risk is from before the edit
+		t.Error("the risk isn't noted as judged before the edit")
+	}
 	if rv.PR.Body != newDesc || rv.Stats.Verified != 1 || rv.Stats.Refuted != 1 || rv.Stats.Uncertain != 1 {
 		t.Errorf("review: %q %+v", rv.PR.Body, rv.Stats)
 	}
@@ -131,6 +136,9 @@ func TestPREditedRechecksDependentFindings(t *testing.T) {
 	rv.mu.Unlock()
 	if p.stickies != 1 {
 		t.Errorf("summary comment updated %d times", p.stickies)
+	}
+	if !strings.Contains(p.sticky, "**Risk: 🔴 High** at review time · 1 verified") { // judged against the old text
+		t.Errorf("summary comment: %s", p.sticky)
 	}
 	if w, ok := getWork(workID("prdesc", "acme/api#9")); !ok || w.Status != "done" {
 		t.Errorf("work: %+v", w)

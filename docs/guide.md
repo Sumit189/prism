@@ -466,7 +466,13 @@ pauses for the budget and starts by itself once the budget is raised or the mont
    the answer in place (`editMentionAnswer` → `editOwnComment`; no new comment) ending "Updated after the question was
    edited"; a question still waiting in the queue just gets the new text. No longer a question: the answer becomes one
    line, "The question was edited and no longer asks prism anything.". A deleted question (`hookMentionDeleted`): the
-   answer becomes "The question was deleted." and a queued one is dropped. An edit that adds a question, or
+   answer becomes "The question was deleted." and a queued one is dropped. A question taken back while prism answers it
+   gets no answer: `questionTakenBack` reads it again (`readQuestion`) before the model runs, before a requested change
+   is made and pushed (`pushStillAllowed`), before the answer is posted (`postAnswer`) and right after, when the answer
+   becomes the one line. That doesn't depend on its event, so it holds without a webhook and after a restart. When
+   GitHub can't show the question, nothing is posted and the question is `mention` work `recovery.go` retries (a change
+   isn't pushed, and is proposed instead); when it can't right after the post, the retry only looks at the question
+   again (`Posted`) and never answers twice. An edit that adds a question, or
    `@<app> review`, to a comment prism never acted on is handled like a new comment (once per comment ever, through
    `firstTimeKept`); a review command already handled never starts another review, and taking it out does nothing. A
    failed edit is `edit` work that `recovery.go` retries. An edited or deleted answer to a lesson ask: see Confirming
@@ -780,7 +786,10 @@ The rest is the same for both kinds.
   request is read every pass on a question's first day, hourly in its first week, then every six hours, and not at all
   after 30 days with nothing new (`pollEarly`): the merge starts it again and finds the reactions. A yes that waits for the merge is polled
   the same way, for a 👎 (then an admin decides), and its reactions are read once more at the merge before it is learned
-  (`readReactions`; if GitHub can't say, the next pass finishes it). Closing it, settling
+  (`readReactions`; if GitHub can't say, the next pass finishes it). So is, until the merge, a lesson a reaction dropped or
+  sent to an admin as a disagreement (`mayReopen`). A 👍 or 👎 no longer in GitHub's list was taken back (`takeBack`): it
+  stays in the history, stops counting, and the votes left decide again. Only a whole list just read says so, never a
+  failed read or a 304. Each person has one vote, their last (`votes`): swapping one's own is no disagreement. Closing it, settling
   the question or deleting the comment stops it. Replies don't wait for any of this: they come by the webhook.
 - **Idempotent.** Each vote is an event on the ask keyed by its GitHub id (`rx:<comment>:<login>:<content>`,
   `c:<kind>:<id>`), so the webhook, the pass and a redelivery record it once. Before posting a question, an update or
@@ -959,7 +968,7 @@ not a problem.
 
 - **Work records** (the `work` table): one row per unit of background work, `id` `kind:target`: `review:<id>` (a
   review: queued, running, then done or failed; its checkpoint is the review's own `shards.json` and `verdicts.json`
-  in `review_files`), `post:<id>` (the outbox), `webhook:<delivery id>`, `job:<job> [<what it worked on>]` (every
+  in `review_files`), `post:<id>` (the outbox), `press:<id>` (a person's post under way), `webhook:<delivery id>`, `job:<job> [<what it worked on>]` (every
   scheduled, interval and event job of the Schedules page: dreaming, the advisory scans, the code graph, learning
   from merges), `asks:<owner/name#n>`, `asks:update <id>` and `asks:reword <id>` (lesson questions, a corrected lesson, and a
   question whose lesson changed, that prism couldn't put on GitHub), `thread:<review> <fingerprint> <kind>` (a reply, fix check or lesson in a thread under prism's
@@ -968,7 +977,7 @@ not a problem.
   `crashes`, `next_at`, `failing_since`, the last failure's `class`, `reason` and `detail`. `workFailed` applies the
   policy (`failure.next`); `workDone` ends it (a job that runs every few minutes writes nothing when all is well).
 - **The runner** (`recoveryTick`, every 15 seconds and when poked: a pause lifted, the budget changed, a person pressed
-  Retry): what is due, reviews first, then the outbox, then webhook deliveries, then jobs, oldest first, through each
+  Retry): what is due, reviews first, then people's cut-off posts and the outbox, then webhook deliveries, then jobs, oldest first, through each
   kind's retry in `workers`: `retryReview` (resumes the review in a new one that runs only what it didn't finish:
   `resumeReview`; its attempts carry on), `retryPost`, `retryWebhook`, `retryJob` (a job's Run now, or an event job
   again for its repository: `eventRetries`, in the background, so a long one such as learning from a merge doesn't
@@ -1019,6 +1028,14 @@ not a problem.
   other review of the PR posted was its own earlier press, and is recorded as posted (`lostOwnPosts`). A 5xx, timeout or rate limit is retried by the outbox, not handed to a
   person, and so is the "nothing new" note (with the diagrams); a 401, 404 or closed pull request goes to a person as
   before, and a person's Post of it ends the item in Problems. GitHub never gets the same review twice.
+  The review is stored as posted before its work row ends (`submitReview`), so a stop at any moment in between is
+  reconciled at start. A person's Post review or Post comment is a `press:<id>` row while it is under way
+  (`pressBegin`): after a stop, `retryPress` records what landed as their post, and never posts the rest for them. A
+  retried post that landed is recorded first, whatever has changed since: a newer review, posting held (`recordLanded`).
+  Pressed again while an earlier post is in doubt (`pressInDoubt`), nothing is posted until the pull request can be read. The
+  summary comment is due (`stickyDue`) from the moment `autoPost` begins. "Post diagrams" and an answer to a mention
+  are found by their markers (`prismMarkers`) before they are posted again, and a thread reply is kept in its work row
+  before it is posted (`threadAnswer`), so the retry finds it in the thread instead of answering twice.
 - **Webhooks**: `githubHook` stores each signed delivery (`deliveryArrived`: a `webhook:<delivery id>` row, `ON
   CONFLICT DO NOTHING`, so GitHub's redelivery is ignored, after a restart too), processes it (`processDelivery`) and
   answers; the stored body is cleared when it is done. A delivery a crash cut off is processed again at start.
@@ -1223,7 +1240,12 @@ never prism.
   It is never posted there again: `submitReview` and `postMore` drop it (`goneFromPR`), and a later review's gate
   skips it from its history (`previousRuns` gives it status `removed`). By a writer it is a `dismissed` decision with
   no rule text (`source: "removed"`), so the category's priors and the similar-dismissal gate learn from it, and the
-  commit status is set again without it (`prismSetAside` in `gateCounts`).
+  commit status is set again without it (`prismSetAside` in `gateCounts`). By anyone else, or found by polling, it
+  settles nothing: a later review that finds the problem again counts it as still open (`raisedEarlier`), also when
+  the comment is gone and the poll hasn't recorded the deletion yet, until it is fixed or an admin bypasses it. Found
+  at another spot (`sameSpot`), it is verified first and counts only when it holds. A webhook that names the person
+  after the poll recorded the deletion replaces "someone" (`namesRemover`), and a review under way when the comment is
+  deleted marks its own copy (`keepRemoved`).
 - **A comment edited** (a finding, a reply, an answer): `markPersonEdited` records it in `hook_handled` (kind
   `prism_edited`, with the finding's fingerprint) and a finding keeps their text in `person_edited`. `editOwnComment`
   answers `errPersonEdited` for it and the review chat refuses to edit it, so prism never writes over a person's text:
@@ -1235,7 +1257,7 @@ never prism.
   The review page offers **Post summary** (`POST /api/reviews/{id}/summary`; the summary carries the diagrams), on the
   pull request's newest review only: an older review's summary would put an older head's findings on the PR.
   The Explainer tab offers **Post diagrams** (`POST /api/reviews/{id}/diagrams`): the diagrams again, in the summary
-  when the repository has one, otherwise as a comment of their own that a second press edits.
+  when the repository has one and the review wasn't started by hand in the app, otherwise as a comment of their own that a second press edits.
   **Edited**: `summary_edited`; the next update replaces it (it is prism's summary, found by its id even without the
   marker: `editedSummaryIDs`) with the line "A person edited this summary; prism's next update replaced it."
 - **prism's review dismissed**: the findings it carried (the markers of its inline comments, read from GitHub, and
